@@ -13,7 +13,7 @@ use super::jit::code_buffer::patch_executable_memory;
 use super::jit::{AArch64Compiler, JitCompiler, JitMemoryManager, X86Compiler};
 
 // GC相关imports
-use karte_gc::{initialize_gc, register_virtual_stack_range};
+use karte_gc::{initialize_gc, register_virtual_stack_range, unregister_virtual_stack_range};
 
 /// 调用栈帧
 #[derive(Debug, Clone)]
@@ -47,6 +47,16 @@ pub struct ExecutionEngine {
     heap_allocator: HeapAllocator,
     /// 虚拟栈（用于JIT执行）
     virtual_stack: Vec<i64>,
+    /// 已注册到 GC 的虚拟栈扫描器句柄，在 Drop 时注销以避免 UAF
+    virtual_stack_scanner_id: Option<u64>,
+}
+
+impl Drop for ExecutionEngine {
+    fn drop(&mut self) {
+        if let Some(scanner_id) = self.virtual_stack_scanner_id.take() {
+            unregister_virtual_stack_range(scanner_id);
+        }
+    }
 }
 
 impl ExecutionEngine {
@@ -73,17 +83,16 @@ impl ExecutionEngine {
         let stack_start = virtual_stack.as_ptr() as *const u8;
         let stack_end = unsafe { stack_start.add(virtual_stack.len() * 8) };
 
-        unsafe {
-            register_virtual_stack_range(stack_start, stack_end);
-        }
+        let scanner_id = unsafe { register_virtual_stack_range(stack_start, stack_end) };
 
         if debug_mode {
             info!("ExecutionEngine: GC已初始化");
             info!(
-                "ExecutionEngine: 虚拟栈已注册为GC根: {:p} - {:p} ({} bytes)",
+                "ExecutionEngine: 虚拟栈已注册为GC根: {:p} - {:p} ({} bytes, scanner_id={})",
                 stack_start,
                 stack_end,
-                virtual_stack.len() * 8
+                virtual_stack.len() * 8,
+                scanner_id
             );
         }
 
@@ -97,6 +106,7 @@ impl ExecutionEngine {
             call_stack: Vec::new(),
             heap_allocator: HeapAllocator::new(heap_start, heap_size),
             virtual_stack,
+            virtual_stack_scanner_id: Some(scanner_id),
         }
     }
 
@@ -573,11 +583,6 @@ impl ExecutionEngine {
             }
 
             let element_size = std::mem::size_of::<i64>();
-            if self.virtual_stack.is_empty() {
-                return Err("虚拟栈未初始化".into());
-            }
-
-            let element_size = std::mem::size_of::<i64>();
             let stack_bottom = self.virtual_stack.as_ptr() as usize;
             let stack_top_uninitialized = stack_bottom + self.virtual_stack.len() * element_size;
 
@@ -593,8 +598,16 @@ impl ExecutionEngine {
             // 确保initial_sp是16字节对齐的（AArch64 ABI要求）
             let initial_sp = initial_sp & !15; // 向下对齐到16字节
 
-            // 创建函数指针并调用
+            // 创建函数指针并调用（使用 RAII 守卫确保退出时重置虚拟栈顶，避免影响后续 GC）
+            struct VirtualStackTopGuard;
+            impl Drop for VirtualStackTopGuard {
+                fn drop(&mut self) {
+                    karte_gc::reset_virtual_stack_top();
+                }
+            }
             unsafe {
+                karte_gc::update_virtual_stack_top(initial_sp as *const u8);
+                let _guard = VirtualStackTopGuard;
                 let main_fn: extern "C" fn(usize, usize) -> i64 =
                     executable_memory.as_function_ptr()?;
                 let result = main_fn(initial_sp, stack_bottom);
@@ -604,6 +617,53 @@ impl ExecutionEngine {
             }
         } else {
             Err("未找到main函数".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use karte_gc::{gc_trigger_collect, registered_virtual_stack_count};
+
+    #[test]
+    fn test_execution_engine_drop_unregisters_gc_scanner() {
+        let before = registered_virtual_stack_count();
+        {
+            let engine = ExecutionEngine::new(false);
+            assert!(engine.virtual_stack_scanner_id.is_some());
+            assert_eq!(registered_virtual_stack_count(), before + 1);
+        }
+        assert_eq!(
+            registered_virtual_stack_count(),
+            before,
+            "ExecutionEngine Drop should unregister its virtual stack GC scanner"
+        );
+
+        // 释放 ExecutionEngine 后触发 GC，确保不会访问已释放的 virtual_stack
+        unsafe {
+            gc_trigger_collect();
+        }
+    }
+
+    #[test]
+    fn test_multiple_execution_engines_register_and_drop_independently() {
+        let before = registered_virtual_stack_count();
+        let e1 = ExecutionEngine::new(false);
+        let e2 = ExecutionEngine::new(false);
+        assert_eq!(registered_virtual_stack_count(), before + 2);
+        assert_ne!(e1.virtual_stack_scanner_id, e2.virtual_stack_scanner_id);
+
+        drop(e1);
+        assert_eq!(registered_virtual_stack_count(), before + 1);
+        unsafe {
+            gc_trigger_collect();
+        }
+
+        drop(e2);
+        assert_eq!(registered_virtual_stack_count(), before);
+        unsafe {
+            gc_trigger_collect();
         }
     }
 }

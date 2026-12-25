@@ -5,7 +5,7 @@ use crate::{
     ModuleInterfaceSummary, ModuleMetadata, ModulePlan,
 };
 use indicatif::ProgressBar;
-use karte_diagnostics::{DiagnosticBag, Span};
+use karte_diagnostics::{DiagnosticBag, DiagnosticLevel, Span};
 use karte_escape_analysis::{EscapeAnalyzer, EscapePointDetector, EscapePointTransformer};
 use karte_hir::type_checker::{
     ExternalFunctionSignature, ExternalModuleInterface, ExternalStructField,
@@ -220,10 +220,35 @@ pub fn compile_project_with_context(
     })
 }
 
-fn print_diagnostics(diagnostics: &DiagnosticBag, source_code: &str, filename: &str) {
-    diagnostics
-        .print_fancy(source_code, filename)
-        .expect("failed to print diagnostics");
+fn filter_diagnostics_for_display(
+    diagnostics: &DiagnosticBag,
+    suppress_warnings: bool,
+) -> DiagnosticBag {
+    if !suppress_warnings {
+        return diagnostics.clone();
+    }
+    DiagnosticBag {
+        diagnostics: diagnostics
+            .diagnostics
+            .iter()
+            .filter(|d| d.level == DiagnosticLevel::Error)
+            .cloned()
+            .collect(),
+    }
+}
+
+fn print_diagnostics(
+    diagnostics: &DiagnosticBag,
+    source_code: &str,
+    filename: &str,
+    suppress_warnings: bool,
+) {
+    let filtered = filter_diagnostics_for_display(diagnostics, suppress_warnings);
+    if !filtered.is_empty() {
+        filtered
+            .print_fancy(source_code, filename)
+            .expect("failed to print diagnostics");
+    }
 }
 
 pub fn compile_source_to_artifacts(
@@ -234,6 +259,29 @@ pub fn compile_source_to_artifacts(
     cache_key: Option<CacheContext>,
     mode: ParserMode,
     dependency_interfaces: Option<&HashMap<String, ExternalModuleInterface>>,
+) -> Result<CompilationArtifacts, Box<dyn std::error::Error>> {
+    compile_source_to_artifacts_with_options(
+        input,
+        filename,
+        optimization_level,
+        verbose,
+        cache_key,
+        mode,
+        dependency_interfaces,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_source_to_artifacts_with_options(
+    input: &str,
+    filename: &str,
+    optimization_level: OptimizationLevel,
+    verbose: bool,
+    cache_key: Option<CacheContext>,
+    mode: ParserMode,
+    dependency_interfaces: Option<&HashMap<String, ExternalModuleInterface>>,
+    suppress_warnings: bool,
 ) -> Result<CompilationArtifacts, Box<dyn std::error::Error>> {
     if verbose {
         if filename != "input" {
@@ -246,7 +294,7 @@ pub fn compile_source_to_artifacts(
     let (tokens, lex_diagnostics) = tokenize(input);
 
     if !lex_diagnostics.is_empty() {
-        print_diagnostics(&lex_diagnostics, input, filename);
+        print_diagnostics(&lex_diagnostics, input, filename, suppress_warnings);
         if lex_diagnostics.has_errors() {
             return Err("Lexical analysis failed".into());
         }
@@ -262,7 +310,7 @@ pub fn compile_source_to_artifacts(
     let (result, parse_diagnostics) = parse_with_type_check(&tokens, mode, dependency_interfaces);
 
     if !parse_diagnostics.is_empty() {
-        print_diagnostics(&parse_diagnostics, input, filename);
+        print_diagnostics(&parse_diagnostics, input, filename, suppress_warnings);
         if parse_diagnostics.has_errors() {
             return Err("Parsing or type checking failed".into());
         }
@@ -719,7 +767,7 @@ pub fn compile_module_in_layer(
             module_id: module_id.as_str(),
             interface_hash: cache_version,
         };
-        let artifacts = compile_source_to_artifacts(
+        let artifacts = compile_source_to_artifacts_with_options(
             &source,
             &path_str,
             optimization_level,
@@ -727,6 +775,7 @@ pub fn compile_module_in_layer(
             Some(cache_ctx),
             mode,
             Some(&dependency_interface_map),
+            meta.is_external,
         )
         .map_err(|e| format!("编译 {} 失败: {}", source_path.display(), e))?;
         if enforce_module_ids {
@@ -909,4 +958,25 @@ pub fn optimize_mir_with_escape_analysis(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_dependency_suppresses_warnings_but_keeps_errors() {
+        let mut bag = DiagnosticBag::new();
+        bag.add_warning("变量 `divs` 被赋值为自身", Span::new(0, 5));
+        bag.add_error("类型不匹配", Span::new(6, 10));
+
+        // 外部依赖（suppress_warnings = true）：仅保留 Error
+        let external_filtered = filter_diagnostics_for_display(&bag, true);
+        assert_eq!(external_filtered.len(), 1);
+        assert_eq!(external_filtered.diagnostics[0].level, DiagnosticLevel::Error);
+
+        // 用户项目模块（suppress_warnings = false）：警告和错误全部保留
+        let local_filtered = filter_diagnostics_for_display(&bag, false);
+        assert_eq!(local_filtered.len(), 2);
+    }
 }

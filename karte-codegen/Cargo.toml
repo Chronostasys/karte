@@ -15,18 +15,19 @@ karte-diagnostics = { path = "../karte-diagnostics" }
 karte-lir = { path = "../karte-lir" }
 karte-mir = { path = "../karte-mir" }
 karte-common = { path = "../karte-common" }
-karte-lexer = { path = "../karte-lexer" }
-karte-parser = { path = "../karte-parser" }
 karte-rt = { path = "../karte-rt" }
 karte-gc = { path = "../karte-gc" }
 log.workspace = true
-
-# Windows系统API
-windows-sys = { version = "0.48", features = ["Win32_System_Memory", "Win32_Foundation"] }
 
 # Unix系统支持
 libc = "0.2"
 tempfile = "3.2"
 
+# Windows系统API
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.48", features = ["Win32_System_Memory", "Win32_Foundation"] }
+
 [dev-dependencies]
-env_logger = "0.10"
+env_logger.workspace = true
+karte-lexer = { path = "../karte-lexer" }
+karte-parser = { path = "../karte-parser" }

@@ -23,6 +23,7 @@ karte-parser = { path = "../karte-parser" }
 karte-hir = { path = "../karte-hir" }
 karte-diagnostics = { path = "../karte-diagnostics" }
 karte-common = { path = "../karte-common" }
+karte-module-system = { path = "../karte-module-system" }
 
 [[bin]]
 name = "karte-lsp-server"

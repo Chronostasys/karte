@@ -57,13 +57,15 @@ fn is_odd(n: number) -> bool {
 }
 
 fn floor_div(a: number, b: number) -> number {
-    let q = a / b;
-    let r = a - q * b;
-    if r != 0 {
-        if (a < 0) != (b < 0) {
-            q - 1
+    let ua = abs(a);
+    let ub = abs(b);
+    let q = ua / ub;
+    let r = ua - q * ub;
+    if (a < 0) != (b < 0) {
+        if r != 0 {
+            0 - q - 1
         } else {
-            q
+            0 - q
         }
     } else {
         q
@@ -137,13 +139,17 @@ fn fibonacci(n: number) -> number {
 }
 
 fn ceil_div(a: number, b: number) -> number {
-    let q = a / b;
-    let r = a % b;
-    if r == 0 { q } else {
-        if (a > 0) != (b > 0) {
-            q - 1
-        } else {
+    let ua = abs(a);
+    let ub = abs(b);
+    let q = ua / ub;
+    let r = ua - q * ub;
+    if (a < 0) != (b < 0) {
+        0 - q
+    } else {
+        if r != 0 {
             q + 1
+        } else {
+            q
         }
     }
 }

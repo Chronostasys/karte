@@ -2,7 +2,7 @@
   "name": "karte-lang",
   "displayName": "Karte Language Support",
   "description": "Language support for Karte programming language",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "publisher": "karte-lang",
   "engines": {
     "vscode": "^1.75.0"

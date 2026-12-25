@@ -36,10 +36,16 @@ pub fn lower_mir_to_lir(mir_program: &MirProgram) -> Result<LirProgram, Vec<Stri
             .iter()
             .enumerate()
             .map(|(index, field)| {
-                // 🔧 检查字段类型是否是 struct（通过在 struct_types 中查找匹配的名称）
-                let struct_type_name = mir_program.struct_types.keys().find(|name| {
-                    field.field_type.starts_with(name.as_str())
-                }).cloned();
+                // 🔧 检查字段类型是否是 struct（优先精确匹配，避免短名前缀误匹配单态名）
+                let struct_type_name = if mir_program.struct_types.contains_key(&field.field_type) {
+                    Some(field.field_type.clone())
+                } else {
+                    mir_program
+                        .struct_types
+                        .keys()
+                        .find(|name| field.field_type.starts_with(name.as_str()))
+                        .cloned()
+                };
                 crate::StructField {
                     name: field.name.clone(),
                     offset: index * 8, // 简化：每个字段8字节，按顺序排列
@@ -118,20 +124,84 @@ pub fn lower_mir_to_lir(mir_program: &MirProgram) -> Result<LirProgram, Vec<Stri
         // 🔧 修复：使用带参数信息的函数创建方法
         context.start_function_with_params(name.clone(), &mir_function.params);
 
-        // 🔧 修复 struct 返回值悬挂指针 bug：
-        // 预扫描当前函数的所有 Return 终结符，收集被返回的 temp ID
-        // 这些 temp 持有的 struct 值需要使用堆分配（而非栈分配），
-        // 因为函数返回后栈帧会被释放，返回的 struct 指针会变为悬挂指针
+        // 🔧 修复 struct / enum 返回值悬挂指针 bug：
+        // 预扫描当前函数的所有 Return 终结符并沿 Assign / Phi 反向传递，
+        // 收集所有会逃逸到函数返回值的 temp ID 和变量名（含结构体参数）。
         {
             let mut returned_temps = HashSet::new();
+            let mut returned_vars = HashSet::new();
             for block in mir_function.basic_blocks.values() {
                 if let Some(Terminator::Return { value: Some(val), .. }) = &block.terminator {
-                    if let Value::Temp { id, .. } = val {
-                        returned_temps.insert(id.0);
+                    match val {
+                        Value::Temp { id, .. } => {
+                            returned_temps.insert(id.0);
+                        }
+                        Value::Variable { name, .. } => {
+                            returned_vars.insert(name.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for block in mir_function.basic_blocks.values() {
+                    for stmt in &block.statements {
+                        match stmt {
+                            Statement::Assign { target, source, .. } => {
+                                let target_escapes = match target {
+                                    Value::Temp { id, .. } => returned_temps.contains(&id.0),
+                                    Value::Variable { name, .. } => returned_vars.contains(name),
+                                    _ => false,
+                                };
+                                if target_escapes {
+                                    match source {
+                                        Value::Temp { id, .. } => {
+                                            if returned_temps.insert(id.0) {
+                                                changed = true;
+                                            }
+                                        }
+                                        Value::Variable { name, .. } => {
+                                            if returned_vars.insert(name.clone()) {
+                                                changed = true;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            Statement::Phi { target, incoming, .. } => {
+                                let target_escapes = match target {
+                                    Value::Temp { id, .. } => returned_temps.contains(&id.0),
+                                    Value::Variable { name, .. } => returned_vars.contains(name),
+                                    _ => false,
+                                };
+                                if target_escapes {
+                                    for (_, val) in incoming {
+                                        match val {
+                                            Value::Temp { id, .. } => {
+                                                if returned_temps.insert(id.0) {
+                                                    changed = true;
+                                                }
+                                            }
+                                            Value::Variable { name, .. } => {
+                                                if returned_vars.insert(name.clone()) {
+                                                    changed = true;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
             context.returned_temp_ids = returned_temps;
+            context.returned_vars = returned_vars;
         }
 
         // 使用预分配的入口标签
@@ -152,13 +222,10 @@ pub fn lower_mir_to_lir(mir_program: &MirProgram) -> Result<LirProgram, Vec<Stri
         // 这确保了所有临时变量的栈分配都在函数开始处完成
         context.preallocate_temp_slots(mir_function);
 
-        // 🔧 关键修复：在函数入口处为所有 struct 类型参数生成深拷贝
-        // 根因：struct 参数的深拷贝在 lower_to_rvalue 中延迟生成并缓存到 stack_allocations。
-        // 但 match/if-else 等控制流会产生多个互斥的基本块（如 match 的 case 0 和 case 1）。
-        // 如果深拷贝只在 case 0 中生成，case 1 通过缓存复用拷贝地址，
-        // 但 case 1 不经过 case 0 的 Alloc/Store 指令 → 使用未初始化的内存 → 返回垃圾值。
-        // 修复：在函数入口处（所有基本块之前）为每个 struct 参数生成 Alloc + 逐字段拷贝，
-        // 这样所有基本块都能安全使用缓存的拷贝地址。
+        // 🚀 只读非逃逸 struct 参数优化：
+        // 若 struct 参数在函数内严格只读（未被字段修改/重赋值/取地址）且不逃逸（不返回/不存入堆或闭包/不赋给可变别名），
+        // 直接复用入参指针寄存器（零入口 Alloc + 零逐字段深拷贝）；
+        // 否则在函数入口处统一生成深拷贝，保障跨互斥基本块的值语义与内存安全。
         {
             let span = karte_diagnostics::Span::dummy();
             for (param_idx, param_name) in mir_function.params.iter().enumerate() {
@@ -173,13 +240,38 @@ pub fn lower_mir_to_lir(mir_program: &MirProgram) -> Result<LirProgram, Vec<Stri
                 if let karte_hir::types::Type::Struct { name: struct_name, .. } = param_ty {
                     if let Some(layout) = context.global_struct_types.get(struct_name).cloned() {
                         let param_reg = Register::Virtual(param_idx + 1);
-                        // 分配拷贝空间
+                        let copy_key = format!("__struct_copy__{}", param_name);
+
+                        if is_struct_param_readonly_non_escaping(
+                            mir_function,
+                            param_name,
+                            &context.returned_vars,
+                            &context.returned_temp_ids,
+                        ) {
+                            // 严格只读且不逃逸：直接复用入参寄存器，零拷贝！
+                            context.stack_allocations.insert(copy_key, param_reg);
+                            context.set_struct_layout_for_value(
+                                &Value::Variable {
+                                    name: param_name.clone(),
+                                    ty: Some(param_ty.clone()),
+                                },
+                                layout,
+                            );
+                            continue;
+                        }
+
+                        // 分配拷贝空间：若参数会逃逸到函数返回值（如 `fn id(v: Vec3) -> Vec3 { v }`）则直接堆分配
+                        let param_alloc_type = if context.returned_vars.contains(param_name) {
+                            AllocationType::Heap
+                        } else {
+                            AllocationType::Stack
+                        };
                         let copy_reg = context.current_function_mut().new_register();
                         context.add_instruction(Instruction::Alloc {
                             dst: copy_reg,
                             size: layout.total_size,
                             alignment: layout.alignment,
-                            allocation_type: AllocationType::Stack,
+                            allocation_type: param_alloc_type,
                             span,
                         });
                         // 逐字段从参数寄存器拷贝到新空间
@@ -199,7 +291,6 @@ pub fn lower_mir_to_lir(mir_program: &MirProgram) -> Result<LirProgram, Vec<Stri
                             });
                         }
                         // 缓存到 stack_allocations，后续 lower_to_rvalue 直接返回
-                        let copy_key = format!("__struct_copy__{}", param_name);
                         context.stack_allocations.insert(copy_key, copy_reg);
                         // 注册 struct layout
                         context.set_struct_layout_for_value(
@@ -352,6 +443,317 @@ pub fn lower_mir_to_lir(mir_program: &MirProgram) -> Result<LirProgram, Vec<Stri
     } else {
         Err(context.errors)
     }
+}
+
+/// 分析 MIR 函数中的 struct 参数是否“严格只读且不逃逸”。
+///
+/// 满足以下所有条件时返回 `true`（可跳过入口逐字段深拷贝，直接复用入参指针寄存器）：
+/// 1. 未逃逸到函数返回值（不在 `returned_vars` 中，其临时别名也不在 `returned_temp_ids` 中）；
+/// 2. 未被重赋值（不是 `Assign`/`Phi` 的目标变量）；
+/// 3. 未被原地修改（不是 `FieldAssign.object` 或 `Store.target`）；
+/// 4. 未被取地址（未出现在 `Value::Reference` 中）；
+/// 5. 未被存入其它结构体、构造器、闭包环境、数组或字段值（避免通过外层堆对象逃逸或共享可变别名）；
+/// 6. 未赋给其它命名变量（避免 `let q = p; q.x = 1` 通过局部可变变量改写调用方内存）；
+/// 7. 仅用于直接字段读取 (`FieldAccess.object`)、二元值比较 (`BinaryOp`)、或传递给普通用户函数调用
+///    （每个被调函数在入口自行保证其参数的值语义）。
+fn is_struct_param_readonly_non_escaping(
+    mir_function: &karte_mir::MirFunction,
+    param_name: &str,
+    returned_vars: &std::collections::HashSet<String>,
+    returned_temp_ids: &std::collections::HashSet<usize>,
+) -> bool {
+    use karte_mir::{Statement, Terminator, Value};
+    use std::collections::HashSet;
+
+    if returned_vars.contains(param_name) {
+        return false;
+    }
+
+    // 1. 收集从 param_name 通过 `Temp = Variable(param_name)` / `Temp = Temp` 复制出的只读临时别名
+    let mut alias_temps: HashSet<usize> = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in mir_function.basic_blocks.values() {
+            for stmt in &block.statements {
+                if let Statement::Assign {
+                    target: Value::Temp { id: dst_id, .. },
+                    source,
+                    ..
+                } = stmt
+                {
+                    let src_is_alias = match source {
+                        Value::Variable { name, .. } => name == param_name,
+                        Value::Temp { id, .. } => alias_temps.contains(&id.0),
+                        _ => false,
+                    };
+                    if src_is_alias && alias_temps.insert(dst_id.0) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for &t in &alias_temps {
+        if returned_temp_ids.contains(&t) {
+            return false;
+        }
+    }
+
+    let is_direct_alias = |v: &Value| -> bool {
+        match v {
+            Value::Variable { name, .. } => name == param_name,
+            Value::Temp { id, .. } => alias_temps.contains(&id.0),
+            _ => false,
+        }
+    };
+
+    fn value_contains_alias(
+        v: &Value,
+        param_name: &str,
+        alias_temps: &HashSet<usize>,
+    ) -> bool {
+        match v {
+            Value::Variable { name, .. } => name == param_name,
+            Value::Temp { id, .. } => alias_temps.contains(&id.0),
+            Value::Constructor { args, .. } | Value::QualifiedConstructor { args, .. } => args
+                .iter()
+                .any(|a| value_contains_alias(a, param_name, alias_temps)),
+            Value::Struct { fields, .. } => fields
+                .values()
+                .any(|fv| value_contains_alias(fv, param_name, alias_temps)),
+            Value::Closure {
+                captured_values, ..
+            } => captured_values
+                .iter()
+                .any(|cv| value_contains_alias(cv, param_name, alias_temps)),
+            Value::Reference { value, .. } => value_contains_alias(value, param_name, alias_temps),
+            Value::Number { .. }
+            | Value::Boolean { .. }
+            | Value::StringLiteral { .. }
+            | Value::Unit
+            | Value::Function { .. } => false,
+        }
+    }
+
+    // 检查复合值中是否嵌套引用了别名（如 Reference / Struct / Closure / Constructor）
+    let contains_nested_escape = |v: &Value| -> bool {
+        if is_direct_alias(v) {
+            return false;
+        }
+        value_contains_alias(v, param_name, &alias_temps)
+    };
+
+    // 2. 逐语句验证所有使用均为只读非逃逸
+    for block in mir_function.basic_blocks.values() {
+        for stmt in &block.statements {
+            match stmt {
+                Statement::Assign { target, source, .. } => {
+                    // 不允许重赋值 param_name
+                    if matches!(target, Value::Variable { name, .. } if name == param_name) {
+                        return false;
+                    }
+                    if value_contains_alias(source, param_name, &alias_temps) {
+                        // 只允许直接透传给 Temp（已在 alias_temps 中追踪），不允许赋给命名变量或嵌套进复合值
+                        if !matches!(target, Value::Temp { .. }) || !is_direct_alias(source) {
+                            return false;
+                        }
+                    }
+                }
+                Statement::FieldAccess { target, object, .. } => {
+                    if matches!(target, Value::Variable { name, .. } if name == param_name) {
+                        return false;
+                    }
+                    if contains_nested_escape(object) {
+                        return false;
+                    }
+                    // 直接读取 object.field：只读安全！
+                }
+                Statement::BinaryOp {
+                    target,
+                    left,
+                    right,
+                    ..
+                } => {
+                    if matches!(target, Value::Variable { name, .. } if name == param_name) {
+                        return false;
+                    }
+                    if contains_nested_escape(left) || contains_nested_escape(right) {
+                        return false;
+                    }
+                }
+                Statement::Call {
+                    target,
+                    function,
+                    args,
+                    ..
+                } => {
+                    if let Some(t) = target {
+                        if matches!(t, Value::Variable { name, .. } if name == param_name) {
+                            return false;
+                        }
+                    }
+                    if value_contains_alias(function, param_name, &alias_temps) {
+                        return false;
+                    }
+                    // 禁止直接传入内部运行时/Effect/Fiber 内建函数
+                    let is_runtime_call = matches!(
+                        function,
+                        Value::Function { name, .. } if name.starts_with("__")
+                    );
+                    for arg in args {
+                        if value_contains_alias(arg, param_name, &alias_temps) {
+                            if is_runtime_call || !is_direct_alias(arg) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                Statement::FieldAssign { object, value, .. } => {
+                    // 作为被修改对象或被写入的字段值均不安全
+                    if value_contains_alias(object, param_name, &alias_temps)
+                        || value_contains_alias(value, param_name, &alias_temps)
+                    {
+                        return false;
+                    }
+                }
+                Statement::Store { target, value, .. } => {
+                    if value_contains_alias(target, param_name, &alias_temps)
+                        || value_contains_alias(value, param_name, &alias_temps)
+                    {
+                        return false;
+                    }
+                }
+                Statement::Phi {
+                    target, incoming, ..
+                } => {
+                    if matches!(target, Value::Variable { name, .. } if name == param_name) {
+                        return false;
+                    }
+                    if incoming
+                        .iter()
+                        .any(|(_, v)| value_contains_alias(v, param_name, &alias_temps))
+                    {
+                        return false;
+                    }
+                }
+                Statement::UnaryOp {
+                    target, operand, ..
+                } => {
+                    if matches!(target, Value::Variable { name, .. } if name == param_name)
+                        || value_contains_alias(operand, param_name, &alias_temps)
+                    {
+                        return false;
+                    }
+                }
+                Statement::TypeCast { target, source, .. } => {
+                    if matches!(target, Value::Variable { name, .. } if name == param_name)
+                        || value_contains_alias(source, param_name, &alias_temps)
+                    {
+                        return false;
+                    }
+                }
+                Statement::Dereference {
+                    target, reference, ..
+                } => {
+                    if matches!(target, Value::Variable { name, .. } if name == param_name)
+                        || value_contains_alias(reference, param_name, &alias_temps)
+                    {
+                        return false;
+                    }
+                }
+                Statement::ConstructorArgExtract {
+                    target,
+                    constructor,
+                    ..
+                } => {
+                    if matches!(target, Value::Variable { name, .. } if name == param_name)
+                        || value_contains_alias(constructor, param_name, &alias_temps)
+                    {
+                        return false;
+                    }
+                }
+                Statement::Allocate { target, .. }
+                | Statement::HeapAlloc { target, .. }
+                | Statement::StackAllocate { target, .. } => {
+                    if matches!(target, Value::Variable { name, .. } if name == param_name) {
+                        return false;
+                    }
+                }
+                Statement::Deallocate { pointer, .. } => {
+                    if value_contains_alias(pointer, param_name, &alias_temps) {
+                        return false;
+                    }
+                }
+                Statement::Retain { value, .. }
+                | Statement::Release { value, .. }
+                | Statement::MarkGcRoot { value, .. } => {
+                    if value_contains_alias(value, param_name, &alias_temps) {
+                        return false;
+                    }
+                }
+                Statement::WriteBarrier { object, value, .. } => {
+                    if value_contains_alias(object, param_name, &alias_temps)
+                        || value_contains_alias(value, param_name, &alias_temps)
+                    {
+                        return false;
+                    }
+                }
+                Statement::ReadBarrier { target, object, .. } => {
+                    if matches!(target, Value::Variable { name, .. } if name == param_name)
+                        || contains_nested_escape(object)
+                    {
+                        return false;
+                    }
+                }
+                Statement::EffectPerform {
+                    tag,
+                    payload,
+                    target,
+                    ..
+                } => {
+                    if value_contains_alias(tag, param_name, &alias_temps)
+                        || value_contains_alias(payload, param_name, &alias_temps)
+                        || target
+                            .as_ref()
+                            .map_or(false, |t| value_contains_alias(t, param_name, &alias_temps))
+                    {
+                        return false;
+                    }
+                }
+                Statement::EffectResume { value, .. } => {
+                    if value_contains_alias(value, param_name, &alias_temps) {
+                        return false;
+                    }
+                }
+                _ => {
+                    // 其它未显式白名单覆盖的语句（如 TypeDef、EffectHandler 等）保守退出
+                    return false;
+                }
+            }
+        }
+
+        if let Some(term) = &block.terminator {
+            match term {
+                Terminator::Return { value: Some(v), .. } => {
+                    if value_contains_alias(v, param_name, &alias_temps) {
+                        return false;
+                    }
+                }
+                Terminator::Branch { condition, .. } => {
+                    if value_contains_alias(condition, param_name, &alias_temps) {
+                        return false;
+                    }
+                }
+                Terminator::Return { value: None, .. }
+                | Terminator::Goto { .. }
+                | Terminator::Match { .. } => {}
+            }
+        }
+    }
+
+    true
 }
 
 #[cfg(test)]

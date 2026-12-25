@@ -32,7 +32,10 @@ use crate::Parser;
 impl<'a> Parser<'a> {
     // expression = assignment
     pub(crate) fn parse_expression(&mut self) -> Result<Expr, ParseError> {
-        self.parse_assignment()
+        self.enter_recursion()?;
+        let res = self.parse_assignment();
+        self.exit_recursion();
+        res
     }
 
     // assignment = logical_or (('=' | '+=' | '-=' | '*=' | '/=' | '%=' | 'bitand=' | 'bitor=' | 'bitxor=' | 'shl=' | 'shr=') assignment)?
@@ -488,12 +491,19 @@ impl<'a> Parser<'a> {
 
     // factor = ('+' | '-' | '&' | '*' | '!' | 'box' | 'free')? primary
     pub(crate) fn parse_factor(&mut self) -> Result<Expr, ParseError> {
+        self.enter_recursion()?;
+        let res = self.parse_factor_inner();
+        self.exit_recursion();
+        res
+    }
+
+    fn parse_factor_inner(&mut self) -> Result<Expr, ParseError> {
         if let Some(token) = self.peek() {
             if let Token::Identifier(name) = &token.token {
                 if name == "box" {
                     let start_span = token.span;
                     self.advance(); // consume 'box'
-                    let value = self.parse_primary()?;
+                    let value = self.parse_factor()?;
                     let span = Span::new(start_span.start, value.span().end);
                     return Ok(Expr::HeapAllocate {
                         value: Box::new(value),
@@ -503,7 +513,7 @@ impl<'a> Parser<'a> {
                 } else if name == "arc" {
                     let start_span = token.span;
                     self.advance(); // consume 'arc'
-                    let value = self.parse_primary()?;
+                    let value = self.parse_factor()?;
                     let span = Span::new(start_span.start, value.span().end);
                     return Ok(Expr::HeapAllocate {
                         value: Box::new(value),
@@ -513,7 +523,7 @@ impl<'a> Parser<'a> {
                 } else if name == "free" {
                     let start_span = token.span;
                     self.advance(); // consume 'free'
-                    let pointer = self.parse_primary()?;
+                    let pointer = self.parse_factor()?;
                     let span = Span::new(start_span.start, pointer.span().end);
                     return Ok(Expr::HeapFree {
                         pointer: Box::new(pointer),
@@ -522,7 +532,7 @@ impl<'a> Parser<'a> {
                 } else if name == "retain" {
                     let start_span = token.span;
                     self.advance();
-                    let pointer = self.parse_primary()?;
+                    let pointer = self.parse_factor()?;
                     let span = Span::new(start_span.start, pointer.span().end);
                     return Ok(Expr::Retain {
                         pointer: Box::new(pointer),
@@ -531,7 +541,7 @@ impl<'a> Parser<'a> {
                 } else if name == "release" {
                     let start_span = token.span;
                     self.advance();
-                    let pointer = self.parse_primary()?;
+                    let pointer = self.parse_factor()?;
                     let span = Span::new(start_span.start, pointer.span().end);
                     return Ok(Expr::Release {
                         pointer: Box::new(pointer),
@@ -553,363 +563,11 @@ impl<'a> Parser<'a> {
                 });
             }
 
-            // unsafe 内存操作内建函数
-            match &token.token {
-                Token::UnsafeLoad | Token::UnsafeLoad8 | Token::UnsafeLoad32 => {
-                    let byte_size = match &token.token {
-                        Token::UnsafeLoad => 8,
-                        Token::UnsafeLoad8 => 1,
-                        Token::UnsafeLoad32 => 4,
-                        _ => unreachable!(),
-                    };
-                    let start_span = token.span;
-                    self.advance();
-                    self.expect_token(Token::LeftParen)?;
-                    let addr = self.parse_expression()?;
-                    self.expect_token(Token::RightParen)?;
-                    let span = Span::new(start_span.start, self.current_span().end);
-                    return Ok(Expr::UnsafeLoad {
-                        addr: Box::new(addr),
-                        byte_size,
-                        span,
-                    });
-                }
-                Token::UnsafeStore | Token::UnsafeStore8 | Token::UnsafeStore32 => {
-                    let byte_size = match &token.token {
-                        Token::UnsafeStore => 8,
-                        Token::UnsafeStore8 => 1,
-                        Token::UnsafeStore32 => 4,
-                        _ => unreachable!(),
-                    };
-                    let start_span = token.span;
-                    self.advance();
-                    self.expect_token(Token::LeftParen)?;
-                    let addr = self.parse_expression()?;
-                    self.expect_token(Token::Comma)?;
-                    let value = self.parse_expression()?;
-                    self.expect_token(Token::RightParen)?;
-                    let span = Span::new(start_span.start, self.current_span().end);
-                    return Ok(Expr::UnsafeStore {
-                        addr: Box::new(addr),
-                        value: Box::new(value),
-                        byte_size,
-                        span,
-                    });
-                }
-                _ => {}
-            }
-
-            // runtime 内建函数
-            match &token.token {
-                Token::RuntimeHeapBase | Token::RuntimeHeapLimit | Token::RuntimeStackBottom | Token::RuntimeStackTop | Token::RuntimeVmSp => {
-                    let name = match &token.token {
-                        Token::RuntimeHeapBase => "heap_base",
-                        Token::RuntimeHeapLimit => "heap_limit",
-                        Token::RuntimeStackBottom => "stack_bottom",
-                        Token::RuntimeStackTop => "stack_top",
-                        Token::RuntimeVmSp => "vm_sp",
-                        _ => unreachable!(),
-                    };
-                    let start_span = token.span;
-                    self.advance();
-                    self.expect_token(Token::LeftParen)?;
-                    self.expect_token(Token::RightParen)?;
-                    let span = Span::new(start_span.start, self.current_span().end);
-                    return Ok(Expr::RuntimeGlobal { name: name.to_string(), span });
-                }
-                // GC 寄存器保存/恢复内建函数
-                Token::GcPushRegs | Token::GcPopRegs => {
-                    let is_push = matches!(&token.token, Token::GcPushRegs);
-                    let start_span = token.span;
-                    self.advance();
-                    self.expect_token(Token::LeftParen)?;
-                    self.expect_token(Token::RightParen)?;
-                    let span = Span::new(start_span.start, self.current_span().end);
-                    return Ok(Expr::GcRegOp { is_push, span });
-                }
-                _ => {}
-            }
-
-            // len 内建函数：只有 len(expr) 形式才解析为 ArrayLen
-            // 否则 len 将在 parse_primary 的 Identifier 分支中被当作普通变量名
-            if let Token::Identifier(name) = &token.token {
-                if name == "len" {
-                    // 前瞻检查下一个 token 是否是 '('
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'len'
-                        self.advance(); // consume '('
-                        let array = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::ArrayLen {
-                            array: Box::new(array),
-                            span,
-                        });
-                    }
-                    // 不是 len(...) 形式，fall through 让 parse_primary 当普通标识符处理
-                }
-            }
-
-            // abs/min/max 内建函数
-            if let Token::Identifier(name) = &token.token {
-                if name == "abs" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'abs'
-                        self.advance(); // consume '('
-                        let value = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::Abs {
-                            value: Box::new(value),
-                            span,
-                        });
-                    }
-                }
-                if name == "min" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'min'
-                        self.advance(); // consume '('
-                        let left = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let right = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::Min {
-                            left: Box::new(left),
-                            right: Box::new(right),
-                            span,
-                        });
-                    }
-                }
-                if name == "max" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'max'
-                        self.advance(); // consume '('
-                        let left = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let right = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::Max {
-                            left: Box::new(left),
-                            right: Box::new(right),
-                            span,
-                        });
-                    }
-                }
-                if name == "clamp" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'clamp'
-                        self.advance(); // consume '('
-                        let value = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let min_val = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let max_val = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::Clamp {
-                            value: Box::new(value),
-                            min_val: Box::new(min_val),
-                            max_val: Box::new(max_val),
-                            span,
-                        });
-                    }
-                }
-                if name == "str_index" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'str_index'
-                        self.advance(); // consume '('
-                        let string = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let index = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::StrIndex {
-                            string: Box::new(string),
-                            index: Box::new(index),
-                            span,
-                        });
-                    }
-                }
-                if name == "char_at" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'char_at'
-                        self.advance(); // consume '('
-                        let string = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let index = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::CharAt {
-                            string: Box::new(string),
-                            index: Box::new(index),
-                            span,
-                        });
-                    }
-                }
-                if name == "substring" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'substring'
-                        self.advance(); // consume '('
-                        let string = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let start = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let length = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::Substring {
-                            string: Box::new(string),
-                            start: Box::new(start),
-                            length: Box::new(length),
-                            span,
-                        });
-                    }
-                }
-                if name == "str_contains" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'str_contains'
-                        self.advance(); // consume '('
-                        let string = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let char_code = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::StrContains {
-                            string: Box::new(string),
-                            char_code: Box::new(char_code),
-                            span,
-                        });
-                    }
-                }
-                if name == "split_count" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'split_count'
-                        self.advance(); // consume '('
-                        let string = self.parse_expression()?;
-                        self.expect_token(Token::Comma)?;
-                        let separator = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::SplitCount {
-                            string: Box::new(string),
-                            separator: Box::new(separator),
-                            span,
-                        });
-                    }
-                }
-                if name == "to_string" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'to_string'
-                        self.advance(); // consume '('
-                        let expr = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::ToString {
-                            expr: Box::new(expr),
-                            span,
-                        });
-                    }
-                }
-                if name == "char_to_string" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'char_to_string'
-                        self.advance(); // consume '('
-                        let expr = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::CharToString {
-                            expr: Box::new(expr),
-                            span,
-                        });
-                    }
-                }
-                if name == "trim" {
-                    let next_is_lparen = self
-                        .tokens
-                        .get(self.position + 1)
-                        .map_or(false, |t| matches!(t.token, Token::LeftParen));
-                    if next_is_lparen {
-                        let start_span = token.span;
-                        self.advance(); // consume 'trim'
-                        self.advance(); // consume '('
-                        let string = self.parse_expression()?;
-                        self.expect_token(Token::RightParen)?;
-                        let span = Span::new(start_span.start, self.current_span().end);
-                        return Ok(Expr::Trim {
-                            string: Box::new(string),
-                            span,
-                        });
-                    }
-                }
-            }
-
             match token.token {
                 Token::Plus => {
                     let op_span = token.span;
                     self.advance();
-                    let operand = self.parse_primary()?;
+                    let operand = self.parse_factor()?;
                     let span = Span::new(op_span.start, operand.span().end);
                     Ok(Expr::UnaryOp {
                         op: UnaryOperator::Plus,
@@ -920,7 +578,7 @@ impl<'a> Parser<'a> {
                 Token::Minus => {
                     let op_span = token.span;
                     self.advance();
-                    let operand = self.parse_primary()?;
+                    let operand = self.parse_factor()?;
                     let span = Span::new(op_span.start, operand.span().end);
                     Ok(Expr::UnaryOp {
                         op: UnaryOperator::Minus,
@@ -931,7 +589,7 @@ impl<'a> Parser<'a> {
                 Token::LogicalNot => {
                     let op_span = token.span;
                     self.advance();
-                    let operand = self.parse_primary()?;
+                    let operand = self.parse_factor()?;
                     let span = Span::new(op_span.start, operand.span().end);
                     Ok(Expr::UnaryOp {
                         op: UnaryOperator::LogicalNot,
@@ -942,17 +600,33 @@ impl<'a> Parser<'a> {
                 Token::Ampersand => {
                     let op_span = token.span;
                     self.advance();
-                    let expr = self.parse_primary()?;
+                    let expr = self.parse_factor()?;
                     let span = Span::new(op_span.start, expr.span().end);
                     Ok(Expr::Reference {
                         expr: Box::new(expr),
                         span,
                     })
                 }
+                Token::LogicalAnd => {
+                    // 前缀位置的 `&&x` 是双重引用 `&(&x)`（词法器将连续两个 `&` 合并为 LogicalAnd）
+                    let op_span = token.span;
+                    self.advance();
+                    let inner = self.parse_factor()?;
+                    let inner_span = Span::new(op_span.start.saturating_add(1), inner.span().end);
+                    let first_ref = Expr::Reference {
+                        expr: Box::new(inner),
+                        span: inner_span,
+                    };
+                    let outer_span = Span::new(op_span.start, first_ref.span().end);
+                    Ok(Expr::Reference {
+                        expr: Box::new(first_ref),
+                        span: outer_span,
+                    })
+                }
                 Token::Multiply => {
                     let op_span = token.span;
                     self.advance();
-                    let expr = self.parse_primary()?;
+                    let expr = self.parse_factor()?;
                     let span = Span::new(op_span.start, expr.span().end);
                     Ok(Expr::Dereference {
                         expr: Box::new(expr),
@@ -968,9 +642,220 @@ impl<'a> Parser<'a> {
         }
     }
 
-    // primary = NUMBER | IDENTIFIER | 关键字(perf/resume/handle) | LAMBDA | '(' expression ')' | function_call
+    /// 在 `parse_primary` 中解析内建调用主表达式（位于后缀链循环之前，确保
+    /// `trim(s).len()`、`to_string(42)[0]`、`abs(x) as f64`、`-abs(x)` 等都能正常链式解析）
+    fn try_parse_builtin_primary(&mut self) -> Option<Result<Expr, ParseError>> {
+        let token = self.peek()?;
+        match &token.token {
+            Token::UnsafeLoad | Token::UnsafeLoad8 | Token::UnsafeLoad32 => {
+                let byte_size = match &token.token {
+                    Token::UnsafeLoad => 8,
+                    Token::UnsafeLoad8 => 1,
+                    Token::UnsafeLoad32 => 4,
+                    _ => unreachable!(),
+                };
+                let start_span = token.span;
+                self.advance();
+                Some((|| {
+                    self.expect_token(Token::LeftParen)?;
+                    let addr = self.parse_expression()?;
+                    self.expect_token(Token::RightParen)?;
+                    let span = Span::new(start_span.start, self.current_span().end);
+                    Ok(Expr::UnsafeLoad {
+                        addr: Box::new(addr),
+                        byte_size,
+                        span,
+                    })
+                })())
+            }
+            Token::UnsafeStore | Token::UnsafeStore8 | Token::UnsafeStore32 => {
+                let byte_size = match &token.token {
+                    Token::UnsafeStore => 8,
+                    Token::UnsafeStore8 => 1,
+                    Token::UnsafeStore32 => 4,
+                    _ => unreachable!(),
+                };
+                let start_span = token.span;
+                self.advance();
+                Some((|| {
+                    self.expect_token(Token::LeftParen)?;
+                    let addr = self.parse_expression()?;
+                    self.expect_token(Token::Comma)?;
+                    let value = self.parse_expression()?;
+                    self.expect_token(Token::RightParen)?;
+                    let span = Span::new(start_span.start, self.current_span().end);
+                    Ok(Expr::UnsafeStore {
+                        addr: Box::new(addr),
+                        value: Box::new(value),
+                        byte_size,
+                        span,
+                    })
+                })())
+            }
+            Token::RuntimeHeapBase
+            | Token::RuntimeHeapLimit
+            | Token::RuntimeStackBottom
+            | Token::RuntimeStackTop
+            | Token::RuntimeVmSp => {
+                let name = match &token.token {
+                    Token::RuntimeHeapBase => "heap_base",
+                    Token::RuntimeHeapLimit => "heap_limit",
+                    Token::RuntimeStackBottom => "stack_bottom",
+                    Token::RuntimeStackTop => "stack_top",
+                    Token::RuntimeVmSp => "vm_sp",
+                    _ => unreachable!(),
+                };
+                let start_span = token.span;
+                self.advance();
+                Some((|| {
+                    self.expect_token(Token::LeftParen)?;
+                    self.expect_token(Token::RightParen)?;
+                    let span = Span::new(start_span.start, self.current_span().end);
+                    Ok(Expr::RuntimeGlobal {
+                        name: name.to_string(),
+                        span,
+                    })
+                })())
+            }
+            Token::GcPushRegs | Token::GcPopRegs => {
+                let is_push = matches!(&token.token, Token::GcPushRegs);
+                let start_span = token.span;
+                self.advance();
+                Some((|| {
+                    self.expect_token(Token::LeftParen)?;
+                    self.expect_token(Token::RightParen)?;
+                    let span = Span::new(start_span.start, self.current_span().end);
+                    Ok(Expr::GcRegOp { is_push, span })
+                })())
+            }
+            Token::Identifier(name) => {
+                let next_is_lparen = self
+                    .tokens
+                    .get(self.position + 1)
+                    .map_or(false, |t| matches!(t.token, Token::LeftParen));
+                if !next_is_lparen {
+                    return None;
+                }
+                let start_span = token.span;
+                let builtin_name = name.clone();
+                match builtin_name.as_str() {
+                    "len" | "abs" | "to_string" | "char_to_string" | "trim" => {
+                        self.advance(); // consume name
+                        self.advance(); // consume '('
+                        Some((|| {
+                            let arg = self.parse_expression()?;
+                            self.expect_token(Token::RightParen)?;
+                            let span = Span::new(start_span.start, self.current_span().end);
+                            Ok(match builtin_name.as_str() {
+                                "len" => Expr::ArrayLen {
+                                    array: Box::new(arg),
+                                    span,
+                                },
+                                "abs" => Expr::Abs {
+                                    value: Box::new(arg),
+                                    span,
+                                },
+                                "to_string" => Expr::ToString {
+                                    expr: Box::new(arg),
+                                    span,
+                                },
+                                "char_to_string" => Expr::CharToString {
+                                    expr: Box::new(arg),
+                                    span,
+                                },
+                                "trim" => Expr::Trim {
+                                    string: Box::new(arg),
+                                    span,
+                                },
+                                _ => unreachable!(),
+                            })
+                        })())
+                    }
+                    "min" | "max" | "str_index" | "char_at" | "str_contains" | "split_count" => {
+                        self.advance();
+                        self.advance();
+                        Some((|| {
+                            let arg1 = self.parse_expression()?;
+                            self.expect_token(Token::Comma)?;
+                            let arg2 = self.parse_expression()?;
+                            self.expect_token(Token::RightParen)?;
+                            let span = Span::new(start_span.start, self.current_span().end);
+                            Ok(match builtin_name.as_str() {
+                                "min" => Expr::Min {
+                                    left: Box::new(arg1),
+                                    right: Box::new(arg2),
+                                    span,
+                                },
+                                "max" => Expr::Max {
+                                    left: Box::new(arg1),
+                                    right: Box::new(arg2),
+                                    span,
+                                },
+                                "str_index" => Expr::StrIndex {
+                                    string: Box::new(arg1),
+                                    index: Box::new(arg2),
+                                    span,
+                                },
+                                "char_at" => Expr::CharAt {
+                                    string: Box::new(arg1),
+                                    index: Box::new(arg2),
+                                    span,
+                                },
+                                "str_contains" => Expr::StrContains {
+                                    string: Box::new(arg1),
+                                    char_code: Box::new(arg2),
+                                    span,
+                                },
+                                "split_count" => Expr::SplitCount {
+                                    string: Box::new(arg1),
+                                    separator: Box::new(arg2),
+                                    span,
+                                },
+                                _ => unreachable!(),
+                            })
+                        })())
+                    }
+                    "clamp" | "substring" => {
+                        self.advance();
+                        self.advance();
+                        Some((|| {
+                            let arg1 = self.parse_expression()?;
+                            self.expect_token(Token::Comma)?;
+                            let arg2 = self.parse_expression()?;
+                            self.expect_token(Token::Comma)?;
+                            let arg3 = self.parse_expression()?;
+                            self.expect_token(Token::RightParen)?;
+                            let span = Span::new(start_span.start, self.current_span().end);
+                            Ok(match builtin_name.as_str() {
+                                "clamp" => Expr::Clamp {
+                                    value: Box::new(arg1),
+                                    min_val: Box::new(arg2),
+                                    max_val: Box::new(arg3),
+                                    span,
+                                },
+                                "substring" => Expr::Substring {
+                                    string: Box::new(arg1),
+                                    start: Box::new(arg2),
+                                    length: Box::new(arg3),
+                                    span,
+                                },
+                                _ => unreachable!(),
+                            })
+                        })())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    // primary = NUMBER | FLOAT | BUILTIN_CALL | IDENTIFIER | 关键字(perform/resume/handle) | LAMBDA | '(' expression ')' | function_call
     pub(crate) fn parse_primary(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = if let Some(token) = self.peek() {
+        let mut was_parenthesized = false;
+        let mut expr = if let Some(builtin_res) = self.try_parse_builtin_primary() {
+            builtin_res
+        } else if let Some(token) = self.peek() {
             match &token.token {
                 Token::Number(value) => {
                     let value = *value;
@@ -979,11 +864,10 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Number { value, span })
                 }
                 Token::FloatLiteral(bits) => {
-                    // 浮点字面量存储为 f64::to_bits() 的 i64 表示
-                    let value = *bits;
+                    let value = f64::from_bits(*bits as u64);
                     let span = token.span;
                     self.advance();
-                    Ok(Expr::Number { value, span })
+                    Ok(Expr::Float { value, span })
                 }
                 Token::CharLiteral(value) => {
                     let value = *value;
@@ -1000,287 +884,101 @@ impl<'a> Parser<'a> {
                 Token::KwPerform => {
                     let span = token.span;
                     self.advance(); // consume 'perform'
-                                    // 解析tag：为避免将后续括号吞为函数调用，这里优先仅接受简单标识符或字面量
-                    let tag_expr = if let Some(tok) = self.peek() {
-                        match &tok.token {
-                            Token::Identifier(name) => {
-                                let name2 = name.clone();
-                                let s = tok.span;
+
+                    // 检查具名效应操作调用：`perform Ask.get_config()` / `perform Fail.raise("err")`
+                    let is_named_perform = matches!(
+                        (
+                            self.tokens.get(self.position).map(|t| &t.token),
+                            self.tokens.get(self.position + 1).map(|t| &t.token),
+                            self.tokens.get(self.position + 2).map(|t| &t.token),
+                            self.tokens.get(self.position + 3).map(|t| &t.token),
+                        ),
+                        (
+                            Some(Token::Identifier(_)),
+                            Some(Token::Dot),
+                            Some(Token::Identifier(_)),
+                            Some(Token::LeftParen),
+                        )
+                    );
+
+                    if is_named_perform {
+                        let effect_name = match &self.peek().unwrap().token {
+                            Token::Identifier(n) => n.clone(),
+                            _ => unreachable!(),
+                        };
+                        self.advance(); // consume effect_name
+                        self.advance(); // consume '.'
+                        let op_name = match &self.peek().unwrap().token {
+                            Token::Identifier(n) => n.clone(),
+                            _ => unreachable!(),
+                        };
+                        self.advance(); // consume op_name
+                        self.advance(); // consume '('
+
+                        let mut args = Vec::new();
+                        if !matches!(self.peek().map(|t| &t.token), Some(Token::RightParen)) {
+                            args.push(self.parse_expression()?);
+                            while matches!(self.peek().map(|t| &t.token), Some(Token::Comma)) {
                                 self.advance();
-                                Expr::Identifier {
-                                    name: name2,
-                                    span: s,
+                                if matches!(self.peek().map(|t| &t.token), Some(Token::RightParen))
+                                {
+                                    break;
                                 }
+                                args.push(self.parse_expression()?);
                             }
-                            Token::Number(n) => {
-                                let s = tok.span;
-                                let v = *n;
+                        }
+
+                        if let Some(tok) = self.peek() {
+                            if matches!(tok.token, Token::RightParen) {
+                                let end_span = tok.span;
                                 self.advance();
-                                Expr::Number { value: v, span: s }
-                            }
-                            _ => {
-                                // 回退到通用表达式（可能仍会吞括号为调用，但覆盖常见用例）
-                                self.parse_expression()?
-                            }
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: "tag 表达式".to_string(),
-                        });
-                    };
-                    if let Some(tok) = self.peek() {
-                        if matches!(tok.token, Token::LeftParen) {
-                            self.advance();
-                        } else {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: "'('".to_string(),
-                                found: tok.token.clone(),
-                                span: tok.span,
-                            });
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: "'('".to_string(),
-                        });
-                    }
-                    let payload_opt = if let Some(tok) = self.peek() {
-                        if matches!(tok.token, Token::RightParen) {
-                            None
-                        } else {
-                            Some(self.parse_expression()?)
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: ")".to_string(),
-                        });
-                    };
-                    if let Some(tok) = self.peek() {
-                        if matches!(tok.token, Token::RightParen) {
-                            let end_span = tok.span;
-                            self.advance();
-                            let full_span = Span::new(span.start, end_span.end);
-                            Ok(Expr::EffectPerform {
-                                tag: Box::new(tag_expr),
-                                payload: Box::new(
-                                    payload_opt.unwrap_or(Expr::Unit { span: end_span }),
-                                ),
-                                span: full_span,
-                            })
-                        } else {
-                            Err(ParseError::UnexpectedToken {
-                                expected: ")".to_string(),
-                                found: tok.token.clone(),
-                                span: tok.span,
-                            })
-                        }
-                    } else {
-                        Err(ParseError::UnexpectedEof {
-                            expected: ")".to_string(),
-                        })
-                    }
-                }
-                Token::KwResume => {
-                    let span = token.span;
-                    self.advance(); // consume 'resume'
-                    if let Some(tok) = self.peek() {
-                        if matches!(tok.token, Token::LeftParen) {
-                            self.advance();
-                        } else {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: "'('".to_string(),
-                                found: tok.token.clone(),
-                                span: tok.span,
-                            });
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: "'('".to_string(),
-                        });
-                    }
-                    let value_expr = self.parse_expression()?;
-                    if let Some(tok) = self.peek() {
-                        if matches!(tok.token, Token::RightParen) {
-                            let end_span = tok.span;
-                            self.advance();
-                            let full_span = Span::new(span.start, end_span.end);
-                            Ok(Expr::EffectResume {
-                                value: Box::new(value_expr),
-                                span: full_span,
-                            })
-                        } else {
-                            Err(ParseError::UnexpectedToken {
-                                expected: ")".to_string(),
-                                found: tok.token.clone(),
-                                span: tok.span,
-                            })
-                        }
-                    } else {
-                        Err(ParseError::UnexpectedEof {
-                            expected: ")".to_string(),
-                        })
-                    }
-                }
-                Token::KwHandle => {
-                    let span = token.span;
-                    self.advance(); // consume 'handle'
-                                    // 同 perform：优先解析简单标识符/数字作为tag
-                    let tag_expr = if let Some(tok) = self.peek() {
-                        match &tok.token {
-                            Token::Identifier(name) => {
-                                let s = tok.span;
-                                let name2 = name.clone();
-                                self.advance();
-                                Expr::Identifier {
-                                    name: name2,
-                                    span: s,
-                                }
-                            }
-                            Token::Number(n) => {
-                                let s = tok.span;
-                                let v = *n;
-                                self.advance();
-                                Expr::Number { value: v, span: s }
-                            }
-                            _ => self.parse_expression()?,
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: "tag 表达式".to_string(),
-                        });
-                    };
-                    if let Some(tok) = self.peek() {
-                        if matches!(tok.token, Token::LeftParen) {
-                            self.advance();
-                        } else {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: "'('".to_string(),
-                                found: tok.token.clone(),
-                                span: tok.span,
-                            });
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: "'('".to_string(),
-                        });
-                    }
-                    let param_name = if let Some(tok) = self.peek() {
-                        if let Token::Identifier(s) = &tok.token {
-                            let s2 = s.clone();
-                            self.advance();
-                            s2
-                        } else {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: "标识符".to_string(),
-                                found: tok.token.clone(),
-                                span: tok.span,
-                            });
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: "标识符".to_string(),
-                        });
-                    };
-                    if let Some(tok) = self.peek() {
-                        if matches!(tok.token, Token::RightParen) {
-                            self.advance();
-                        } else {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: ")".to_string(),
-                                found: tok.token.clone(),
-                                span: tok.span,
-                            });
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: ")".to_string(),
-                        });
-                    }
-                    if let Some(tok) = self.peek() {
-                        if matches!(tok.token, Token::LeftBrace) {
-                            self.advance();
-                        } else {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: "'{'".to_string(),
-                                found: tok.token.clone(),
-                                span: tok.span,
-                            });
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: "'{'".to_string(),
-                        });
-                    }
-                    let handler_expr = self.parse_expression()?;
-                    if let Some(tok) = self.peek() {
-                        if matches!(tok.token, Token::RightBrace) {
-                            self.advance();
-                        } else {
-                            return Err(ParseError::UnexpectedToken {
-                                expected: "'}'".to_string(),
-                                found: tok.token.clone(),
-                                span: tok.span,
-                            });
-                        }
-                    } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: "'}'".to_string(),
-                        });
-                    }
-                    if let Some(tok) = self.peek() {
-                        match &tok.token {
-                            Token::KwIn => {
-                                self.advance();
-                            }
-                            Token::Identifier(id) if id == "in" => {
-                                self.advance();
-                            }
-                            _ => {
-                                return Err(ParseError::UnexpectedToken {
-                                    expected: "in".to_string(),
+                                Ok(Expr::EffectPerformNamed {
+                                    effect_name,
+                                    op_name,
+                                    args,
+                                    span: Span::new(span.start, end_span.end),
+                                })
+                            } else {
+                                Err(ParseError::UnexpectedToken {
+                                    expected: "')'".to_string(),
                                     found: tok.token.clone(),
                                     span: tok.span,
-                                });
+                                })
                             }
+                        } else {
+                            Err(ParseError::UnexpectedEof {
+                                expected: "')'".to_string(),
+                            })
                         }
                     } else {
-                        return Err(ParseError::UnexpectedEof {
-                            expected: "in".to_string(),
-                        });
-                    }
-                    let body_expr = self.parse_expression()?;
-                    let full_span = Span::new(span.start, body_expr.span().end);
-                    Ok(Expr::EffectHandle {
-                        tag: Box::new(tag_expr),
-                        param: param_name,
-                        handler: Box::new(handler_expr),
-                        body: Box::new(body_expr),
-                        span: full_span,
-                    })
-                }
-                Token::Identifier(name) => {
-                    let name = name.clone();
-                    let span = token.span;
-                    self.advance();
-
-                    // 检查是否为布尔字面量
-                    if name == "true" {
-                        Ok(Expr::Boolean { value: true, span })
-                    } else if name == "false" {
-                        Ok(Expr::Boolean { value: false, span })
-                    } else if name == "match" {
-                        // 回退并解析match表达式
-                        self.position -= 1;
-                        self.parse_match()
-                    } else if name == "if" {
-                        // 回退并解析if表达式
-                        self.position -= 1;
-                        self.parse_if()
-                    } else if name == "while" {
-                        // 回退并解析while表达式
-                        self.position -= 1;
-                        self.parse_while()
-                    } else if name == "perform" {
-                        let tag_expr = self.parse_expression()?;
+                        // 遗留整数/标识符标签语法：perform tag(payload)
+                        let tag_expr = if let Some(tok) = self.peek() {
+                            match &tok.token {
+                                Token::Identifier(name) => {
+                                    let name2 = name.clone();
+                                    let s = tok.span;
+                                    self.advance();
+                                    Expr::Identifier {
+                                        name: name2,
+                                        span: s,
+                                    }
+                                }
+                                Token::Number(n) => {
+                                    let s = tok.span;
+                                    let v = *n;
+                                    self.advance();
+                                    Expr::Number { value: v, span: s }
+                                }
+                                _ => {
+                                    // 回退到通用表达式（可能仍会吞括号为调用，但覆盖常见用例）
+                                    self.parse_expression()?
+                                }
+                            }
+                        } else {
+                            return Err(ParseError::UnexpectedEof {
+                                expected: "tag 表达式".to_string(),
+                            });
+                        };
                         if let Some(tok) = self.peek() {
                             if matches!(tok.token, Token::LeftParen) {
                                 self.advance();
@@ -1331,46 +1029,78 @@ impl<'a> Parser<'a> {
                                 expected: ")".to_string(),
                             })
                         }
-                    } else if name == "resume" {
-                        if let Some(tok) = self.peek() {
-                            if matches!(tok.token, Token::LeftParen) {
-                                self.advance();
-                            } else {
-                                return Err(ParseError::UnexpectedToken {
-                                    expected: "'('".to_string(),
-                                    found: tok.token.clone(),
-                                    span: tok.span,
-                                });
+                    }
+                }
+                Token::KwResume => {
+                    let span = token.span;
+                    self.advance(); // consume 'resume'
+                    if let Some(tok) = self.peek() {
+                        if matches!(tok.token, Token::LeftParen) {
+                            self.advance();
+                        } else {
+                            return Err(ParseError::UnexpectedToken {
+                                expected: "'('".to_string(),
+                                found: tok.token.clone(),
+                                span: tok.span,
+                            });
+                        }
+                    } else {
+                        return Err(ParseError::UnexpectedEof {
+                            expected: "'('".to_string(),
+                        });
+                    }
+                    let value_expr = self.parse_expression()?;
+                    if let Some(tok) = self.peek() {
+                        if matches!(tok.token, Token::RightParen) {
+                            let end_span = tok.span;
+                            self.advance();
+                            let full_span = Span::new(span.start, end_span.end);
+                            Ok(Expr::EffectResume {
+                                value: Box::new(value_expr),
+                                span: full_span,
+                            })
+                        } else {
+                            Err(ParseError::UnexpectedToken {
+                                expected: ")".to_string(),
+                                found: tok.token.clone(),
+                                span: tok.span,
+                            })
+                        }
+                    } else {
+                        Err(ParseError::UnexpectedEof {
+                            expected: ")".to_string(),
+                        })
+                    }
+                }
+                Token::KwHandle => {
+                    let span = token.span;
+                    self.advance(); // consume 'handle'
+                    if self.is_legacy_handle() {
+                        // 遗留语法：`handle tag(param) { handler } in body`
+                        let tag_expr = if let Some(tok) = self.peek() {
+                            match &tok.token {
+                                Token::Identifier(name) => {
+                                    let s = tok.span;
+                                    let name2 = name.clone();
+                                    self.advance();
+                                    Expr::Identifier {
+                                        name: name2,
+                                        span: s,
+                                    }
+                                }
+                                Token::Number(n) => {
+                                    let s = tok.span;
+                                    let v = *n;
+                                    self.advance();
+                                    Expr::Number { value: v, span: s }
+                                }
+                                _ => self.parse_expression()?,
                             }
                         } else {
                             return Err(ParseError::UnexpectedEof {
-                                expected: "'('".to_string(),
+                                expected: "tag 表达式".to_string(),
                             });
-                        }
-                        let value_expr = self.parse_expression()?;
-                        if let Some(tok) = self.peek() {
-                            if matches!(tok.token, Token::RightParen) {
-                                let end_span = tok.span;
-                                self.advance();
-                                let full_span = Span::new(span.start, end_span.end);
-                                Ok(Expr::EffectResume {
-                                    value: Box::new(value_expr),
-                                    span: full_span,
-                                })
-                            } else {
-                                Err(ParseError::UnexpectedToken {
-                                    expected: ")".to_string(),
-                                    found: tok.token.clone(),
-                                    span: tok.span,
-                                })
-                            }
-                        } else {
-                            Err(ParseError::UnexpectedEof {
-                                expected: ")".to_string(),
-                            })
-                        }
-                    } else if name == "handle" {
-                        let tag_expr = self.parse_expression()?;
+                        };
                         if let Some(tok) = self.peek() {
                             if matches!(tok.token, Token::LeftParen) {
                                 self.advance();
@@ -1479,6 +1209,33 @@ impl<'a> Parser<'a> {
                             body: Box::new(body_expr),
                             span: full_span,
                         })
+                    } else {
+                        // 结构化语法：`handle body_expr { Ask.get_config() => resume("val"), return(v) => v }`
+                        self.parse_structured_handle(span)
+                    }
+                }
+                Token::Identifier(name) => {
+                    let name = name.clone();
+                    let span = token.span;
+                    self.advance();
+
+                    // 检查是否为布尔字面量
+                    if name == "true" {
+                        Ok(Expr::Boolean { value: true, span })
+                    } else if name == "false" {
+                        Ok(Expr::Boolean { value: false, span })
+                    } else if name == "match" {
+                        // 回退并解析match表达式
+                        self.position -= 1;
+                        self.parse_match()
+                    } else if name == "if" {
+                        // 回退并解析if表达式
+                        self.position -= 1;
+                        self.parse_if()
+                    } else if name == "while" {
+                        // 回退并解析while表达式
+                        self.position -= 1;
+                        self.parse_while()
                     } else if let Some(module_access) =
                         self.try_parse_module_symbol_access(&name, span)
                     {
@@ -1804,54 +1561,71 @@ impl<'a> Parser<'a> {
                     self.parse_lambda_no_params()
                 }
                 Token::LeftParen => {
+                    let start_span = token.span;
                     self.advance(); // consume '('
-                    let first_expr = self.parse_expression()?;
-
-                    if let Some(token) = self.peek() {
-                        if matches!(token.token, Token::RightParen) {
-                            // 单表达式 + ')' → 括号分组
+                    // 空括号 `()` 解析为 Unit 字面量
+                    if let Some(next) = self.peek() {
+                        if matches!(next.token, Token::RightParen) {
+                            let end_span = next.span;
                             self.advance(); // consume ')'
-                            Ok(first_expr)
-                        } else if matches!(token.token, Token::Comma) {
-                            // 逗号 → 元组字面量
-                            let start_span = first_expr.span();
-                            self.advance(); // consume ','
-                            let mut elements = vec![first_expr];
-                            loop {
-                                let elem = self.parse_expression()?;
-                                elements.push(elem);
-                                if let Some(tok) = self.peek() {
-                                    if matches!(tok.token, Token::Comma) {
-                                        self.advance(); // consume ','
-                                    } else if matches!(tok.token, Token::RightParen) {
-                                        self.advance(); // consume ')'
-                                        break;
-                                    } else {
-                                        return Err(ParseError::UnexpectedToken {
-                                            expected: "',' or ')'".to_string(),
-                                            found: tok.token.clone(),
-                                            span: tok.span,
-                                        });
-                                    }
-                                } else {
-                                    return Err(ParseError::UnexpectedEof {
-                                        expected: "',' or ')'".to_string(),
-                                    });
-                                }
-                            }
-                            let end_span = elements.last().unwrap().span();
-                            let span = Span::new(start_span.start, end_span.end);
-                            Ok(Expr::TupleLiteral { elements, span })
-                        } else {
-                            Err(ParseError::UnexpectedToken {
-                                expected: "',' or ')'".to_string(),
-                                found: token.token.clone(),
-                                span: token.span,
+                            Ok(Expr::Unit {
+                                span: Span::new(start_span.start, end_span.end),
                             })
+                        } else {
+                            let first_expr = self.parse_expression()?;
+
+                            if let Some(token) = self.peek() {
+                                if matches!(token.token, Token::RightParen) {
+                                    // 单表达式 + ')' → 括号分组；标记 was_parenthesized 以阻止 UFCS 误改写 `(s.cb)(42)`
+                                    self.advance(); // consume ')'
+                                    was_parenthesized = true;
+                                    Ok(first_expr)
+                                } else if matches!(token.token, Token::Comma) {
+                                    // 逗号 → 元组字面量
+                                    let tuple_start = first_expr.span();
+                                    self.advance(); // consume ','
+                                    let mut elements = vec![first_expr];
+                                    loop {
+                                        let elem = self.parse_expression()?;
+                                        elements.push(elem);
+                                        if let Some(tok) = self.peek() {
+                                            if matches!(tok.token, Token::Comma) {
+                                                self.advance(); // consume ','
+                                            } else if matches!(tok.token, Token::RightParen) {
+                                                self.advance(); // consume ')'
+                                                break;
+                                            } else {
+                                                return Err(ParseError::UnexpectedToken {
+                                                    expected: "',' or ')'".to_string(),
+                                                    found: tok.token.clone(),
+                                                    span: tok.span,
+                                                });
+                                            }
+                                        } else {
+                                            return Err(ParseError::UnexpectedEof {
+                                                expected: "',' or ')'".to_string(),
+                                            });
+                                        }
+                                    }
+                                    let end_span = elements.last().unwrap().span();
+                                    let span = Span::new(tuple_start.start, end_span.end);
+                                    Ok(Expr::TupleLiteral { elements, span })
+                                } else {
+                                    Err(ParseError::UnexpectedToken {
+                                        expected: "',' or ')'".to_string(),
+                                        found: token.token.clone(),
+                                        span: token.span,
+                                    })
+                                }
+                            } else {
+                                Err(ParseError::UnexpectedEof {
+                                    expected: "',' or ')'".to_string(),
+                                })
+                            }
                         }
                     } else {
                         Err(ParseError::UnexpectedEof {
-                            expected: "',' or ')'".to_string(),
+                            expected: "表达式或 ')'".to_string(),
                         })
                     }
                 }
@@ -1954,18 +1728,33 @@ impl<'a> Parser<'a> {
                                 self.advance();
 
                                 // 方法调用解糖：obj.method(args) → method(obj, args)
-                                if let Expr::FieldAccess { object, field, span: field_span } = &expr {
-                                    let mut method_args = vec![object.as_ref().clone()];
-                                    method_args.extend(args.iter().cloned());
-                                    let call_span = Span::new(field_span.start, end_span.end);
-                                    expr = Expr::FunctionCall {
-                                        function: Box::new(Expr::Identifier {
-                                            name: field.clone(),
-                                            span: *field_span,
-                                        }),
-                                        args: method_args,
-                                        span: call_span,
-                                    };
+                                // 但加括号的 `(s.cb)(args)` 表示调用字段中存储的函数值，不执行 UFCS 解糖
+                                if !was_parenthesized {
+                                    if let Expr::FieldAccess {
+                                        object,
+                                        field,
+                                        span: field_span,
+                                    } = &expr
+                                    {
+                                        let mut method_args = vec![object.as_ref().clone()];
+                                        method_args.extend(args.iter().cloned());
+                                        let call_span = Span::new(field_span.start, end_span.end);
+                                        expr = Expr::FunctionCall {
+                                            function: Box::new(Expr::Identifier {
+                                                name: field.clone(),
+                                                span: *field_span,
+                                            }),
+                                            args: method_args,
+                                            span: call_span,
+                                        };
+                                    } else {
+                                        let span = Span::new(expr.span().start, end_span.end);
+                                        expr = Expr::FunctionCall {
+                                            function: Box::new(expr),
+                                            args,
+                                            span,
+                                        };
+                                    }
                                 } else {
                                     let span = Span::new(expr.span().start, end_span.end);
                                     expr = Expr::FunctionCall {
@@ -1974,6 +1763,7 @@ impl<'a> Parser<'a> {
                                         span,
                                     };
                                 }
+                                was_parenthesized = false;
                             } else {
                                 return Err(ParseError::UnexpectedToken {
                                     expected: "')'".to_string(),
@@ -1989,6 +1779,7 @@ impl<'a> Parser<'a> {
                     }
                     Token::LeftBracket => {
                         progressed = true;
+                        was_parenthesized = false;
                         self.advance(); // consume '['
                         let index_expr = self.parse_expression()?;
                         if let Some(close) = self.peek() {
@@ -2016,6 +1807,7 @@ impl<'a> Parser<'a> {
                     }
                     Token::Dot => {
                         progressed = true;
+                        was_parenthesized = false;
                         self.advance(); // consume '.'
                         if let Some(field_token) = self.peek() {
                             if let Token::Identifier(field_name) = &field_token.token {
@@ -2083,6 +1875,235 @@ impl<'a> Parser<'a> {
         }
 
         Ok(expr)
+    }
+
+    /// 前瞻判断当前 `handle` 是否为遗留语法 `handle tag(param) { handler } in body`
+    fn is_legacy_handle(&self) -> bool {
+        let p = self.position;
+        let matches_prefix = matches!(
+            (
+                self.tokens.get(p).map(|t| &t.token),
+                self.tokens.get(p + 1).map(|t| &t.token),
+                self.tokens.get(p + 2).map(|t| &t.token),
+                self.tokens.get(p + 3).map(|t| &t.token),
+                self.tokens.get(p + 4).map(|t| &t.token),
+            ),
+            (
+                Some(Token::Number(_) | Token::Identifier(_)),
+                Some(Token::LeftParen),
+                Some(Token::Identifier(_)),
+                Some(Token::RightParen),
+                Some(Token::LeftBrace),
+            )
+        );
+        if !matches_prefix {
+            return false;
+        }
+        // 扫描匹配的 `{ ... }`，检查右大括号之后是否紧跟 `in`
+        let mut depth = 0usize;
+        let mut idx = p + 4;
+        while let Some(tok) = self.tokens.get(idx) {
+            match tok.token {
+                Token::LeftBrace => depth += 1,
+                Token::RightBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(
+                            self.tokens.get(idx + 1).map(|t| &t.token),
+                            Some(Token::KwIn) | Some(Token::Identifier(_)) if match self.tokens.get(idx + 1).map(|t| &t.token) {
+                                Some(Token::KwIn) => true,
+                                Some(Token::Identifier(id)) => id == "in",
+                                _ => false,
+                            }
+                        );
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    /// 解析结构化 handle 表达式：
+    /// `handle body_expr { Ask.get_config() => resume("val"), return(v) => v }`
+    fn parse_structured_handle(&mut self, handle_span: Span) -> Result<Expr, ParseError> {
+        let body = Box::new(self.parse_expression()?);
+        self.expect_token(Token::LeftBrace)?;
+
+        let mut arms = Vec::new();
+        let mut return_clause = None;
+
+        while let Some(tok) = self.peek() {
+            if matches!(tok.token, Token::RightBrace) {
+                break;
+            }
+            if matches!(tok.token, Token::Comma | Token::Semicolon) {
+                self.advance();
+                continue;
+            }
+
+            if matches!(tok.token, Token::KwReturn) {
+                let rc_start = tok.span;
+                self.advance(); // consume 'return'
+                self.expect_token(Token::LeftParen)?;
+                let param = if let Some(ptok) = self.peek() {
+                    if let Token::Identifier(p) = &ptok.token {
+                        let p = p.clone();
+                        self.advance();
+                        p
+                    } else {
+                        return Err(ParseError::UnexpectedToken {
+                            expected: "return 子句参数名".to_string(),
+                            found: ptok.token.clone(),
+                            span: ptok.span,
+                        });
+                    }
+                } else {
+                    return Err(ParseError::UnexpectedEof {
+                        expected: "return 子句参数名".to_string(),
+                    });
+                };
+                self.expect_token(Token::RightParen)?;
+                if matches!(
+                    self.peek().map(|t| &t.token),
+                    Some(Token::FatArrow | Token::Arrow)
+                ) {
+                    self.advance();
+                } else if let Some(t) = self.peek() {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: "'=>' 或 '->'".to_string(),
+                        found: t.token.clone(),
+                        span: t.span,
+                    });
+                } else {
+                    return Err(ParseError::UnexpectedEof {
+                        expected: "'=>'".to_string(),
+                    });
+                }
+                let rc_body = self.parse_expression()?;
+                let rc_end = rc_body.span();
+                return_clause = Some(Box::new(karte_hir::EffectReturnClause {
+                    param,
+                    body: rc_body,
+                    span: Span::new(rc_start.start, rc_end.end),
+                }));
+            } else {
+                let arm_start = tok.span;
+                let effect_name = if let Token::Identifier(n) = &tok.token {
+                    let n = n.clone();
+                    self.advance();
+                    n
+                } else {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: "效应名或 'return'".to_string(),
+                        found: tok.token.clone(),
+                        span: tok.span,
+                    });
+                };
+                self.expect_token(Token::Dot)?;
+                let op_name = if let Some(op_tok) = self.peek() {
+                    if let Token::Identifier(n) = &op_tok.token {
+                        let n = n.clone();
+                        self.advance();
+                        n
+                    } else {
+                        return Err(ParseError::UnexpectedToken {
+                            expected: "效应操作名".to_string(),
+                            found: op_tok.token.clone(),
+                            span: op_tok.span,
+                        });
+                    }
+                } else {
+                    return Err(ParseError::UnexpectedEof {
+                        expected: "效应操作名".to_string(),
+                    });
+                };
+                self.expect_token(Token::LeftParen)?;
+                let mut params = Vec::new();
+                while let Some(ptok) = self.peek() {
+                    if matches!(ptok.token, Token::RightParen) {
+                        break;
+                    }
+                    if let Token::Identifier(p) = &ptok.token {
+                        params.push(p.clone());
+                        self.advance();
+                    } else if matches!(ptok.token, Token::Underscore) {
+                        params.push("_".to_string());
+                        self.advance();
+                    } else {
+                        return Err(ParseError::UnexpectedToken {
+                            expected: "处理器参数名".to_string(),
+                            found: ptok.token.clone(),
+                            span: ptok.span,
+                        });
+                    }
+                    if matches!(self.peek().map(|t| &t.token), Some(Token::Comma)) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_token(Token::RightParen)?;
+                if matches!(
+                    self.peek().map(|t| &t.token),
+                    Some(Token::FatArrow | Token::Arrow)
+                ) {
+                    self.advance();
+                } else if let Some(t) = self.peek() {
+                    return Err(ParseError::UnexpectedToken {
+                        expected: "'=>' 或 '->'".to_string(),
+                        found: t.token.clone(),
+                        span: t.span,
+                    });
+                } else {
+                    return Err(ParseError::UnexpectedEof {
+                        expected: "'=>'".to_string(),
+                    });
+                }
+                let arm_body = self.parse_expression()?;
+                let arm_end = arm_body.span();
+                arms.push(karte_hir::EffectHandlerArm {
+                    effect_name,
+                    op_name,
+                    params,
+                    body: arm_body,
+                    span: Span::new(arm_start.start, arm_end.end),
+                });
+            }
+
+            if matches!(
+                self.peek().map(|t| &t.token),
+                Some(Token::Comma | Token::Semicolon)
+            ) {
+                self.advance();
+            }
+        }
+
+        let end_span = if let Some(tok) = self.peek() {
+            if matches!(tok.token, Token::RightBrace) {
+                let s = tok.span;
+                self.advance();
+                s
+            } else {
+                return Err(ParseError::UnexpectedToken {
+                    expected: "'}'".to_string(),
+                    found: tok.token.clone(),
+                    span: tok.span,
+                });
+            }
+        } else {
+            return Err(ParseError::UnexpectedEof {
+                expected: "'}'".to_string(),
+            });
+        };
+
+        Ok(Expr::EffectHandleStructured {
+            body,
+            arms,
+            return_clause,
+            span: Span::new(handle_span.start, end_span.end),
+        })
     }
 
     /// 解析match表达式: match expr { pattern1 -> expr1, pattern2 -> expr2, ... }
@@ -2190,6 +2211,7 @@ impl<'a> Parser<'a> {
                     let looks_like_arm_start = matches!(token.token,
                         Token::Identifier(_)
                         | Token::Number(_)
+                        | Token::FloatLiteral(_)
                         | Token::StringLiteral(_)
                         | Token::CharLiteral(_)
                         | Token::LeftParen
@@ -2215,7 +2237,6 @@ impl<'a> Parser<'a> {
                 let end_span = token.span;
                 self.advance(); // consume '}'
                 let span = Span::new(start_span.start, end_span.end);
-                let arms = Self::desugar_nested_match_patterns(arms);
                 Ok(Expr::Match { expr, arms, span })
             } else {
                 Err(ParseError::UnexpectedToken {
@@ -2568,16 +2589,32 @@ impl<'a> Parser<'a> {
                     pattern: karte_hir::Pattern::Wildcard { span: else_span },
                     body: else_expr,
                     guard: None,
-                    span: then_span,
+                    span: else_span,
                 },
             ]
         } else {
+            // 无 else 分支时降糖为 2 分支 match（补齐 `_ => ()`），确保穷尽性检查通过且整体返回 `()`
+            let unit_span = Span::new(then_span.end, then_span.end);
+            let wrapped_then = Expr::Block {
+                statements: vec![karte_hir::Statement::Expression {
+                    expr: then_branch,
+                    span: then_span,
+                }],
+                final_expr: None,
+                span: then_span,
+            };
             vec![
                 karte_hir::MatchArm {
                     pattern,
-                    body: then_branch,
+                    body: wrapped_then,
                     guard: None,
                     span: then_span,
+                },
+                karte_hir::MatchArm {
+                    pattern: karte_hir::Pattern::Wildcard { span: unit_span },
+                    body: Expr::Unit { span: unit_span },
+                    guard: None,
+                    span: unit_span,
                 },
             ]
         };
@@ -2809,283 +2846,6 @@ impl<'a> Parser<'a> {
             Err(ParseError::UnexpectedEof {
                 expected: "'..' or '..=' or '{'".to_string(),
             })
-        }
-    }
-
-    /// 将嵌套构造器模式转换为一组嵌套的 match 表达式。
-    /// 例如：
-    ///   Result::Ok(Color::Red) -> 1
-    ///   Result::Ok(Color::Green) -> 2
-    ///   Result::Err -> 0
-    /// 转换为：
-    ///   Result::Ok(__karte__0) -> match __karte__0 {
-    ///       Color::Red -> 1,
-    ///       Color::Green -> 2,
-    ///   },
-    ///   Result::Err -> 0
-    fn desugar_nested_match_patterns(
-        arms: Vec<karte_hir::MatchArm>,
-    ) -> Vec<karte_hir::MatchArm> {
-        use karte_hir::{Expr, MatchArm, Pattern};
-
-        let has_nested = arms
-            .iter()
-            .any(|arm| Self::pattern_has_nested(&arm.pattern));
-        if !has_nested {
-            return arms;
-        }
-
-        let mut result: Vec<MatchArm> = Vec::new();
-        let mut counter: u64 = 0;
-        let mut processed: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-
-        for i in 0..arms.len() {
-            if processed.contains(&i) {
-                continue;
-            }
-
-            let arm = &arms[i];
-            let outer_key = Self::outer_constructor_key(&arm.pattern);
-
-            if outer_key.is_none() {
-                result.push(arm.clone());
-                processed.insert(i);
-                continue;
-            }
-
-            let key = outer_key.unwrap();
-
-            let args = Self::get_pattern_args(&arm.pattern);
-            let has_nested = args.iter().any(|a| Self::is_nested_pattern(a));
-
-            if !has_nested {
-                result.push(arm.clone());
-                processed.insert(i);
-                continue;
-            }
-
-            let has_non_ctor_arg = args.iter().any(|a| {
-                !Self::is_nested_pattern(a) && !matches!(a, Pattern::Wildcard { .. })
-            });
-            if has_non_ctor_arg {
-                result.push(arm.clone());
-                processed.insert(i);
-                continue;
-            }
-
-            let mut indices = vec![i];
-            for j in (i + 1)..arms.len() {
-                if processed.contains(&j) {
-                    continue;
-                }
-                if let Some(other_key) = Self::outer_constructor_key(&arms[j].pattern) {
-                    if other_key == key {
-                        indices.push(j);
-                    }
-                }
-            }
-
-            if indices.len() == 0 {
-                continue;
-            }
-
-            let first_pattern = &arms[indices[0]].pattern;
-            let nested_arg_index = Self::find_first_nested_arg_index(first_pattern);
-
-            if nested_arg_index.is_none() {
-                for &idx in &indices {
-                    result.push(arms[idx].clone());
-                    processed.insert(idx);
-                }
-                continue;
-            }
-            let arg_idx = nested_arg_index.unwrap();
-
-            let all_same = indices.iter().all(|&idx| {
-                Self::find_first_nested_arg_index(&arms[idx].pattern) == Some(arg_idx)
-            });
-
-            if !all_same {
-                for &idx in &indices {
-                    result.push(arms[idx].clone());
-                    processed.insert(idx);
-                }
-                continue;
-            }
-
-            let all_covered = indices.iter().all(|&idx| {
-                let inner = Self::extract_nested_pattern(&arms[idx].pattern, arg_idx);
-                matches!(inner, Pattern::Constructor { .. } | Pattern::QualifiedConstructor { .. }
-                    | Pattern::Number { .. } | Pattern::Boolean { .. })
-            });
-
-            if !all_covered {
-                for &idx in &indices {
-                    result.push(arms[idx].clone());
-                    processed.insert(idx);
-                }
-                continue;
-            }
-
-            let temp_name = format!("__karte__{}", counter);
-            counter += 1;
-
-            let new_outer_pattern =
-                Self::replace_nested_arg_with_variable(first_pattern, arg_idx, &temp_name);
-
-            let mut inner_arms: Vec<MatchArm> = Vec::new();
-            for &idx in &indices {
-                let inner_pattern =
-                    Self::extract_nested_pattern(&arms[idx].pattern, arg_idx);
-                let mut inner_arm = arms[idx].clone();
-                inner_arm.pattern = inner_pattern;
-                inner_arms.push(inner_arm);
-            }
-            for j in 0..arms.len() {
-                if !indices.contains(&j) {
-                    let fallback_arm = &arms[j];
-                    if matches!(&fallback_arm.pattern, Pattern::Wildcard { .. }) {
-                        inner_arms.push(fallback_arm.clone());
-                    }
-                }
-            }
-            inner_arms = Self::desugar_nested_match_patterns(inner_arms);
-
-            let inner_match = Expr::Match {
-                expr: Box::new(Expr::Identifier {
-                    name: temp_name.clone(),
-                    span: Span::new(0, 0),
-                }),
-                arms: inner_arms,
-                span: Span::new(0, 0),
-            };
-
-            let first_arm_span = arms[indices[0]].span;
-
-            result.push(MatchArm {
-                pattern: new_outer_pattern,
-                body: inner_match,
-                guard: None,
-                span: first_arm_span,
-            });
-
-            for &idx in &indices {
-                processed.insert(idx);
-            }
-        }
-
-        result
-    }
-
-    fn is_constructor_pattern(pattern: &karte_hir::Pattern) -> bool {
-        matches!(
-            pattern,
-            karte_hir::Pattern::Constructor { .. } | karte_hir::Pattern::QualifiedConstructor { .. }
-        )
-    }
-
-    /// 检查是否为需要 desugar 的嵌套模式（构造器、数字字面量、布尔字面量）
-    fn is_nested_pattern(pattern: &karte_hir::Pattern) -> bool {
-        matches!(
-            pattern,
-            karte_hir::Pattern::Constructor { .. }
-            | karte_hir::Pattern::QualifiedConstructor { .. }
-            | karte_hir::Pattern::Number { .. }
-            | karte_hir::Pattern::Boolean { .. }
-        )
-    }
-
-    fn pattern_has_nested_constructor(pattern: &karte_hir::Pattern) -> bool {
-        let args = Self::get_pattern_args(pattern);
-        args.iter().any(|a| Self::is_constructor_pattern(a))
-    }
-
-    /// 检查模式是否包含需要 desugar 的嵌套模式（构造器、字面量）
-    fn pattern_has_nested(pattern: &karte_hir::Pattern) -> bool {
-        let args = Self::get_pattern_args(pattern);
-        args.iter().any(|a| Self::is_nested_pattern(a))
-    }
-
-    fn outer_constructor_key(pattern: &karte_hir::Pattern) -> Option<String> {
-        match pattern {
-            karte_hir::Pattern::Constructor { name, .. } => Some(name.clone()),
-            karte_hir::Pattern::QualifiedConstructor {
-                type_name,
-                constructor_name,
-                ..
-            } => Some(format!("{}::{}", type_name, constructor_name)),
-            _ => None,
-        }
-    }
-
-    fn get_pattern_args(pattern: &karte_hir::Pattern) -> &[karte_hir::Pattern] {
-        match pattern {
-            karte_hir::Pattern::Constructor { args, .. }
-            | karte_hir::Pattern::QualifiedConstructor { args, .. } => args,
-            _ => &[],
-        }
-    }
-
-    fn find_first_nested_arg_index(pattern: &karte_hir::Pattern) -> Option<usize> {
-        let args = Self::get_pattern_args(pattern);
-        args.iter().position(|a| Self::is_nested_pattern(a))
-    }
-
-    fn replace_nested_arg_with_variable(
-        pattern: &karte_hir::Pattern,
-        arg_idx: usize,
-        var_name: &str,
-    ) -> karte_hir::Pattern {
-        let new_var = karte_hir::Pattern::Variable {
-            name: var_name.to_string(),
-            span: Span::new(0, 0),
-        };
-
-        match pattern {
-            karte_hir::Pattern::Constructor { name, args, span } => {
-                let mut new_args = args.clone();
-                if arg_idx < new_args.len() {
-                    new_args[arg_idx] = new_var;
-                }
-                karte_hir::Pattern::Constructor {
-                    name: name.clone(),
-                    args: new_args,
-                    span: *span,
-                }
-            }
-            karte_hir::Pattern::QualifiedConstructor {
-                type_name,
-                constructor_name,
-                args,
-                span,
-            } => {
-                let mut new_args = args.clone();
-                if arg_idx < new_args.len() {
-                    new_args[arg_idx] = new_var;
-                }
-                karte_hir::Pattern::QualifiedConstructor {
-                    type_name: type_name.clone(),
-                    constructor_name: constructor_name.clone(),
-                    args: new_args,
-                    span: *span,
-                }
-            }
-            _ => pattern.clone(),
-        }
-    }
-
-    fn extract_nested_pattern(
-        pattern: &karte_hir::Pattern,
-        arg_idx: usize,
-    ) -> karte_hir::Pattern {
-        let args = Self::get_pattern_args(pattern);
-        if arg_idx < args.len() {
-            args[arg_idx].clone()
-        } else {
-            karte_hir::Pattern::Wildcard {
-                span: Span::new(0, 0),
-            }
         }
     }
 }

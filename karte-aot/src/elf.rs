@@ -17,10 +17,10 @@ const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 const EM_RISCV: u16 = 243;
 
-const PT_LOAD: u32 = 1;
-const PF_X: u32 = 1;
-const PF_W: u32 = 2;
-const PF_R: u32 = 4;
+pub const PT_LOAD: u32 = 1;
+pub const PF_X: u32 = 1;
+pub const PF_W: u32 = 2;
+pub const PF_R: u32 = 4;
 
 /// ELF64 文件头 (64 bytes)
 #[repr(C, packed)]
@@ -133,6 +133,11 @@ impl ElfWriter {
         self.code_base_addr
     }
 
+    /// 获取数据段基地址
+    pub fn data_base(&self) -> u64 {
+        self.data_base_addr
+    }
+
     /// 在代码段指定偏移写入 u64 (小端序)
     pub fn patch_u64_at(&mut self, offset: usize, value: u64) {
         let bytes = value.to_le_bytes();
@@ -157,17 +162,34 @@ impl ElfWriter {
         let phdr_offset = ehdr_size;
         let headers_total = ehdr_size + phdr_size * num_phdrs;
 
-        // 代码段在文件中的偏移 (页对齐)
-        let page_size: u64 = 0x1000;
+        // 代码段与数据段在文件中的偏移 (页对齐；AArch64 按 64KB 对齐兼容 4KB/64KB 内核)
+        let page_size: u64 = match self.arch {
+            ElfArch::AArch64 => 0x10000,
+            ElfArch::X86_64 | ElfArch::Riscv64 => 0x1000,
+        };
         let code_file_offset = align_up(headers_total as u64, page_size);
 
         // 数据段紧跟代码段 (页对齐)
-        let data_file_offset = code_file_offset + align_up(self.code_segment.len() as u64, page_size);
+        let data_file_offset =
+            code_file_offset + align_up(self.code_segment.len() as u64, page_size);
 
         // 虚拟地址
         let code_vaddr = self.code_base_addr;
         let data_vaddr = self.data_base_addr;
         let entry_vaddr = code_vaddr + self.entry_offset as u64;
+
+        if !self.data_segment.is_empty() {
+            let code_end = code_vaddr.saturating_add(self.code_segment.len() as u64);
+            if code_end > data_vaddr {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "ELF code segment [0x{:X}..0x{:X}) overlaps data segment at 0x{:X}",
+                        code_vaddr, code_end, data_vaddr
+                    ),
+                ));
+            }
+        }
 
         let e_machine = match self.arch {
             ElfArch::X86_64 => EM_X86_64,
@@ -204,10 +226,10 @@ impl ElfWriter {
         ehdr.e_ident[6] = EV_CURRENT;
         ehdr.e_ident[7] = ELFOSABI_NONE;
 
-        // 构建 PT_LOAD for code
+        // 构建 PT_LOAD for code (严格 W^X: 只读 + 可执行，禁止写入)
         let code_phdr = Elf64Phdr {
             p_type: PT_LOAD,
-            p_flags: PF_R | PF_W | PF_X,
+            p_flags: PF_R | PF_X,
             p_offset: code_file_offset,
             p_vaddr: code_vaddr,
             p_paddr: code_vaddr,

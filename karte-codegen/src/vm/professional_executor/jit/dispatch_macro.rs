@@ -203,6 +203,38 @@ macro_rules! dispatch_compile_instruction {
                 $self.compile_panic($cb, $ctx_expr)
             }
 
+            // ==================== One-shot Fiber 运行时操作 ====================
+            Instruction::FiberCreate { dst, entry_fn, arg, stack_size, .. } => {
+                $self.compile_fiber_create(dst, entry_fn, arg, *stack_size, $cb, $ctx_expr)
+            }
+            Instruction::FiberEnter { dst, handle, .. } => {
+                $self.compile_fiber_enter(dst, handle, $cb, $ctx_expr)
+            }
+            Instruction::FiberSuspend { dst, tag, payload, .. } => {
+                $self.compile_fiber_suspend(dst, tag, payload, $cb, $ctx_expr)
+            }
+            Instruction::FiberResume { dst, handle, value, .. } => {
+                $self.compile_fiber_resume(dst, handle, value, $cb, $ctx_expr)
+            }
+            Instruction::FiberAbort { handle, .. } => {
+                $self.compile_fiber_abort(handle, $cb, $ctx_expr)
+            }
+            Instruction::FiberDestroy { handle, .. } => {
+                $self.compile_fiber_destroy(handle, $cb, $ctx_expr)
+            }
+            Instruction::FiberResult { dst, handle, .. } => {
+                $self.compile_fiber_result(dst, handle, $cb, $ctx_expr)
+            }
+            Instruction::FiberSuspendTag { dst, handle, .. } => {
+                $self.compile_fiber_suspend_tag(dst, handle, $cb, $ctx_expr)
+            }
+            Instruction::FiberSuspendPayload { dst, handle, .. } => {
+                $self.compile_fiber_suspend_payload(dst, handle, $cb, $ctx_expr)
+            }
+            Instruction::ExternCall { name, args, result, .. } => {
+                $self.compile_extern_call(name, args, result.as_ref(), $cb, $ctx_expr)
+            }
+
             // ==================== 其他指令 ====================
             Instruction::StructAlloc { .. } => {
                 Err("StructAlloc 应该已经被降级为 Alloc".into())

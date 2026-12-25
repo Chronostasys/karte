@@ -679,8 +679,8 @@ fn test_warp_shuffle() {
         },
         GirInstruction::Return,
     ]);
-    // WarpShuffle 当前用 CopyObject 近似
-    assert_has_op(&w, OP_COPY_OBJECT, "OpCopyObject (WarpShuffle 近似)");
+    // WarpShuffle 使用规范 SPIR-V Subgroup Shuffle (OpGroupNonUniformShuffle = 345)
+    assert_has_op(&w, 345, "OpGroupNonUniformShuffle");
 }
 
 #[test]
@@ -1014,9 +1014,11 @@ fn test_masked_global_load() {
         },
         GirInstruction::Return,
     ]);
-    assert_has_op(&w, OP_SELECT, "OpSelect");
+    // 使用 CFG 保护：OpSelectionMerge (247) + OpBranchConditional (250) + OpLoad + OpPhi (245)
+    assert_has_op(&w, 247, "OpSelectionMerge");
+    assert_has_op(&w, OP_BRANCH_CONDITIONAL, "OpBranchConditional");
     assert_has_op(&w, OP_LOAD, "OpLoad");
-    assert_has_op(&w, OP_CONVERT_U_TO_PTR, "OpConvertUToPtr");
+    assert_has_op(&w, 245, "OpPhi");
 }
 
 #[test]
@@ -1028,8 +1030,10 @@ fn test_masked_global_store() {
         },
         GirInstruction::Return,
     ]);
+    // 使用 CFG 保护：OpSelectionMerge (247) + OpBranchConditional (250) + OpStore
+    assert_has_op(&w, 247, "OpSelectionMerge");
+    assert_has_op(&w, OP_BRANCH_CONDITIONAL, "OpBranchConditional");
     assert_has_op(&w, OP_STORE, "OpStore");
-    assert_has_op(&w, OP_CONVERT_U_TO_PTR, "OpConvertUToPtr");
 }
 
 // ============================================================
@@ -1768,14 +1772,12 @@ fn test_tile_expansion_tile_matmul_generates_fma_loop() {
     let expanded = expander.expand_program(&prog);
 
     let kernel = &expanded.kernels[0];
-    // 应包含 SharedLoad 和 Fma (从 shared memory 读数据并累加)
+    // 应包含 SharedLoad、Fma 和循环结构（从 shared memory 读已有 acc 并累加）
     assert!(kernel.instructions.iter().any(|i| matches!(i, GirInstruction::SharedLoad { .. })),
         "TileMatmul 应展开为含 SharedLoad");
     assert!(kernel.instructions.iter().any(|i| matches!(i, GirInstruction::Fma { .. })),
         "TileMatmul 应展开为含 Fma");
-    // Fma 指令数量应为 k 次 (内层循环)
-    let fma_count = kernel.instructions.iter().filter(|i| matches!(i, GirInstruction::Fma { .. })).count();
-    assert_eq!(fma_count, k, "TileMatmul 应展开为 k={} 次 Fma", k);
+    assert!(verify_gir_program(&expanded).is_ok(), "展开后的 TileMatmul 应通过 GIR 验证");
     // 不应有未展开的 TileMatmul
     assert!(!kernel.instructions.iter().any(|i| matches!(i, GirInstruction::TileMatmul { .. })),
         "不应有未展开的 TileMatmul");

@@ -457,10 +457,35 @@ impl RiscvCompiler {
             log::debug!("RISC-V 编译指令: {:?}", instruction);
         }
 
-        // RISC-V 特有的 Nop 处理
-        if let Instruction::Nop { .. } = instruction {
-            self.emit_nop(cb);
-            return Ok(());
+        // RISC-V 特有的 Nop 与内联 MemLoad64/MemStore64 处理（零 FFI 调用、零寄存器破坏）
+        match instruction {
+            Instruction::Nop { .. } => {
+                self.emit_nop(cb);
+                return Ok(());
+            }
+            Instruction::MemLoad64 { dst, addr, .. } => {
+                let rd = self.get_physical_register(dst)?;
+                let rs1 = self.get_physical_register(addr)?;
+                if rd != rs1 {
+                    // ADDI rd, x0, 0
+                    self.emit_i_type(cb, 0, 0, 0b000, rd, 0x13);
+                }
+                // BEQ rs1, x0, +8 (跳过下条 LD)
+                self.emit_b_type(cb, 8, 0, rs1, 0b000, 0x63);
+                // LD rd, 0(rs1)
+                self.emit_i_type(cb, 0, rs1, 0b011, rd, 0x03);
+                return Ok(());
+            }
+            Instruction::MemStore64 { addr, value, .. } => {
+                let rs1 = self.get_physical_register(addr)?;
+                let rs2 = self.get_physical_register(value)?;
+                // BEQ rs1, x0, +8 (跳过下条 SD)
+                self.emit_b_type(cb, 8, 0, rs1, 0b000, 0x63);
+                // SD rs2, 0(rs1)
+                self.emit_s_type(cb, 0, rs2, rs1, 0b011, 0x23);
+                return Ok(());
+            }
+            _ => {}
         }
 
         // 共享的指令 dispatch（通过宏生成，避免跨平台重复）
@@ -742,6 +767,17 @@ impl RiscvCompiler {
 
     fn compile_load_global(&self, dst: &Register, name: &str, cb: &mut CodeBuilder) -> crate::Result<()> {
         let dst_rv = self.get_physical_register(dst)?;
+
+        // Wave 10: 零分配 0-arg 枚举单例（tag in 0..256）
+        if let Some(tag_str) = name.strip_prefix("enum_singleton_") {
+            if let Ok(tag) = tag_str.parse::<i64>() {
+                if let Some(ptr) = karte_rt::zero_arg_singleton_ptr(tag) {
+                    self.emit_load_imm64(cb, dst_rv, ptr as i64);
+                    return Ok(());
+                }
+            }
+            return Err(format!("无效的 0-arg 枚举单例全局符号: {}", name).into());
+        }
 
         // vm_sp = RISC-V x2 (sp)，直接读取
         if name == "vm_sp" {

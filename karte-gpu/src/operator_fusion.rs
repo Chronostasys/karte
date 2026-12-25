@@ -1,18 +1,12 @@
 //! 算子融合 — 自动将连续的 element-wise kernel 合并为单个 kernel
 //!
-//! 核心思路:
-//! 1. 分析 GIR 程序中多个 kernel 的数据流
-//! 2. 如果 kernel A 的输出是 kernel B 的输入, 且两者都是 element-wise 操作
-//!    则可以合并为一个 kernel: 中间结果不落全局显存
-//! 3. 融合条件: 两个 kernel 的 grid/block 配置相同, 且没有 reduction 操作
-//!
-//! 融合示例:
-//!   kernel1: out1[tid] = gelu(x[tid])       → 读 x, 写 out1
-//!   kernel2: out2[tid] = out1[tid] * scale   → 读 out1, 写 out2
-//!   融合后: out2[tid] = gelu(x[tid]) * scale → 读 x, 写 out2 (省 2 次显存访问)
+//! 修复要点：
+//! 1. 同时支持直接 `Param(idx)` 和索引地址 `Add(offset, Param(idx))` / `Add(Param(idx), offset)` 内存访问
+//! 2. 完整重映射 `second` 的所有寄存器 ID、Label ID 与 Param ID，彻底避免与 `first` 冲突
+//! 3. 移除 `first` 末尾的 `Return`（并将中间提前 `Return` 改写为跳转到 `second` 入口标签），确保 `second` 可达且通过 `verify_gir_function`
 
 use karte_gir::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 融合模式
 #[derive(Debug, Clone, PartialEq)]
@@ -42,20 +36,20 @@ impl OperatorFusion {
 
     /// 分析 kernel 是否可融合
     pub fn analyze_kernel(kernel: &GirFunction) -> FusionPattern {
-        // 检查是否包含 reduction 操作
-        let has_reduce = kernel.instructions.iter().any(|i| matches!(i,
-            GirInstruction::Reduce { .. }
-        ));
+        let has_reduce = kernel
+            .instructions
+            .iter()
+            .any(|i| matches!(i, GirInstruction::Reduce { .. }));
 
-        // 检查是否包含 GEMM (TileMatmul/Mma)
-        let has_gemm = kernel.instructions.iter().any(|i| matches!(i,
-            GirInstruction::TileMatmul { .. } | GirInstruction::Mma { .. }
-        ));
+        let has_gemm = kernel
+            .instructions
+            .iter()
+            .any(|i| matches!(i, GirInstruction::TileMatmul { .. } | GirInstruction::Mma { .. }));
 
-        // 检查是否纯 element-wise (无 Barrier, 无 WarpShuffle, 无 Reduce)
-        let has_sync = kernel.instructions.iter().any(|i| matches!(i,
-            GirInstruction::Barrier | GirInstruction::WarpShuffle { .. }
-        ));
+        let has_sync = kernel
+            .instructions
+            .iter()
+            .any(|i| matches!(i, GirInstruction::Barrier | GirInstruction::WarpShuffle { .. }));
 
         if has_reduce || has_sync {
             if has_gemm {
@@ -71,8 +65,7 @@ impl OperatorFusion {
         FusionPattern::ElementWiseChain
     }
 
-    /// 尝试融合程序中的连续 kernel
-    /// 返回融合后的新程序
+    /// 尝试融合程序中的连续 kernel，返回融合后的新程序
     pub fn fuse(&self, prog: &GirProgram) -> GirProgram {
         if !self.enabled || prog.kernels.len() <= 1 {
             return prog.clone();
@@ -84,17 +77,15 @@ impl OperatorFusion {
         while i < prog.kernels.len() {
             let current = &prog.kernels[i];
 
-            // 尝试与下一个 kernel 融合
             if i + 1 < prog.kernels.len() {
                 let next = &prog.kernels[i + 1];
                 if let Some(fused_kernel) = self.try_fuse_pair(current, next) {
                     fused.add_kernel(fused_kernel);
-                    i += 2; // 跳过已融合的两个 kernel
+                    i += 2;
                     continue;
                 }
             }
 
-            // 无法融合, 直接保留
             fused.add_kernel(current.clone());
             i += 1;
         }
@@ -104,7 +95,6 @@ impl OperatorFusion {
 
     /// 尝试融合两个 kernel
     fn try_fuse_pair(&self, first: &GirFunction, second: &GirFunction) -> Option<GirFunction> {
-        // 条件 1: 两个都是 element-wise
         let pat1 = Self::analyze_kernel(first);
         let pat2 = Self::analyze_kernel(second);
 
@@ -112,17 +102,17 @@ impl OperatorFusion {
             return None;
         }
 
-        // 条件 2: block_dim 相同
         if first.block_dim != second.block_dim {
             return None;
         }
 
-        // 条件 3: first 的输出参数是 second 的输入参数
-        // 找到 first 写入的指针参数 (GlobalStore 的目标)
-        let first_outputs = Self::find_output_params(first);
-        let second_inputs = Self::find_input_params(second);
+        // 追踪每个 kernel 中寄存器派生自哪个指针参数 (包括 Add(offset, Param(idx)) 与 Move)
+        let first_addr_origins = Self::trace_addr_param_origins(first);
+        let second_addr_origins = Self::trace_addr_param_origins(second);
 
-        // 检查是否有 first.output == second.input 的匹配
+        let first_outputs = Self::find_output_params(first, &first_addr_origins);
+        let second_inputs = Self::find_input_params(second, &second_addr_origins);
+
         let mut shared_params: Vec<(usize, usize)> = Vec::new();
         for &out_idx in &first_outputs {
             for &in_idx in &second_inputs {
@@ -136,17 +126,14 @@ impl OperatorFusion {
             return None;
         }
 
-        // 执行融合
         let mut fused = GirFunction::new(format!("{}_{}_fused", first.name, second.name));
 
-        // 合并参数: first 的所有参数 + second 中不在 shared 中的参数
+        // 合并参数列表：first 的所有参数 + second 中非共享参数
         let mut param_map_second: HashMap<usize, usize> = HashMap::new();
-        for (i, p) in first.params.iter().enumerate() {
+        for p in &first.params {
             fused.params.push(p.clone());
         }
-
         for (i, p) in second.params.iter().enumerate() {
-            // 如果是共享参数, 映射到 first 中的对应参数
             if let Some((first_idx, _)) = shared_params.iter().find(|(_, si)| *si == i) {
                 param_map_second.insert(i, *first_idx);
             } else {
@@ -156,32 +143,92 @@ impl OperatorFusion {
             }
         }
 
-        // 合并指令
-        // first 的指令直接复制 (GlobalStore 到中间参数改为写入寄存器)
-        // second 的指令中, 对中间参数的 GlobalLoad 改为从寄存器读取
+        // 计算 first 的最大寄存器与标签 ID，为 second 生成无冲突偏移
+        let first_max_reg = first
+            .instructions
+            .iter()
+            .filter_map(|ins| ins.max_reg_id())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0)
+            .max(first.next_reg);
+        let first_max_label = first
+            .instructions
+            .iter()
+            .filter_map(|ins| ins.max_label_id())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0)
+            .max(first.next_label);
 
-        // 为共享参数创建临时寄存器
-        let mut intermediate_regs: HashMap<usize, usize> = HashMap::new();
-        let mut next_reg = first.next_reg.max(second.next_reg);
+        let second_max_reg = second
+            .instructions
+            .iter()
+            .filter_map(|ins| ins.max_reg_id())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0)
+            .max(second.next_reg);
+        let second_max_label = second
+            .instructions
+            .iter()
+            .filter_map(|ins| ins.max_label_id())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0)
+            .max(second.next_label);
+
+        let reg_offset = first_max_reg;
+        let label_offset = first_max_label;
+        let mut next_reg = reg_offset + second_max_reg;
+        let mut next_label = label_offset + second_max_label;
+
+        // 为每个共享中间参数分配独立临时寄存器（不与 first/second 任何寄存器冲突）
+        let mut intermediate_regs: HashMap<usize, usize> = HashMap::new(); // first_param_idx -> tmp_reg
         for &(out_idx, _) in &shared_params {
             let reg = next_reg;
             next_reg += 1;
             intermediate_regs.insert(out_idx, reg);
         }
 
-        // 复制 first 的指令, 将 GlobalStore 到中间参数的改为 Move 到寄存器
-        for instr in &first.instructions {
+        let shared_first_outs: HashSet<usize> = shared_params.iter().map(|(o, _)| *o).collect();
+        let shared_second_ins: HashSet<usize> = shared_params.iter().map(|(_, s)| *s).collect();
+
+        // 判断 first 是否有非末尾的提前 Return（若有则改写为跳到 second 入口标签）
+        let first_len = first.instructions.len();
+        let trailing_ret = first_len > 0 && matches!(first.instructions[first_len - 1], GirInstruction::Return);
+        let first_end = if trailing_ret { first_len - 1 } else { first_len };
+        let has_early_return = first.instructions[..first_end]
+            .iter()
+            .any(|ins| matches!(ins, GirInstruction::Return));
+        let second_entry_label = if has_early_return {
+            let l = next_label;
+            next_label += 1;
+            Some(l)
+        } else {
+            None
+        };
+
+        // 1. 复制 first 指令：
+        //    - 移除末尾 Return（并将提前 Return 改写为 Jump(second_entry_label)）
+        //    - 将写入共享中间参数的 GlobalStore（无论直接 Param 还是 Add(offset, Param)）改为 Move 到临时寄存器
+        for (idx, instr) in first.instructions[..first_end].iter().enumerate() {
             match instr {
-                GirInstruction::GlobalStore { addr, src, dtype } => {
-                    // 检查 addr 是否是中间参数
-                    if let Some(reg) = Self::check_store_to_param(addr, &shared_params.iter().map(|(o, _)| *o).collect::<Vec<_>>()) {
-                        if let Some(&tmp_reg) = intermediate_regs.get(&reg) {
-                            // 替换为 Move 到临时寄存器 (不写显存!)
-                            fused.instructions.push(GirInstruction::Move {
-                                dst: tmp_reg,
-                                src: src.clone(),
-                            });
-                            continue;
+                GirInstruction::Return => {
+                    if let Some(entry_lbl) = second_entry_label {
+                        fused.instructions.push(GirInstruction::Jump { target: entry_lbl });
+                    }
+                }
+                GirInstruction::GlobalStore { addr, src, .. } => {
+                    if let Some(pidx) = Self::resolve_addr_param(addr, idx, &first_addr_origins) {
+                        if shared_first_outs.contains(&pidx) {
+                            if let Some(&tmp_reg) = intermediate_regs.get(&pidx) {
+                                fused.instructions.push(GirInstruction::Move {
+                                    dst: tmp_reg,
+                                    src: src.clone(),
+                                });
+                                continue;
+                            }
                         }
                     }
                     fused.instructions.push(instr.clone());
@@ -190,99 +237,125 @@ impl OperatorFusion {
             }
         }
 
-        // 复制 second 的指令, 将 GlobalLoad 从中间参数的改为从寄存器读取
-        for instr in &second.instructions {
-            match instr {
-                GirInstruction::GlobalLoad { dst, addr, dtype } => {
-                    // 检查 addr 是否引用中间参数
-                    if let Some(reg) = Self::check_load_from_param(addr, &shared_params.iter().map(|(_, s)| *s).collect::<Vec<_>>()) {
-                        // second 中的参数索引映射到 first
-                        if let Some(&first_param_idx) = param_map_second.get(&reg) {
-                            // 如果 first_param_idx 对应中间寄存器
+        if let Some(entry_lbl) = second_entry_label {
+            fused.instructions.push(GirInstruction::Label { id: entry_lbl });
+        }
+
+        // 2. 复制 second 指令：
+        //    - 重映射全部寄存器 (+ reg_offset)、标签 (+ label_offset)、参数 (param_map_second)
+        //    - 将读取共享中间参数的 GlobalLoad（无论直接 Param 还是 Add(offset, Param)）改为 Move 从临时寄存器
+        for (idx, instr) in second.instructions.iter().enumerate() {
+            if let GirInstruction::GlobalLoad { dst, addr, .. } = instr {
+                if let Some(pidx) = Self::resolve_addr_param(addr, idx, &second_addr_origins) {
+                    if shared_second_ins.contains(&pidx) {
+                        if let Some(&first_param_idx) = param_map_second.get(&pidx) {
                             if let Some(&tmp_reg) = intermediate_regs.get(&first_param_idx) {
-                                // 替换为 Move 从临时寄存器 (不读显存!)
                                 fused.instructions.push(GirInstruction::Move {
-                                    dst: *dst,
+                                    dst: *dst + reg_offset,
                                     src: GirOperand::Reg(tmp_reg),
                                 });
                                 continue;
                             }
                         }
                     }
-                    fused.instructions.push(instr.clone());
-                }
-                // 替换参数引用
-                GirInstruction::Add { dst, src1, src2, dtype } => {
-                    fused.instructions.push(GirInstruction::Add {
-                        dst: *dst,
-                        src1: Self::remap_operand(src1, &param_map_second),
-                        src2: Self::remap_operand(src2, &param_map_second),
-                        dtype: *dtype,
-                    });
-                }
-                GirInstruction::Mul { dst, src1, src2, dtype } => {
-                    fused.instructions.push(GirInstruction::Mul {
-                        dst: *dst,
-                        src1: Self::remap_operand(src1, &param_map_second),
-                        src2: Self::remap_operand(src2, &param_map_second),
-                        dtype: *dtype,
-                    });
-                }
-                _ => {
-                    // 对其他指令, 尝试重映射参数引用
-                    let mut cloned = instr.clone();
-                    Self::remap_instruction_params(&mut cloned, &param_map_second);
-                    fused.instructions.push(cloned);
                 }
             }
+
+            let mut cloned = instr.clone();
+            cloned.remap_regs_with(|r| r + reg_offset);
+            cloned.remap_labels_with(|l| l + label_offset);
+            cloned.remap_params_with(|p| *param_map_second.get(&p).unwrap_or(&p));
+            fused.instructions.push(cloned);
         }
 
         fused.next_reg = next_reg;
-        fused.next_label = first.next_label.max(second.next_label);
+        fused.next_label = next_label;
         fused.block_dim = first.block_dim;
         fused.grid_dim = first.grid_dim;
         fused.shared_mem_size = first.shared_mem_size.max(second.shared_mem_size);
+        fused.sync_alloc_counters();
 
         Some(fused)
     }
 
-    /// 找到 kernel 写入的指针参数索引
-    fn find_output_params(kernel: &GirFunction) -> Vec<usize> {
-        let mut result = Vec::new();
+    /// 逐指令追踪每个寄存器派生自哪个指针参数索引
+    /// 返回 `origins[instr_idx]` 表示执行第 `instr_idx` 条指令前 `reg -> param_idx` 的映射
+    fn trace_addr_param_origins(kernel: &GirFunction) -> Vec<HashMap<usize, usize>> {
+        let mut snapshots = Vec::with_capacity(kernel.instructions.len());
+        let mut cur: HashMap<usize, usize> = HashMap::new();
+
         for instr in &kernel.instructions {
-            if let GirInstruction::GlobalStore { addr, .. } = instr {
-                if let GirOperand::Param(idx) = addr {
-                    if !result.contains(idx) {
-                        result.push(*idx);
+            snapshots.push(cur.clone());
+            match instr {
+                GirInstruction::Label { .. }
+                | GirInstruction::BranchIf { .. }
+                | GirInstruction::Jump { .. } => {
+                    // 控制流合并点不跨块误传（但保持保守）
+                }
+                GirInstruction::Move { dst, src } => match src {
+                    GirOperand::Param(p) => {
+                        cur.insert(*dst, *p);
+                    }
+                    GirOperand::Reg(r) => {
+                        if let Some(&p) = cur.get(r) {
+                            cur.insert(*dst, p);
+                        } else {
+                            cur.remove(dst);
+                        }
+                    }
+                    _ => {
+                        cur.remove(dst);
+                    }
+                },
+                GirInstruction::Add { dst, src1, src2, .. }
+                | GirInstruction::Sub { dst, src1, src2, .. } => {
+                    let from_op = |op: &GirOperand, map: &HashMap<usize, usize>| -> Option<usize> {
+                        match op {
+                            GirOperand::Param(p) => Some(*p),
+                            GirOperand::Reg(r) => map.get(r).copied(),
+                            _ => None,
+                        }
+                    };
+                    if let Some(p) = from_op(src1, &cur).or_else(|| from_op(src2, &cur)) {
+                        cur.insert(*dst, p);
+                    } else {
+                        cur.remove(dst);
                     }
                 }
-                // 也检查 Add(Mul(tid, sz), Param(idx)) 模式
-                if let GirOperand::Reg(_) = addr {
-                    // 需要追踪 addr reg 的来源 — 简化: 检查指令序列
+                _ => {
+                    for d in instr.defined_regs() {
+                        cur.remove(&d);
+                    }
                 }
             }
         }
-        // 也检查 Add(X, Param(idx)) 模式中的 Param
-        for instr in &kernel.instructions {
+        snapshots
+    }
+
+    /// 解析内存访问地址对应的参数索引（支持直接 Param(idx) 和 Add(offset, Param(idx))）
+    fn resolve_addr_param(
+        addr: &GirOperand,
+        instr_idx: usize,
+        origins: &[HashMap<usize, usize>],
+    ) -> Option<usize> {
+        match addr {
+            GirOperand::Param(idx) => Some(*idx),
+            GirOperand::Reg(rid) => origins.get(instr_idx).and_then(|m| m.get(rid).copied()),
+            _ => None,
+        }
+    }
+
+    /// 找到 kernel 写入的指针参数索引
+    fn find_output_params(
+        kernel: &GirFunction,
+        origins: &[HashMap<usize, usize>],
+    ) -> Vec<usize> {
+        let mut result = Vec::new();
+        for (idx, instr) in kernel.instructions.iter().enumerate() {
             if let GirInstruction::GlobalStore { addr, .. } = instr {
-                if let GirOperand::Reg(rid) = addr {
-                    // 在指令中反向查找 rid 是否由 Add(_, Param(idx)) 产生
-                    for prev in &kernel.instructions {
-                        match prev {
-                            GirInstruction::Add { dst, src1, src2, .. } if *dst == *rid => {
-                                if let GirOperand::Param(idx) = src2 {
-                                    if !result.contains(idx) {
-                                        result.push(*idx);
-                                    }
-                                }
-                                if let GirOperand::Param(idx) = src1 {
-                                    if !result.contains(idx) {
-                                        result.push(*idx);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
+                if let Some(pidx) = Self::resolve_addr_param(addr, idx, origins) {
+                    if pidx < kernel.params.len() && !result.contains(&pidx) {
+                        result.push(pidx);
                     }
                 }
             }
@@ -291,103 +364,21 @@ impl OperatorFusion {
     }
 
     /// 找到 kernel 读取的指针参数索引
-    fn find_input_params(kernel: &GirFunction) -> Vec<usize> {
+    fn find_input_params(
+        kernel: &GirFunction,
+        origins: &[HashMap<usize, usize>],
+    ) -> Vec<usize> {
         let mut result = Vec::new();
-        for instr in &kernel.instructions {
+        for (idx, instr) in kernel.instructions.iter().enumerate() {
             if let GirInstruction::GlobalLoad { addr, .. } = instr {
-                if let GirOperand::Param(idx) = addr {
-                    if !result.contains(idx) {
-                        result.push(*idx);
-                    }
-                }
-            }
-            let _ = instr;
-        }
-        // 检查 Add(X, Param(idx)) 中的 Param
-        for instr in &kernel.instructions {
-            if let GirInstruction::GlobalLoad { addr, .. } = instr {
-                if let GirOperand::Reg(rid) = addr {
-                    for prev in &kernel.instructions {
-                        match prev {
-                            GirInstruction::Add { dst, src1, src2, .. } if *dst == *rid => {
-                                if let GirOperand::Param(idx) = src2 {
-                                    if !result.contains(idx) { result.push(*idx); }
-                                }
-                                if let GirOperand::Param(idx) = src1 {
-                                    if !result.contains(idx) { result.push(*idx); }
-                                }
-                            }
-                            _ => {}
-                        }
+                if let Some(pidx) = Self::resolve_addr_param(addr, idx, origins) {
+                    if pidx < kernel.params.len() && !result.contains(&pidx) {
+                        result.push(pidx);
                     }
                 }
             }
         }
         result
-    }
-
-    /// 检查 store 地址是否引用特定参数
-    fn check_store_to_param(addr: &GirOperand, param_indices: &[usize]) -> Option<usize> {
-        match addr {
-            GirOperand::Param(idx) => {
-                if param_indices.contains(idx) { Some(*idx) } else { None }
-            }
-            _ => None,
-        }
-    }
-
-    /// 检查 load 地址是否引用特定参数
-    fn check_load_from_param(addr: &GirOperand, param_indices: &[usize]) -> Option<usize> {
-        match addr {
-            GirOperand::Param(idx) => {
-                if param_indices.contains(idx) { Some(*idx) } else { None }
-            }
-            _ => None,
-        }
-    }
-
-    /// 重映射操作数中的参数索引
-    fn remap_operand(operand: &GirOperand, map: &HashMap<usize, usize>) -> GirOperand {
-        match operand {
-            GirOperand::Param(idx) => {
-                GirOperand::Param(*map.get(idx).unwrap_or(idx))
-            }
-            _ => operand.clone(),
-        }
-    }
-
-    /// 重映射指令中的参数引用
-    fn remap_instruction_params(instr: &mut GirInstruction, map: &HashMap<usize, usize>) {
-        match instr {
-            GirInstruction::GlobalStore { addr, .. } => {
-                *addr = Self::remap_operand(addr, map);
-            }
-            GirInstruction::GlobalLoad { addr, .. } => {
-                *addr = Self::remap_operand(addr, map);
-            }
-            GirInstruction::Add { src1, src2, .. } => {
-                *src1 = Self::remap_operand(src1, map);
-                *src2 = Self::remap_operand(src2, map);
-            }
-            GirInstruction::Mul { src1, src2, .. } => {
-                *src1 = Self::remap_operand(src1, map);
-                *src2 = Self::remap_operand(src2, map);
-            }
-            GirInstruction::Sub { src1, src2, .. } => {
-                *src1 = Self::remap_operand(src1, map);
-                *src2 = Self::remap_operand(src2, map);
-            }
-            GirInstruction::Div { src1, src2, .. } => {
-                *src1 = Self::remap_operand(src1, map);
-                *src2 = Self::remap_operand(src2, map);
-            }
-            GirInstruction::Fma { src1, src2, src3, .. } => {
-                *src1 = Self::remap_operand(src1, map);
-                *src2 = Self::remap_operand(src2, map);
-                *src3 = Self::remap_operand(src3, map);
-            }
-            _ => {}
-        }
     }
 }
 

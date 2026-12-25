@@ -112,7 +112,7 @@ impl StructLayoutManager {
     fn get_type_info(&mut self, ty: &Type) -> crate::Result<(usize, usize)> {
         match ty {
             Type::Number => Ok((8, 8)),
-            Type::Unit => Ok((0, 1)),
+            Type::Unit | Type::Never => Ok((0, 1)),
             Type::Reference { inner: _ } => Ok((8, 8)),
             Type::Struct { name, fields } => {
                 // 递归计算结构体类型

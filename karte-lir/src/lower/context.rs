@@ -34,6 +34,7 @@ impl LirLoweringContext {
             handler_block_param: HashMap::new(),
             known_constants: HashMap::new(),
             returned_temp_ids: HashSet::new(),
+            returned_vars: HashSet::new(),
             dereferenced_temp_ids: HashSet::new(),
             force_struct_heap: false,
             temp_struct_names: HashMap::new(),
@@ -65,6 +66,7 @@ impl LirLoweringContext {
         self.label_seed = 0;
         self.known_constants.clear();
         self.returned_temp_ids = HashSet::new();
+        self.returned_vars = HashSet::new();
         self.dereferenced_temp_ids = HashSet::new();
         self.force_struct_heap = false;
         self.temp_struct_names.clear();
@@ -129,7 +131,8 @@ impl LirLoweringContext {
             | Instruction::JumpIndirect { .. }
             | Instruction::JumpLess { .. }
             | Instruction::JumpLessEqual { .. }
-            | Instruction::JumpNotEqual { .. } => true,
+            | Instruction::JumpNotEqual { .. }
+            | Instruction::FloatBranch { .. } => true,
             _ => false,
         };
         self.current_function_mut().add_instruction(instruction);

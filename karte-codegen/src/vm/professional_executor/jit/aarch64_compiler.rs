@@ -8,8 +8,212 @@ use super::ffi::{RuntimeArg, RuntimeCall, RuntimeIntrinsic};
 use super::jit_utils;
 include!("dispatch_macro.rs");
 use karte_common::calling_convention::{CallingConvention, PhysicalRegister, CC};
+use karte_lir::pass::instruction_info::{
+    clobbers_caller_saved_registers, defined_registers, is_conditional_jump, is_terminator,
+    used_registers,
+};
 use karte_lir::{ComparisonCondition, Instruction, LirFunction, LirProgram, Operand, Register};
 use std::collections::HashMap;
+
+/// AArch64 基本块级硬件浮点影子寄存器缓存槽
+#[derive(Debug, Clone, Copy)]
+struct FpCacheSlot {
+    fp_reg: u8,
+    is_f32: bool,
+    dirty: bool,
+    last_use: u32,
+}
+
+/// AAPCS64 调用者保存硬件浮点寄存器池（D0..D7, D16..D29；绝不触碰 C ABI 被调用者保存的 D8..D15；D30/D31 保留作即时暂存）
+const AARCH64_FP_POOL: [u8; 22] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+];
+
+/// AArch64 基本块级原生浮点寄存器影子缓存（消除 GPR <-> FPR 跨域 FMOV 往返）
+#[derive(Debug)]
+struct AArch64FpCache {
+    slots: [Option<FpCacheSlot>; 32],
+    fp_owner: [Option<u8>; 32],
+    clock: u32,
+}
+
+impl AArch64FpCache {
+    fn new() -> Self {
+        Self {
+            slots: [None; 32],
+            fp_owner: [None; 32],
+            clock: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots = [None; 32];
+        self.fp_owner = [None; 32];
+        self.clock = 0;
+    }
+
+    fn tick(&mut self) -> u32 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn emit_fmov_fp_to_gpr(gpr: u8, fp_reg: u8, is_f32: bool, cb: &mut CodeBuilder) {
+        let base = if is_f32 { 0x1E260000u32 } else { 0x9E660000u32 };
+        cb.emit_u32(base | (((fp_reg as u32) & 0x1F) << 5) | ((gpr as u32) & 0x1F));
+    }
+
+    fn emit_fmov_gpr_to_fp(fp_reg: u8, gpr: u8, is_f32: bool, cb: &mut CodeBuilder) {
+        let base = if is_f32 { 0x1E270000u32 } else { 0x9E670000u32 };
+        cb.emit_u32(base | (((gpr as u32) & 0x1F) << 5) | ((fp_reg as u32) & 0x1F));
+    }
+
+    fn emit_fmov_fp_to_fp(dst_fp: u8, src_fp: u8, is_f32: bool, cb: &mut CodeBuilder) {
+        let base = if is_f32 { 0x1E204000u32 } else { 0x1E604000u32 };
+        cb.emit_u32(base | (((src_fp as u32) & 0x1F) << 5) | ((dst_fp as u32) & 0x1F));
+    }
+
+    /// 若 `gpr` 在 FP 缓存中处于 dirty 状态，将其刷回对应 GPR（保留 clean 缓存）
+    fn flush_gpr(&mut self, gpr: u8, cb: &mut CodeBuilder) {
+        if gpr >= 32 {
+            return;
+        }
+        if let Some(slot) = &mut self.slots[gpr as usize] {
+            if slot.dirty {
+                Self::emit_fmov_fp_to_gpr(gpr, slot.fp_reg, slot.is_f32, cb);
+                slot.dirty = false;
+            }
+        }
+    }
+
+    /// 丢弃 `gpr` 的 FP 缓存条目（用于 GPR 被覆盖写时，无需刷回）
+    fn invalidate_gpr(&mut self, gpr: u8) {
+        if gpr >= 32 {
+            return;
+        }
+        if let Some(slot) = self.slots[gpr as usize].take() {
+            self.fp_owner[slot.fp_reg as usize] = None;
+        }
+    }
+
+    /// 将所有 dirty FP 槽刷回 GPR（保持 clean 映射，不修改 NZCV 标志）
+    fn flush_all(&mut self, cb: &mut CodeBuilder) {
+        for gpr in 0..32u8 {
+            self.flush_gpr(gpr, cb);
+        }
+    }
+
+    /// 基本块出口/调用/标签处：刷回所有 dirty 槽并清空缓存
+    fn flush_and_clear_all(&mut self, cb: &mut CodeBuilder) {
+        self.flush_all(cb);
+        self.clear();
+    }
+
+    /// 返回当前处于活跃缓存中的所有硬件 FP 寄存器编号（升序去重，供慢路径保栈使用）
+    fn active_fp_regs(&self) -> Vec<u8> {
+        let mut regs: Vec<u8> = self.slots.iter().flatten().map(|s| s.fp_reg).collect();
+        regs.sort_unstable();
+        regs.dedup();
+        regs
+    }
+
+    /// 仅向当前冷慢路径代码流发射 dirty 槽位到 GPR 的 FMOV，不修改 `self.slots` 的 dirty 标记，
+    /// 使快路径与慢路径在 `done_label` 汇合点拥有完全一致的 FP 缓存状态。
+    fn emit_flush_dirty_without_mutating(&self, cb: &mut CodeBuilder) {
+        for (gpr, slot) in self.slots.iter().enumerate() {
+            if let Some(s) = slot {
+                if s.dirty {
+                    Self::emit_fmov_fp_to_gpr(gpr as u8, s.fp_reg, s.is_f32, cb);
+                }
+            }
+        }
+    }
+
+    /// 在冷慢路径 C FFI 调用前成对保存活跃 FP 寄存器到系统栈 SP（严格保持 16 字节对齐）
+    fn emit_save_active_fps(fp_regs: &[u8], cb: &mut CodeBuilder) {
+        let mut chunks = fp_regs.chunks_exact(2);
+        for pair in chunks.by_ref() {
+            // STP Dt1, Dt2, [SP, #-16]!
+            let stp = 0x6DBF_03E0u32
+                | (((pair[1] as u32) & 0x1F) << 10)
+                | ((pair[0] as u32) & 0x1F);
+            cb.emit_u32(stp);
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            // D31 是暂存寄存器，绝不在 AARCH64_FP_POOL 中，因此 Rt != Rt2 恒成立
+            let stp = 0x6DBF_03E0u32 | (31u32 << 10) | ((last as u32) & 0x1F);
+            cb.emit_u32(stp);
+        }
+    }
+
+    /// 在冷慢路径 C FFI 调用后按逆序成对恢复活跃 FP 寄存器
+    fn emit_restore_active_fps(fp_regs: &[u8], cb: &mut CodeBuilder) {
+        let chunks = fp_regs.chunks_exact(2);
+        if let Some(&last) = chunks.remainder().first() {
+            // LDP Dt, D31, [SP], #16
+            let ldp = 0x6CC1_03E0u32 | (31u32 << 10) | ((last as u32) & 0x1F);
+            cb.emit_u32(ldp);
+        }
+        for pair in chunks.rev() {
+            // LDP Dt1, Dt2, [SP], #16
+            let ldp = 0x6CC1_03E0u32
+                | (((pair[1] as u32) & 0x1F) << 10)
+                | ((pair[0] as u32) & 0x1F);
+            cb.emit_u32(ldp);
+        }
+    }
+
+    /// 为目标 `gpr` 分配（或复用）一个硬件 FP 寄存器，并标记为 `dirty`
+    fn alloc_fp_for_gpr(
+        &mut self,
+        gpr: u8,
+        is_f32: bool,
+        dirty: bool,
+        pinned: &[u8],
+        cb: &mut CodeBuilder,
+    ) -> u8 {
+        let now = self.tick();
+        if let Some(slot) = &mut self.slots[gpr as usize] {
+            slot.is_f32 = is_f32;
+            slot.dirty = dirty;
+            slot.last_use = now;
+            return slot.fp_reg;
+        }
+
+        // 优先挑选空闲 FP 寄存器
+        let chosen = AARCH64_FP_POOL
+            .iter()
+            .copied()
+            .find(|&r| self.fp_owner[r as usize].is_none() && !pinned.contains(&r))
+            .unwrap_or_else(|| {
+                // LRU 淘汰非 pinned 的 FP 寄存器
+                let victim_fp = AARCH64_FP_POOL
+                    .iter()
+                    .copied()
+                    .filter(|r| !pinned.contains(r))
+                    .min_by_key(|&r| {
+                        self.fp_owner[r as usize]
+                            .and_then(|g| self.slots[g as usize])
+                            .map(|s| s.last_use)
+                            .unwrap_or(0)
+                    })
+                    .expect("AArch64 FP pool 至少 22 个寄存器，最多 3 个 pinned");
+                if let Some(victim_gpr) = self.fp_owner[victim_fp as usize] {
+                    self.flush_gpr(victim_gpr, cb);
+                    self.invalidate_gpr(victim_gpr);
+                }
+                victim_fp
+            });
+
+        self.fp_owner[chosen as usize] = Some(gpr);
+        self.slots[gpr as usize] = Some(FpCacheSlot {
+            fp_reg: chosen,
+            is_f32,
+            dirty,
+            last_use: now,
+        });
+        chosen
+    }
+}
 
 /// AArch64编译器
 #[derive(Debug)]
@@ -32,6 +236,10 @@ pub struct AArch64Compiler {
     current_stack_frame_size: usize,
     /// epilogue 需要跳过的帧大小
     stack_frame_size_for_epilogue: usize,
+    /// 当前函数是否存在栈传递参数（> register_passing_limit），决定 callee-saved 槽位步长是否与 LIR `(n_callee + 2) * 16` 精确对齐
+    current_has_stack_params: bool,
+    /// 基本块级硬件浮点寄存器影子缓存
+    fp_cache: AArch64FpCache,
 }
 
 /// AArch64寄存器枚举
@@ -81,12 +289,14 @@ impl AArch64Compiler {
             register_mapping: HashMap::new(),
             ffi_calling_convention: Self::create_calling_convention(),
             vm_calling_convention: CallingConvention::standard(),
-            debug_mode: false, // 默认关闭调试模式，避免 I/O 瓶颈
+            debug_mode,
             unique_label_counter: 0,
             current_function_use_regs: Vec::new(),
             current_function_name: String::new(),
             current_stack_frame_size: 0,
             stack_frame_size_for_epilogue: 0,
+            current_has_stack_params: false,
+            fp_cache: AArch64FpCache::new(),
         };
 
         // 初始化寄存器映射
@@ -156,8 +366,11 @@ impl AArch64Compiler {
 
     /// 初始化寄存器映射
     fn initialize_register_mapping(&mut self) {
-        // 物理寄存器直接映射
+        // 物理寄存器直接映射（明确跳过 X18：Apple Silicon / macOS 平台保留寄存器，禁止发射）
         for i in 0..32 {
+            if i == 18 {
+                continue;
+            }
             let physical_reg = Register::Physical(i);
             // 映射到对应的 AArch64 寄存器
             let aarch64_reg = match i {
@@ -179,7 +392,6 @@ impl AArch64Compiler {
                 15 => AArch64Register::X15 as u8, // r15
                 16 => AArch64Register::X16 as u8, // r16
                 17 => AArch64Register::X17 as u8, // r17
-                18 => AArch64Register::X18 as u8, // r18
                 19 => AArch64Register::X19 as u8, // r19
                 20 => AArch64Register::X20 as u8, // r20
                 21 => AArch64Register::X21 as u8, // r21
@@ -193,7 +405,7 @@ impl AArch64Compiler {
                 29 => AArch64Register::X29 as u8, // r29 (帧指针)
                 30 => AArch64Register::X30 as u8, // r30 (链接寄存器)
                 31 => AArch64Register::SP as u8,  // 栈指针
-                _ => unreachable!(),              // 由于循环范围是 0..32，这里不会执行
+                _ => unreachable!(),
             };
             self.register_mapping.insert(physical_reg, aarch64_reg);
         }
@@ -205,6 +417,9 @@ impl AArch64Compiler {
             Register::Virtual(id) => {
                 // 虚拟寄存器不应出现在 JIT 阶段，寄存器分配必须在 JIT 之前完成
                 panic!("JIT 编译器遇到虚拟寄存器 Virtual({})，寄存器分配应在 JIT 之前完成", id);
+            }
+            Register::Physical(18) => {
+                Err("AArch64 X18 是平台保留寄存器，禁止发射".into())
             }
             _ => {
                 self.register_mapping
@@ -228,12 +443,214 @@ impl AArch64Compiler {
             log::debug!("编译AArch64指令: {}", instruction);
         }
 
-        // AArch64 特有的 Nop、CallIndirect、IntCast、StorePair、LoadPair 处理
+        // AArch64 硬件 IEEE-754 浮点指令（直连基本块级 FP 寄存器缓存，消除跨域 FMOV）
         match instruction {
             Instruction::Nop { .. } => {
                 self.emit_nop(code_builder);
                 return Ok(());
             }
+            Instruction::FloatAdd { dst, src1, src2, is_f32, .. } => {
+                return self.compile_float_binop(dst, src1, src2, *is_f32, 0x1E602800, 0x1E202800, code_builder);
+            }
+            Instruction::FloatSub { dst, src1, src2, is_f32, .. } => {
+                return self.compile_float_binop(dst, src1, src2, *is_f32, 0x1E603800, 0x1E203800, code_builder);
+            }
+            Instruction::FloatMul { dst, src1, src2, is_f32, .. } => {
+                return self.compile_float_binop(dst, src1, src2, *is_f32, 0x1E600800, 0x1E200800, code_builder);
+            }
+            Instruction::FloatDiv { dst, src1, src2, is_f32, .. } => {
+                return self.compile_float_binop(dst, src1, src2, *is_f32, 0x1E601800, 0x1E201800, code_builder);
+            }
+            Instruction::FloatNeg { dst, src, is_f32, .. } => {
+                return self.compile_float_neg(dst, src, *is_f32, code_builder);
+            }
+            Instruction::FloatSqrt { dst, src, is_f32, .. } => {
+                return self.compile_float_sqrt(dst, src, *is_f32, code_builder);
+            }
+            Instruction::FloatCompareSet { dst, condition, src1, src2, is_f32, .. } => {
+                return self.compile_float_compare_set(dst, condition, src1, src2, *is_f32, code_builder);
+            }
+            Instruction::FloatBranch { condition, negate, src1, src2, target, is_f32, .. } => {
+                return self.compile_float_branch(condition, *negate, src1, src2, target, *is_f32, code_builder);
+            }
+            Instruction::IntToFloat { dst, src, to_f32, .. } => {
+                return self.compile_int_to_float(dst, src, *to_f32, code_builder);
+            }
+            Instruction::FloatToInt { dst, src, from_f32, .. } => {
+                return self.compile_float_to_int(dst, src, *from_f32, code_builder);
+            }
+            Instruction::FloatCast { dst, src, from_f32, to_f32, .. } => {
+                return self.compile_float_cast(dst, src, *from_f32, *to_f32, code_builder);
+            }
+            // FP-aware Load64: 若加载结果在本基本块内首次被用作 f64 浮点操作数，直接 LDR Dt, [Xn, #off]！
+            Instruction::Load64 { dst, addr, offset, .. } => {
+                let dst_reg = self.get_physical_register(dst)?;
+                let addr_reg = self.get_physical_register(addr)?;
+                self.fp_cache.flush_gpr(addr_reg, code_builder);
+                if Self::next_use_is_f64(&function.instructions, instruction_index + 1, *dst) {
+                    self.fp_cache.invalidate_gpr(dst_reg);
+                    let dst_fp = self.fp_cache.alloc_fp_for_gpr(dst_reg, false, true, &[], code_builder);
+                    self.emit_ldr_fp_mem(code_builder, dst_fp, addr_reg, *offset as i32);
+                    return Ok(());
+                }
+                self.fp_cache.invalidate_gpr(dst_reg);
+                self.emit_ldr_reg_mem(code_builder, dst_reg, addr_reg, *offset as i32);
+                return Ok(());
+            }
+            // FP-aware Store64: 若源操作数是 FP 缓存中的 dirty f64，直接 STR Dt, [Xn, #off]，零 FMOV！
+            Instruction::Store64 { addr, offset, src, .. } => {
+                let addr_reg = self.get_physical_register(addr)?;
+                self.fp_cache.flush_gpr(addr_reg, code_builder);
+                if let Operand::Register { id } = src {
+                    let src_reg = self.get_physical_register(id)?;
+                    if let Some(slot) = self.fp_cache.slots[src_reg as usize] {
+                        if !slot.is_f32 {
+                            self.emit_str_fp_mem(code_builder, slot.fp_reg, addr_reg, *offset as i32);
+                            return Ok(());
+                        }
+                    }
+                    self.fp_cache.flush_gpr(src_reg, code_builder);
+                    self.emit_str_reg_mem(code_builder, src_reg, addr_reg, *offset as i32);
+                    return Ok(());
+                }
+                return self.compile_store64(addr, *offset, src, code_builder);
+            }
+            // 原生内联 MemLoad64 (addr == 0 ? 0 : *(u64*)addr): 2-3 条指令，零 FFI 调用、零寄存器保存、零 FP 缓存失效！
+            Instruction::MemLoad64 { dst, addr, .. } => {
+                let dst_reg = self.get_physical_register(dst)?;
+                let addr_reg = self.get_physical_register(addr)?;
+                self.fp_cache.flush_gpr(addr_reg, code_builder);
+                self.fp_cache.invalidate_gpr(dst_reg);
+                if dst_reg == addr_reg {
+                    // CBZ X_addr, +8 (跳过下一条 LDR，保留 X_dst == 0)
+                    code_builder.emit_u32(0xB4000040u32 | ((addr_reg as u32) & 0x1F));
+                    self.emit_ldr_reg_mem(code_builder, dst_reg, addr_reg, 0);
+                } else {
+                    // MOV X_dst, XZR; CBZ X_addr, +8; LDR X_dst, [X_addr, #0]
+                    code_builder.emit_u32(0xAA1F03E0u32 | ((dst_reg as u32) & 0x1F));
+                    code_builder.emit_u32(0xB4000040u32 | ((addr_reg as u32) & 0x1F));
+                    self.emit_ldr_reg_mem(code_builder, dst_reg, addr_reg, 0);
+                }
+                return Ok(());
+            }
+            // 原生内联 MemStore64 (if addr != 0 { *(u64*)addr = val }): 2 条指令，零 FFI 调用！
+            Instruction::MemStore64 { addr, value, .. } => {
+                let addr_reg = self.get_physical_register(addr)?;
+                let val_reg = self.get_physical_register(value)?;
+                self.fp_cache.flush_gpr(addr_reg, code_builder);
+                if let Some(slot) = self.fp_cache.slots[val_reg as usize] {
+                    if !slot.is_f32 {
+                        // CBZ X_addr, +8; STR Dt, [X_addr, #0]
+                        code_builder.emit_u32(0xB4000040u32 | ((addr_reg as u32) & 0x1F));
+                        self.emit_str_fp_mem(code_builder, slot.fp_reg, addr_reg, 0);
+                        return Ok(());
+                    }
+                }
+                self.fp_cache.flush_gpr(val_reg, code_builder);
+                // CBZ X_addr, +8; STR X_val, [X_addr, #0]
+                code_builder.emit_u32(0xB4000040u32 | ((addr_reg as u32) & 0x1F));
+                self.emit_str_reg_mem(code_builder, val_reg, addr_reg, 0);
+                return Ok(());
+            }
+            // FP-aware Move:
+            // - Move(r, r) 为 no-op
+            // - Move(dst, src) 若 src 在 FP 缓存中，直接在 FP 域 FMOV Dd, Ds（零跨域延迟）
+            // - Move(dst, Imm(0)) 若 dst 首次用于 f64，直接 FMOV Dd, XZR
+            Instruction::Move { dst, src, .. } => {
+                let dst_reg = self.get_physical_register(dst)?;
+                match src {
+                    Operand::Register { id } => {
+                        let src_reg = self.get_physical_register(id)?;
+                        if dst_reg == src_reg {
+                            return Ok(());
+                        }
+                        if let Some(slot) = self.fp_cache.slots[src_reg as usize] {
+                            let src_fp = slot.fp_reg;
+                            let is_f32 = slot.is_f32;
+                            self.fp_cache.invalidate_gpr(dst_reg);
+                            let dst_fp = self.fp_cache.alloc_fp_for_gpr(
+                                dst_reg,
+                                is_f32,
+                                true,
+                                &[src_fp],
+                                code_builder,
+                            );
+                            AArch64FpCache::emit_fmov_fp_to_fp(dst_fp, src_fp, is_f32, code_builder);
+                            return Ok(());
+                        }
+                        self.fp_cache.invalidate_gpr(dst_reg);
+                        self.emit_mov_reg_reg(code_builder, dst_reg, src_reg);
+                        return Ok(());
+                    }
+                    Operand::Immediate { value: 0 }
+                        if Self::next_use_is_f64(&function.instructions, instruction_index + 1, *dst) =>
+                    {
+                        self.fp_cache.invalidate_gpr(dst_reg);
+                        let dst_fp = self.fp_cache.alloc_fp_for_gpr(dst_reg, false, true, &[], code_builder);
+                        // FMOV Dd, XZR (0x9E6703E0 | rd)
+                        code_builder.emit_u32(0x9E6703E0u32 | ((dst_fp as u32) & 0x1F));
+                        return Ok(());
+                    }
+                    _ => {
+                        self.fp_cache.invalidate_gpr(dst_reg);
+                        return self.compile_move(dst, src, code_builder);
+                    }
+                }
+            }
+            // 内联 Immix bump-pointer 分配：99.9% 快路径不破坏任何调用者保存 GPR 或 FP 缓存，
+            // 仅在 0.1% 冷慢路径中按需保存/恢复全部活跃 FP 寄存器与 GPR
+            Instruction::Alloc { dst, size, alignment, allocation_type, .. } => {
+                let ctx = RuntimeCallContext {
+                    instruction_index,
+                    function,
+                };
+                return self.compile_alloc(dst, *size, *alignment, allocation_type, code_builder, Some(ctx));
+            }
+            // 6 指令内联尾恢复 Evidence Stack 栈顶查找快路径：零 C FFI 调用、零 TLS `_tlv_get_addr`、
+            // 零调用者保存 GPR 破坏、零 FP 缓存清空！
+            Instruction::ExternCall { name, args, result, .. }
+                if name == "karte_rt_evidence_lookup" =>
+            {
+                let ctx = RuntimeCallContext {
+                    instruction_index,
+                    function,
+                };
+                if let (Some(dst), [tag]) = (result.as_ref(), args.as_slice()) {
+                    return self.compile_evidence_lookup_fast_path(tag, dst, code_builder, Some(ctx));
+                }
+                self.fp_cache.flush_and_clear_all(code_builder);
+                return self.compile_extern_call(name, args, result.as_ref(), code_builder, Some(ctx));
+            }
+            _ => {}
+        }
+
+        // 对所有其余整数/控制流/运行时指令保持严格的 FP 缓存一致性：
+        // - Label / 无条件跳转 / 返回 / 调用 / 运行时指令：刷回并清空整个 FP 缓存
+        // - 条件分支（JumpEqual 等）：仅刷回 dirty 槽位到 GPR（FMOV 不影响 NZCV），
+        //   保留 clean 缓存给 fallthrough 路径直接复用！
+        // - 纯块内整数指令：先刷回被读取的 GPR，再使被写入的 GPR 失效
+        if matches!(instruction, Instruction::Label { .. })
+            || (is_terminator(instruction) && !is_conditional_jump(instruction))
+            || clobbers_caller_saved_registers(instruction)
+        {
+            self.fp_cache.flush_and_clear_all(code_builder);
+        } else if is_conditional_jump(instruction) {
+            self.fp_cache.flush_all(code_builder);
+        } else {
+            for r in used_registers(instruction) {
+                if let Ok(gpr) = self.get_physical_register(&r) {
+                    self.fp_cache.flush_gpr(gpr, code_builder);
+                }
+            }
+            for r in defined_registers(instruction) {
+                if let Ok(gpr) = self.get_physical_register(&r) {
+                    self.fp_cache.invalidate_gpr(gpr);
+                }
+            }
+        }
+
+        // AArch64 特有的 CallIndirect、IntCast、StorePair、LoadPair 处理
+        match instruction {
             Instruction::CallIndirect { function_register, .. } => {
                 return self.compile_call_indirect(function_register, code_builder);
             }
@@ -861,8 +1278,13 @@ impl AArch64Compiler {
             }
             (Operand::Register { id: src1_id }, Operand::Immediate { value }) => {
                 let src1_reg = self.get_physical_register(src1_id)?;
-                // CMP src1, #imm
-                self.emit_cmp_reg_imm(code_builder, src1_reg, *value as i32);
+                if *value >= 0 && *value <= 4095 {
+                    self.emit_cmp_reg_imm(code_builder, src1_reg, *value as i32);
+                } else {
+                    let temp_reg = AArch64Register::X16 as u8;
+                    self.emit_mov_reg_imm64(code_builder, temp_reg, *value);
+                    self.emit_cmp_reg_reg(code_builder, src1_reg, temp_reg);
+                }
             }
             // 比较不可交换：cmp imm, reg 需要先加载 imm 到临时寄存器
             (Operand::Immediate { value }, Operand::Register { id: src2_id }) => {
@@ -897,7 +1319,13 @@ impl AArch64Compiler {
             }
             (Operand::Register { id: src1_id }, Operand::Immediate { value }) => {
                 let src1_reg = self.get_physical_register(src1_id)?;
-                self.emit_cmp_reg_imm(code_builder, src1_reg, *value as i32);
+                if *value >= 0 && *value <= 4095 {
+                    self.emit_cmp_reg_imm(code_builder, src1_reg, *value as i32);
+                } else {
+                    let temp_reg = AArch64Register::X16 as u8;
+                    self.emit_mov_reg_imm64(code_builder, temp_reg, *value);
+                    self.emit_cmp_reg_reg(code_builder, src1_reg, temp_reg);
+                }
             }
             // 比较不可交换：cmp imm, reg 需要先加载 imm 到临时寄存器
             (Operand::Immediate { value }, Operand::Register { id: src2_id }) => {
@@ -1027,6 +1455,17 @@ impl AArch64Compiler {
             return Ok(());
         }
 
+        // Wave 10: 零分配 0-arg 枚举单例（tag in 0..256 -> 单条常量地址加载）
+        if let Some(tag_str) = name.strip_prefix("enum_singleton_") {
+            if let Ok(tag) = tag_str.parse::<i64>() {
+                if let Some(ptr) = karte_rt::zero_arg_singleton_ptr(tag) {
+                    self.emit_mov_reg_imm64(code_builder, dst_reg, ptr as i64);
+                    return Ok(());
+                }
+            }
+            return Err(format!("无效的 0-arg 枚举单例全局符号: {}", name).into());
+        }
+
         // stack_top = vstack_bottom + 65520
         if name == "stack_top" {
             let global_label = "__global_stack_bottom".to_string();
@@ -1061,7 +1500,7 @@ impl AArch64Compiler {
     /// gc_pop_regs: 从虚拟栈恢复所有 callee-saved 寄存器
     ///
     /// 保存的寄存器: X19-X28 (callee-saved, 10 个)
-    /// 不保存: X0-X18 (caller-saved), X29 (FP), X30 (LR), SP
+    /// 不保存: X0-X15 (caller-saved), X16-X17 (JIT scratch), X18 (platform reserved), X29 (FP), X30 (LR), SP
     fn compile_gc_reg_op(
         &mut self,
         is_push: bool,
@@ -1567,11 +2006,25 @@ impl AArch64Compiler {
                 }
             }
             
-            // 2. 保存所有在当前函数中使用的 callee-saved 寄存器
-            //    GC 需要扫描这些寄存器中的堆指针
-            for reg in &self.vm_calling_convention.callee_saved {
-                if self.current_function_use_regs.contains(reg) && !exclude.contains(reg) && !regs.contains(reg) {
-                    regs.push(*reg);
+            // 2. 保存所有 VM callee-saved 寄存器（X19..X28）到虚拟栈：
+            //    即使当前函数本身未使用某个 callee-saved 寄存器（例如内联 Alloc 释放了
+            //    caller-saved 寄存器使小函数不再触碰 X19..X28），调用链上层函数仍可能
+            //    在该寄存器中持有活跃 GC 堆指针！在 GC safepoint 必须将其全部压入虚拟栈，
+            //    确保 Immix 扫描并原地更新搬移后的指针。
+            if is_gc_safepoint {
+                for reg in &self.vm_calling_convention.callee_saved {
+                    if !exclude.contains(reg) && !regs.contains(reg) {
+                        regs.push(*reg);
+                    }
+                }
+            } else {
+                for reg in &self.vm_calling_convention.callee_saved {
+                    if self.current_function_use_regs.contains(reg)
+                        && !exclude.contains(reg)
+                        && !regs.contains(reg)
+                    {
+                        regs.push(*reg);
+                    }
                 }
             }
             
@@ -1798,11 +2251,11 @@ impl AArch64Compiler {
 
     /// 生成DIV三寄存器指令
     fn emit_div_reg_reg_reg(&self, code_builder: &mut CodeBuilder, dst: u8, src1: u8, src2: u8) {
-        // SDIV <Xd>, <Xn>, <Xm> (有符号除法)
-        // 31|30|29|28 27 26 25 24 23|22 21|20 16|15|14 10|9 5|4 0
-        // 1 |0 |0 |1  1  0  1  1  0 |0  0 |Xm   |0 |0 0 0 1|Xn |Xd
+        // SDIV <Xd>, <Xn>, <Xm> (有符号除法, ARMv8 opcode = 000011 -> 0x9AC00C00)
+        // 31|30|29|28 27 26 25 24 23 22 21|20 16|15 10 |9 5|4 0
+        // 1 |0 |0 |1  1  0  1  0  1  1  0 |Xm   |000011|Xn |Xd
         let instruction =
-            0x9AC00800u32 | ((src2 as u32) << 16) | ((src1 as u32) << 5) | (dst as u32);
+            0x9AC00C00u32 | ((src2 as u32) << 16) | ((src1 as u32) << 5) | (dst as u32);
         code_builder.emit_bytes(&instruction.to_le_bytes());
     }
 
@@ -2103,7 +2556,440 @@ impl AArch64Compiler {
         Ok(())
     }
 
-    /// 生成内部函数序言（用于虚拟机内部函数调用）
+    /// 生成 One-shot Fiber body 入口序言（由 `karte_rt_fiber_create` 按 C ABI `extern "C" fn(arg: i64) -> i64` 调用）
+    ///
+    /// 在 64KB 独立 FiberStack 上将高 32KB 作为本 Fiber 专属虚拟栈（`vm_sp`），
+    /// 低 32KB 作为本 Fiber 硬件 C 栈（`SP`），确保与外层 handler 栈完全隔离，
+    /// 同时 GC 扫描 `[SP, stack_top)` 时可一并覆盖两个栈上的全部根指针。
+    fn emit_fiber_entry_prologue(&self, code_builder: &mut CodeBuilder) -> crate::Result<()> {
+        let x0 = AArch64Register::X0 as u8;
+        let x1 = AArch64Register::X1 as u8;
+        let vm_sp = self.vm_calling_convention.stack_pointer; // X10
+        let vm_fp = self.vm_calling_convention.frame_pointer; // X11
+
+        // 1. AAPCS64 标准序言：STP X29, X30, [SP, #-16]!; MOV X29, SP
+        code_builder.emit_u32(0xA9BF7BFDu32);
+        self.emit_mov_reg_reg(
+            code_builder,
+            AArch64Register::X29 as u8,
+            AArch64Register::SP as u8,
+        );
+
+        // 2. 在 Fiber 硬件栈上保存 callee-saved 寄存器
+        self.save_callee_saved_registers(code_builder)?;
+
+        // 3. 将 C 参数 arg0 (X0 = env_ptr) 传入 Karte 参数 0 (X1)
+        self.emit_mov_reg_reg(code_builder, x1, x0);
+
+        // 4. 在当前硬件 SP 处建立 Fiber 专属虚拟栈，并保存原始 SP 与 X30 供 epilogue 恢复
+        self.emit_mov_reg_reg(code_builder, vm_sp, AArch64Register::SP as u8);
+        self.emit_sub_reg_reg_imm(code_builder, vm_sp, vm_sp, 16);
+        self.emit_mov_reg_reg(code_builder, 16, AArch64Register::SP as u8);
+        self.emit_str_reg_mem(code_builder, 16, vm_sp, 0);
+        self.emit_str_reg_mem(code_builder, AArch64Register::X30 as u8, vm_sp, 8);
+
+        // 5. 硬件 SP 下移 32KB (SUB SP, SP, #8, LSL #12 = 0xD14023FF)，为虚拟栈留出 32KB 隔离空间
+        code_builder.emit_u32(0xD14023FFu32);
+
+        // 6. 与 emit_function_prologue 对齐的 16 字节返回槽占位，然后设置 vm_fp = vm_sp
+        self.save_return_slot_pointer(code_builder);
+        self.emit_mov_reg_reg(code_builder, vm_fp, vm_sp);
+
+        Ok(())
+    }
+
+    // ==================== AArch64 硬件 IEEE-754 浮点编译方法（基本块级原生 FP 缓存 + FMADD） ====================
+
+    /// 检查 `reg` 在当前基本块（从 `start_idx` 开始）的首次使用是否是 `f64` 浮点操作数
+    fn next_use_is_f64(instructions: &[Instruction], start_idx: usize, reg: Register) -> bool {
+        for instr in instructions.iter().skip(start_idx) {
+            match instr {
+                Instruction::FloatAdd { src1, src2, is_f32: false, dst, .. }
+                | Instruction::FloatSub { src1, src2, is_f32: false, dst, .. }
+                | Instruction::FloatMul { src1, src2, is_f32: false, dst, .. }
+                | Instruction::FloatDiv { src1, src2, is_f32: false, dst, .. }
+                | Instruction::FloatCompareSet { src1, src2, is_f32: false, dst, .. } => {
+                    let target_op = Operand::Register { id: reg };
+                    if *src1 == target_op || *src2 == target_op {
+                        return true;
+                    }
+                    if *dst == reg {
+                        return false;
+                    }
+                }
+                Instruction::FloatBranch { src1, src2, is_f32: false, .. } => {
+                    return *src1 == Operand::Register { id: reg } || *src2 == Operand::Register { id: reg };
+                }
+                Instruction::FloatNeg { src, is_f32: false, dst, .. }
+                | Instruction::FloatSqrt { src, is_f32: false, dst, .. }
+                | Instruction::FloatToInt { src, from_f32: false, dst, .. }
+                | Instruction::FloatCast { src, from_f32: false, dst, .. } => {
+                    if *src == (Operand::Register { id: reg }) {
+                        return true;
+                    }
+                    if *dst == reg {
+                        return false;
+                    }
+                }
+                Instruction::Move { dst, src: Operand::Register { id }, .. } => {
+                    if *id == reg {
+                        // 常见 `mov tmp, x; fmul x, tmp` 平方模式
+                        continue;
+                    }
+                    if *dst == reg {
+                        return false;
+                    }
+                }
+                Instruction::Label { .. } => return false,
+                other => {
+                    if used_registers(other).contains(&reg) {
+                        return false;
+                    }
+                    if defined_registers(other).contains(&reg)
+                        || is_terminator(other)
+                        || clobbers_caller_saved_registers(other)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// 检查 `reg` 在当前基本块内（从 `start_idx` 起）是否在被读取之前就被重新定义（保守死变量判定，用于 FMA 融合）
+    fn is_reg_dead_in_block(instructions: &[Instruction], start_idx: usize, reg: Register) -> bool {
+        for instr in instructions.iter().skip(start_idx) {
+            if matches!(instr, Instruction::Label { .. }) {
+                return false;
+            }
+            if used_registers(instr).contains(&reg) {
+                return false;
+            }
+            if defined_registers(instr).contains(&reg) {
+                return true;
+            }
+            if is_terminator(instr) || clobbers_caller_saved_registers(instr) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// 生成 64 位浮点内存加载指令: LDR Dt, [Xn, #offset]
+    fn emit_ldr_fp_mem(&self, code_builder: &mut CodeBuilder, dst_fp: u8, base: u8, offset: i32) {
+        if offset >= 0 && offset % 8 == 0 && offset <= 32760 {
+            let scaled = (offset / 8) as u32;
+            let instr = 0xFD400000u32 | (scaled << 10) | (((base as u32) & 0x1F) << 5) | ((dst_fp as u32) & 0x1F);
+            code_builder.emit_u32(instr);
+        } else if (-256..=255).contains(&offset) {
+            let imm9 = (offset & 0x1FF) as u32;
+            let instr = 0xFC400000u32 | (imm9 << 12) | (((base as u32) & 0x1F) << 5) | ((dst_fp as u32) & 0x1F);
+            code_builder.emit_u32(instr);
+        } else {
+            let temp_reg = if base == 16 { AArch64Register::X17 as u8 } else { AArch64Register::X16 as u8 };
+            self.emit_mov_reg_imm64(code_builder, temp_reg, offset as i64);
+            let instr = 0xFC606800u32
+                | (((temp_reg as u32) & 0x1F) << 16)
+                | (((base as u32) & 0x1F) << 5)
+                | ((dst_fp as u32) & 0x1F);
+            code_builder.emit_u32(instr);
+        }
+    }
+
+    /// 生成 64 位浮点内存存储指令: STR Dt, [Xn, #offset]
+    fn emit_str_fp_mem(&self, code_builder: &mut CodeBuilder, src_fp: u8, base: u8, offset: i32) {
+        if offset >= 0 && offset % 8 == 0 && offset <= 32760 {
+            let scaled = (offset / 8) as u32;
+            let instr = 0xFD000000u32 | (scaled << 10) | (((base as u32) & 0x1F) << 5) | ((src_fp as u32) & 0x1F);
+            code_builder.emit_u32(instr);
+        } else if (-256..=255).contains(&offset) {
+            let imm9 = (offset & 0x1FF) as u32;
+            let instr = 0xFC000000u32 | (imm9 << 12) | (((base as u32) & 0x1F) << 5) | ((src_fp as u32) & 0x1F);
+            code_builder.emit_u32(instr);
+        } else {
+            let temp_reg = if base == 16 { AArch64Register::X17 as u8 } else { AArch64Register::X16 as u8 };
+            self.emit_mov_reg_imm64(code_builder, temp_reg, offset as i64);
+            let instr = 0xFC206800u32
+                | (((temp_reg as u32) & 0x1F) << 16)
+                | (((base as u32) & 0x1F) << 5)
+                | ((src_fp as u32) & 0x1F);
+            code_builder.emit_u32(instr);
+        }
+    }
+
+    /// 将任意浮点操作数（寄存器或立即数）加载到硬件 FP 寄存器（命中缓存时零 FMOV）
+    fn ensure_operand_in_fp(
+        &mut self,
+        operand: &Operand,
+        is_f32: bool,
+        scratch_fp: u8,
+        pinned: &[u8],
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<u8> {
+        match operand {
+            Operand::Register { id } => {
+                let gpr = self.get_physical_register(id)?;
+                if let Some(slot) = &mut self.fp_cache.slots[gpr as usize] {
+                    if slot.is_f32 == is_f32 {
+                        let fp = slot.fp_reg;
+                        let now = self.fp_cache.tick();
+                        if let Some(s) = &mut self.fp_cache.slots[gpr as usize] {
+                            s.last_use = now;
+                        }
+                        return Ok(fp);
+                    }
+                    // 宽度不匹配：先刷回旧宽度到 GPR 再重新按新宽度加载
+                    self.fp_cache.flush_gpr(gpr, cb);
+                    self.fp_cache.invalidate_gpr(gpr);
+                }
+                let fp = self.fp_cache.alloc_fp_for_gpr(gpr, is_f32, false, pinned, cb);
+                AArch64FpCache::emit_fmov_gpr_to_fp(fp, gpr, is_f32, cb);
+                Ok(fp)
+            }
+            Operand::Immediate { value: 0 } if !is_f32 => {
+                // FMOV D_scratch, XZR
+                cb.emit_u32(0x9E6703E0u32 | ((scratch_fp as u32) & 0x1F));
+                Ok(scratch_fp)
+            }
+            Operand::Immediate { value } => {
+                let scratch_gpr = AArch64Register::X16 as u8;
+                self.emit_mov_reg_imm64(cb, scratch_gpr, *value);
+                AArch64FpCache::emit_fmov_gpr_to_fp(scratch_fp, scratch_gpr, is_f32, cb);
+                Ok(scratch_fp)
+            }
+            _ => Err(format!("AArch64 浮点指令不支持的操作数: {:?}", operand).into()),
+        }
+    }
+
+    fn compile_float_binop(
+        &mut self,
+        dst: &Register,
+        src1: &Operand,
+        src2: &Operand,
+        is_f32: bool,
+        op_f64_base: u32,
+        op_f32_base: u32,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let fp1 = self.ensure_operand_in_fp(src1, is_f32, 30, &[], cb)?;
+        let fp2 = self.ensure_operand_in_fp(src2, is_f32, 31, &[fp1], cb)?;
+        let dst_fp = self.fp_cache.alloc_fp_for_gpr(dst_reg, is_f32, true, &[fp1, fp2], cb);
+        let base = if is_f32 { op_f32_base } else { op_f64_base };
+        cb.emit_u32(
+            base | (((fp2 as u32) & 0x1F) << 16)
+                | (((fp1 as u32) & 0x1F) << 5)
+                | ((dst_fp as u32) & 0x1F),
+        );
+        Ok(())
+    }
+
+    /// 编译融合乘加/乘减指令:
+    /// - `is_sub == false`: `FMADD Dd, Dn, Dm, Da` (`Dd = Da + Dn * Dm`)
+    /// - `is_sub == true`:  `FMSUB Dd, Dn, Dm, Da` (`Dd = Da - Dn * Dm`)
+    fn compile_float_fma(
+        &mut self,
+        dst: &Register,
+        mul_a: &Operand,
+        mul_b: &Operand,
+        acc_c: &Operand,
+        dead_tmp: Register,
+        is_f32: bool,
+        is_sub: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let tmp_reg = self.get_physical_register(&dead_tmp)?;
+        let fa = self.ensure_operand_in_fp(mul_a, is_f32, 30, &[], cb)?;
+        let fb = self.ensure_operand_in_fp(mul_b, is_f32, 31, &[fa], cb)?;
+        let fc = self.ensure_operand_in_fp(acc_c, is_f32, 30, &[fa, fb], cb)?;
+        if dst_reg != tmp_reg {
+            self.fp_cache.invalidate_gpr(tmp_reg);
+        }
+        let fd = self.fp_cache.alloc_fp_for_gpr(dst_reg, is_f32, true, &[fa, fb, fc], cb);
+        let base: u32 = match (is_f32, is_sub) {
+            (false, false) => 0x1F400000, // FMADD Dd, Dn, Dm, Da
+            (false, true) => 0x1F408000,  // FMSUB Dd, Dn, Dm, Da
+            (true, false) => 0x1F000000,  // FMADD Sd, Sn, Sm, Sa
+            (true, true) => 0x1F008000,   // FMSUB Sd, Sn, Sm, Sa
+        };
+        cb.emit_u32(
+            base | (((fb as u32) & 0x1F) << 16)
+                | (((fc as u32) & 0x1F) << 10)
+                | (((fa as u32) & 0x1F) << 5)
+                | ((fd as u32) & 0x1F),
+        );
+        Ok(())
+    }
+
+    fn compile_float_neg(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        is_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let fp = self.ensure_operand_in_fp(src, is_f32, 30, &[], cb)?;
+        let dst_fp = self.fp_cache.alloc_fp_for_gpr(dst_reg, is_f32, true, &[fp], cb);
+        // FNEG Dd, Dn (0x1E614000) / FNEG Sd, Sn (0x1E214000)
+        let base = if is_f32 { 0x1E214000u32 } else { 0x1E614000u32 };
+        cb.emit_u32(base | (((fp as u32) & 0x1F) << 5) | ((dst_fp as u32) & 0x1F));
+        Ok(())
+    }
+
+    fn compile_float_sqrt(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        is_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let fp = self.ensure_operand_in_fp(src, is_f32, 30, &[], cb)?;
+        let dst_fp = self.fp_cache.alloc_fp_for_gpr(dst_reg, is_f32, true, &[fp], cb);
+        // FSQRT Dd, Dn (0x1E61C000) / FSQRT Sd, Sn (0x1E21C000)
+        let base = if is_f32 { 0x1E21C000u32 } else { 0x1E61C000u32 };
+        cb.emit_u32(base | (((fp as u32) & 0x1F) << 5) | ((dst_fp as u32) & 0x1F));
+        Ok(())
+    }
+
+    fn compile_float_compare_set(
+        &mut self,
+        dst: &Register,
+        condition: &ComparisonCondition,
+        src1: &Operand,
+        src2: &Operand,
+        is_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let fp1 = self.ensure_operand_in_fp(src1, is_f32, 30, &[], cb)?;
+        let fp2 = self.ensure_operand_in_fp(src2, is_f32, 31, &[fp1], cb)?;
+        // FCMP Dn, Dm (0x1E602000) / FCMP Sn, Sm (0x1E202000)
+        let base = if is_f32 { 0x1E202000u32 } else { 0x1E602000u32 };
+        cb.emit_u32(base | (((fp2 as u32) & 0x1F) << 16) | (((fp1 as u32) & 0x1F) << 5));
+        // 结果写入整数寄存器 dst_reg，先使旧 FP 缓存条目失效
+        self.fp_cache.invalidate_gpr(dst_reg);
+        // IEEE-754 FCMP condition codes (NaN sets NZCV=0011: EQ=0, NE=1, MI=0, LS=0, GT=0, GE=0)
+        let inv_cond: u32 = match condition {
+            ComparisonCondition::Equal => 0x1,        // inv(EQ=0x0) = NE
+            ComparisonCondition::NotEqual => 0x0,     // inv(NE=0x1) = EQ
+            ComparisonCondition::LessThan => 0x5,     // inv(MI=0x4) = PL
+            ComparisonCondition::LessEqual => 0x8,    // inv(LS=0x9) = HI
+            ComparisonCondition::GreaterThan => 0xD,  // inv(GT=0xC) = LE
+            ComparisonCondition::GreaterEqual => 0xB, // inv(GE=0xA) = LT
+        };
+        cb.emit_u32(0x9A9F07E0u32 | (inv_cond << 12) | ((dst_reg as u32) & 0x1F));
+        Ok(())
+    }
+
+    fn compile_float_branch(
+        &mut self,
+        condition: &ComparisonCondition,
+        negate: bool,
+        src1: &Operand,
+        src2: &Operand,
+        target: &karte_lir::LabelId,
+        is_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let fp1 = self.ensure_operand_in_fp(src1, is_f32, 30, &[], cb)?;
+        let fp2 = self.ensure_operand_in_fp(src2, is_f32, 31, &[fp1], cb)?;
+        // 在分支之前刷回所有 dirty FP 寄存器（FMOV 不破坏任何 FP 寄存器或 NZCV），
+        // 并保留 clean 缓存条目供 fallthrough 路径复用（taken 目标 Label 入口会自动清空缓存）
+        self.fp_cache.flush_all(cb);
+        let base = if is_f32 { 0x1E202000u32 } else { 0x1E602000u32 };
+        cb.emit_u32(base | (((fp2 as u32) & 0x1F) << 16) | (((fp1 as u32) & 0x1F) << 5));
+
+        let jump_type = match (condition, negate) {
+            (ComparisonCondition::Equal, false) => JumpType::ConditionalEqual,
+            (ComparisonCondition::Equal, true) => JumpType::ConditionalNotEqual,
+            (ComparisonCondition::NotEqual, false) => JumpType::ConditionalNotEqual,
+            (ComparisonCondition::NotEqual, true) => JumpType::ConditionalEqual,
+            (ComparisonCondition::LessThan, false) => JumpType::ConditionalMinus,
+            (ComparisonCondition::LessThan, true) => JumpType::ConditionalPlus,
+            (ComparisonCondition::LessEqual, false) => JumpType::ConditionalUnsignedLowerSame,
+            (ComparisonCondition::LessEqual, true) => JumpType::ConditionalUnsignedHigher,
+            (ComparisonCondition::GreaterThan, false) => JumpType::ConditionalGreater,
+            (ComparisonCondition::GreaterThan, true) => JumpType::ConditionalLessEqual,
+            (ComparisonCondition::GreaterEqual, false) => JumpType::ConditionalGreaterEqual,
+            (ComparisonCondition::GreaterEqual, true) => JumpType::ConditionalLess,
+        };
+        let label_name = format!("label_{}", target.0);
+        cb.emit_jump(jump_type, &label_name);
+        Ok(())
+    }
+
+    fn compile_int_to_float(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        to_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let r = match src {
+            Operand::Register { id } => {
+                let gpr = self.get_physical_register(id)?;
+                self.fp_cache.flush_gpr(gpr, cb);
+                gpr
+            }
+            Operand::Immediate { value } => {
+                let scratch = AArch64Register::X16 as u8;
+                self.emit_mov_reg_imm64(cb, scratch, *value);
+                scratch
+            }
+            _ => return Err(format!("AArch64 IntToFloat 不支持的操作数: {:?}", src).into()),
+        };
+        let dst_fp = self.fp_cache.alloc_fp_for_gpr(dst_reg, to_f32, true, &[], cb);
+        // SCVTF Dd, Xr (0x9E620000) / SCVTF Sd, Xr (0x9E220000)
+        let base = if to_f32 { 0x9E220000u32 } else { 0x9E620000u32 };
+        cb.emit_u32(base | (((r as u32) & 0x1F) << 5) | ((dst_fp as u32) & 0x1F));
+        Ok(())
+    }
+
+    fn compile_float_to_int(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        from_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let fp = self.ensure_operand_in_fp(src, from_f32, 30, &[], cb)?;
+        self.fp_cache.invalidate_gpr(dst_reg);
+        // FCVTZS Xd, Dn (0x9E780000) / FCVTZS Xd, Sn (0x9E380000)
+        let base = if from_f32 { 0x9E380000u32 } else { 0x9E780000u32 };
+        cb.emit_u32(base | (((fp as u32) & 0x1F) << 5) | ((dst_reg as u32) & 0x1F));
+        Ok(())
+    }
+
+    fn compile_float_cast(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        from_f32: bool,
+        to_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let fp = self.ensure_operand_in_fp(src, from_f32, 30, &[], cb)?;
+        let dst_fp = self.fp_cache.alloc_fp_for_gpr(dst_reg, to_f32, true, &[fp], cb);
+        if from_f32 == to_f32 {
+            if dst_fp != fp {
+                AArch64FpCache::emit_fmov_fp_to_fp(dst_fp, fp, to_f32, cb);
+            }
+            return Ok(());
+        }
+        // FCVT Sd, Dn (0x1E624000) or FCVT Dd, Sn (0x1E22C000)
+        let base = if to_f32 { 0x1E624000u32 } else { 0x1E22C000u32 };
+        cb.emit_u32(base | (((fp as u32) & 0x1F) << 5) | ((dst_fp as u32) & 0x1F));
+        Ok(())
+    }
+
+    /// 生成内部函数序言（用于虚拟机内部函数调用 — 使用成对 STP 压缩指令与虚拟栈空间）
     fn emit_internal_function_prologue(
         &self,
         code_builder: &mut CodeBuilder,
@@ -2112,58 +2998,79 @@ impl AArch64Compiler {
         let vm_fp_reg = self.vm_calling_convention.frame_pointer;
         let tmp_reg = AArch64Register::X16 as u8;
 
-        // 1. 保存旧 vm_sp 到临时寄存器（在 SUB 之前）
+        // 1. 保存旧 vm_sp 到 X16，并用单条 STP X16, vm_fp, [vm_sp, #-16]! 压栈
         self.emit_mov_reg_reg(code_builder, tmp_reg, vm_sp_reg);
+        self.emit_stp_pre_index(code_builder, tmp_reg, vm_fp_reg, vm_sp_reg, -16);
 
-        // 2. 在虚拟栈上分配空间（保存 old_sp 和 old_fp）
-        self.emit_sub_reg_reg_imm(code_builder, vm_sp_reg, vm_sp_reg, 16);
-
-        // 3. 保存 old_fp 和 old_sp
-        self.emit_str_reg_mem(code_builder, vm_fp_reg, vm_sp_reg, 8);    // [vm_sp+8] = old_fp
-        self.emit_str_reg_mem(code_builder, tmp_reg, vm_sp_reg, 0);      // [vm_sp+0] = old_sp
-
-        // 4. 保存 callee-saved 寄存器到虚拟栈
-        let callee_saved = &self.get_vm_callee_saved_registers();
-        if callee_saved.is_empty() {
-            if self.debug_mode {
-                log::debug!("生成内部函数序言：无需保存寄存器");
+        // 2. 保存本函数实际使用的 callee-saved 寄存器：
+        //    - 无栈传参（99.9% 函数）：紧凑成对 STP（每对 16B，指令数与栈空间减半）
+        //    - 有栈传参（>7 参数）：保持每寄存器 16B 步长以严格匹配 LIR `base_offset = (n_callee + 2) * 16`，
+        //      但仍合并为单条 SUB + offset STR 消除逐寄存器 SUB
+        let callee_saved = self.get_vm_callee_saved_registers();
+        if !callee_saved.is_empty() {
+            if self.current_has_stack_params {
+                let total_bytes = (callee_saved.len() * 16) as i32;
+                self.emit_sub_reg_reg_imm(code_builder, vm_sp_reg, vm_sp_reg, total_bytes);
+                for (i, &reg) in callee_saved.iter().enumerate() {
+                    self.emit_str_reg_mem(code_builder, reg, vm_sp_reg, (i * 16) as i32);
+                }
+            } else {
+                let aligned_bytes = (((callee_saved.len() + 1) / 2) * 16) as i32;
+                self.emit_sub_reg_reg_imm(code_builder, vm_sp_reg, vm_sp_reg, aligned_bytes);
+                let mut off = 0i32;
+                let mut chunks = callee_saved.chunks_exact(2);
+                for pair in chunks.by_ref() {
+                    self.emit_stp_offset(code_builder, pair[0], pair[1], vm_sp_reg, off);
+                    off += 16;
+                }
+                if let Some(&last) = chunks.remainder().first() {
+                    self.emit_str_reg_mem(code_builder, last, vm_sp_reg, off);
+                }
             }
-            return Ok(());
         }
 
-        for &reg in callee_saved {
-            self.emit_sub_reg_reg_imm(code_builder, vm_sp_reg, vm_sp_reg, 16);
-            self.emit_str_reg_mem(code_builder, reg, vm_sp_reg, 0);
-        }
-
-        // 5. 设置帧指针（不分配帧空间——由 LIR Sub 指令管理）
+        // 3. 设置帧指针（帧空间由 LIR Sub 指令管理）
         self.emit_mov_reg_reg(code_builder, vm_fp_reg, vm_sp_reg);
 
         Ok(())
     }
 
-    /// 生成内部函数尾声（用于虚拟机内部函数调用）
+    /// 生成内部函数尾声（用于虚拟机内部函数调用 — 使用成对 LDP 恢复寄存器）
     fn emit_internal_function_epilogue(
         &self,
         code_builder: &mut CodeBuilder,
     ) -> crate::Result<()> {
         let vm_sp_reg = self.vm_calling_convention.stack_pointer;
         let vm_fp_reg = self.vm_calling_convention.frame_pointer;
+        let tmp_reg = AArch64Register::X16 as u8;
 
-        // 注意：帧空间由 LIR 的 Add/Sub 指令管理，这里不恢复帧空间
-
-        // 按逆序恢复 callee-saved 寄存器
-        let callee_saved = &self.get_vm_callee_saved_registers();
-        for &reg in callee_saved.iter().rev() {
-            self.emit_ldr_reg_mem(code_builder, reg, vm_sp_reg, 0);
-            self.emit_add_reg_reg_imm(code_builder, vm_sp_reg, vm_sp_reg, 16);
+        // 1. 恢复 callee-saved 寄存器，再一次性释放对齐槽位
+        let callee_saved = self.get_vm_callee_saved_registers();
+        if !callee_saved.is_empty() {
+            if self.current_has_stack_params {
+                let total_bytes = (callee_saved.len() * 16) as i32;
+                for (i, &reg) in callee_saved.iter().enumerate() {
+                    self.emit_ldr_reg_mem(code_builder, reg, vm_sp_reg, (i * 16) as i32);
+                }
+                self.emit_add_reg_reg_imm(code_builder, vm_sp_reg, vm_sp_reg, total_bytes);
+            } else {
+                let aligned_bytes = (((callee_saved.len() + 1) / 2) * 16) as i32;
+                let mut off = 0i32;
+                let mut chunks = callee_saved.chunks_exact(2);
+                for pair in chunks.by_ref() {
+                    self.emit_ldp_offset(code_builder, pair[0], pair[1], vm_sp_reg, off);
+                    off += 16;
+                }
+                if let Some(&last) = chunks.remainder().first() {
+                    self.emit_ldr_reg_mem(code_builder, last, vm_sp_reg, off);
+                }
+                self.emit_add_reg_reg_imm(code_builder, vm_sp_reg, vm_sp_reg, aligned_bytes);
+            }
         }
 
-        // 恢复 vm_fp 和 vm_sp 从虚拟栈
-        // 注意顺序：先读 vm_fp（在 vm_sp 被覆盖之前）
-        self.emit_ldr_reg_mem(code_builder, vm_fp_reg, vm_sp_reg, 8);   // 先读 vm_fp
-        self.emit_ldr_reg_mem(code_builder, vm_sp_reg, vm_sp_reg, 0);   // 再读 vm_sp
-        // 不弹出 16 字节——vm_sp 现在指向调用者保存返回地址的位置
+        // 2. 单条 LDP X16, vm_fp, [vm_sp, #0] 读取 old_sp 和 old_fp，然后恢复 vm_sp = X16
+        self.emit_ldp_offset(code_builder, tmp_reg, vm_fp_reg, vm_sp_reg, 0);
+        self.emit_mov_reg_reg(code_builder, vm_sp_reg, tmp_reg);
 
         Ok(())
     }
@@ -2225,6 +3132,73 @@ impl AArch64Compiler {
         self.emit_str_reg_mem(code_builder, AArch64Register::X0 as u8, slot_reg, 0);
         // 🔧 修复：不要修改X0，保持返回值在X0中
         // self.emit_mov_reg_reg(code_builder, AArch64Register::X0 as u8, slot_reg);
+    }
+
+    /// 6 指令内联尾恢复 Evidence Stack 栈顶查找快路径 + C FFI 慢路径回退
+    ///
+    /// 布局（`karte_rt::evidence::EvidenceStack`，编译期 `offset_of!` 断言保证）：
+    /// - `[ev_ptr + 0]` = `depth: usize`
+    /// - `[ev_ptr + depth * 16 - 8]` = `entries[depth - 1].tag: i64`
+    /// - `[ev_ptr + depth * 16]`     = `entries[depth - 1].closure_ptr: u64`
+    ///
+    /// 快路径仅使用 X16/X17 暂存寄存器与 `dst_reg`，不破坏任何其他 GPR 或 FP 缓存。
+    /// 未命中（栈空或目标 handler 位于更深层）走冷慢路径，并在慢路径中完整保存/恢复
+    /// 全部调用者保存 GPR 与活跃 FP 缓存寄存器。
+    fn compile_evidence_lookup_fast_path(
+        &mut self,
+        tag: &Register,
+        dst: &Register,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<super::compiler_trait::RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let tag_reg = self.get_physical_register(tag)?;
+        let dst_reg = self.get_physical_register(dst)?;
+        let x16 = AArch64Register::X16 as u8;
+        let x17 = AArch64Register::X17 as u8;
+
+        if tag_reg == x16 || tag_reg == x17 || dst_reg == x16 || dst_reg == x17 {
+            self.fp_cache.flush_and_clear_all(code_builder);
+            let call = RuntimeCall::extern_call(RuntimeIntrinsic::EvidenceLookup, &[*tag]);
+            return self.emit_runtime_call(code_builder, call, Some(dst), ctx);
+        }
+
+        self.fp_cache.flush_gpr(tag_reg, code_builder);
+        self.fp_cache.invalidate_gpr(dst_reg);
+
+        let ev_ptr = karte_rt::evidence::evidence_stack_ptr() as i64;
+        let slow_label = self.next_label("ev_lookup_slow");
+        let done_label = self.next_label("ev_lookup_done");
+
+        // 1. X16 = &EVIDENCE_STACK; X17 = depth; if depth == 0 -> slow_label
+        self.emit_mov_reg_imm64(code_builder, x16, ev_ptr);
+        self.emit_ldr_reg_mem(code_builder, x17, x16, 0);
+        self.emit_cmp_reg_imm(code_builder, x17, 0);
+        code_builder.emit_jump(JumpType::ConditionalEqual, &slow_label);
+
+        // 2. X16 = ev_ptr + (depth << 4) = &entries[depth - 1].closure_ptr
+        //    ADD X16, X16, X17, LSL #4 (0x8B11_1210)
+        code_builder.emit_u32(0x8B11_1210u32);
+
+        // 3. X17 = entries[depth - 1].tag = *(X16 - 8); if X17 != tag_reg -> slow_label
+        self.emit_ldr_reg_mem(code_builder, x17, x16, -8);
+        self.emit_cmp_reg_reg(code_builder, x17, tag_reg);
+        code_builder.emit_jump(JumpType::ConditionalNotEqual, &slow_label);
+
+        // 4. 命中栈顶：dst_reg = entries[depth - 1].closure_ptr = *(X16 + 0)
+        self.emit_ldr_reg_mem(code_builder, dst_reg, x16, 0);
+        code_builder.emit_jump(JumpType::Unconditional, &done_label);
+
+        // 冷慢路径：刷回 dirty 槽位并成对保存活跃 FP 寄存器，调用完整扫描函数后恢复
+        code_builder.define_label(&slow_label)?;
+        self.fp_cache.emit_flush_dirty_without_mutating(code_builder);
+        let saved_fps = self.fp_cache.active_fp_regs();
+        AArch64FpCache::emit_save_active_fps(&saved_fps, code_builder);
+        let call = RuntimeCall::extern_call(RuntimeIntrinsic::EvidenceLookup, &[*tag]);
+        self.emit_runtime_call(code_builder, call, Some(dst), ctx)?;
+        AArch64FpCache::emit_restore_active_fps(&saved_fps, code_builder);
+
+        code_builder.define_label(&done_label)?;
+        Ok(())
     }
 
     /// 生成唯一label名称
@@ -2436,6 +3410,8 @@ impl JitCompiler for AArch64Compiler {
         self.current_stack_frame_size = 0;
         // epilogue 需要知道帧大小来跳过帧区域
         self.stack_frame_size_for_epilogue = function.stack_frame_size as usize;
+        self.current_has_stack_params =
+            function.parameter_registers.len() > self.vm_calling_convention.register_passing_limit();
 
         // 🔧 活跃寄存器信息已由 CallsiteLiveRegisterPass 预先计算并存储在 instruction_metadata 中
         // 无需在 JIT 编译时重新运行生命周期分析
@@ -2448,33 +3424,135 @@ impl JitCompiler for AArch64Compiler {
         code_builder.define_label(&function_label)?;
 
         let is_main_function = self.is_entry_function(&function.name, program);
-        // 生成函数序言（在函数标签之后，但在实际代码之前）
-        // 注意：只有main函数在这里插入prologue，因为main是被外部C代码调用的
+        let is_fiber_entry = jit_utils::is_fiber_entry_function(&function.name);
+        let uses_c_abi_epilogue = is_main_function || is_fiber_entry;
+
         if is_main_function {
             self.emit_function_prologue(&mut code_builder)?;
-        }
-
-        // 检查第一个instruction是label，是则编译，不是则返回错误
-        if let Some(Instruction::Label { id, .. }) = function.instructions.first() {
-            code_builder.define_label(&format!("label_{}", id.0))?;
+            if let Some(Instruction::Label { id, .. }) = function.instructions.first() {
+                code_builder.define_label(&format!("label_{}", id.0))?;
+            } else {
+                return Err(format!("函数 '{}' 的第一个指令必须是label", function.name).into());
+            }
+        } else if is_fiber_entry {
+            // Fiber 入口通过函数标签被 C ABI (`karte_rt_fiber_create`) 间接调用，
+            // label_{id} 必须在 fiber prologue 之前定义
+            if let Some(Instruction::Label { id, .. }) = function.instructions.first() {
+                code_builder.define_label(&format!("label_{}", id.0))?;
+            } else {
+                return Err(format!("函数 '{}' 的第一个指令必须是label", function.name).into());
+            }
+            self.emit_fiber_entry_prologue(&mut code_builder)?;
         } else {
-            return Err(format!("函数 '{}' 的第一个指令必须是label", function.name).into());
-        }
-        if !is_main_function {
-            // 简化序言：用于内部函数调用
+            if let Some(Instruction::Label { id, .. }) = function.instructions.first() {
+                code_builder.define_label(&format!("label_{}", id.0))?;
+            } else {
+                return Err(format!("函数 '{}' 的第一个指令必须是label", function.name).into());
+            }
             self.emit_internal_function_prologue(&mut code_builder)?;
         }
-        // 编译所有指令
-        for (index, instruction) in function.instructions.iter().skip(1).enumerate() {
-            // skip(1)后enumerate从0开始，所以实际指令索引是index+1
+        // 重置基本块级 FP 缓存，并编译所有指令（支持 FloatMul + FloatAdd/FloatSub -> FMADD/FMSUB 融合）
+        self.fp_cache.clear();
+        let instrs = &function.instructions;
+        let mut idx = 1usize;
+        while idx < instrs.len() {
+            // 2-指令 FMA 融合：`FloatMul(tmp, a, b)` + `FloatAdd(dst, tmp/c, c/tmp)` -> `FMADD`
+            //               或 `FloatMul(tmp, a, b)` + `FloatSub(dst, c, tmp)` -> `FMSUB`
+            if idx + 1 < instrs.len() {
+                if let Instruction::FloatMul {
+                    dst: tmp,
+                    src1: a,
+                    src2: b,
+                    is_f32,
+                    ..
+                } = &instrs[idx]
+                {
+                    let mut fused = false;
+                    match &instrs[idx + 1] {
+                        Instruction::FloatAdd {
+                            dst,
+                            src1: x,
+                            src2: y,
+                            is_f32: is_f32_2,
+                            ..
+                        } if is_f32 == is_f32_2 => {
+                            let tmp_op = Operand::Register { id: *tmp };
+                            let acc_opt = if *x == tmp_op && *y != tmp_op {
+                                Some(y)
+                            } else if *y == tmp_op && *x != tmp_op {
+                                Some(x)
+                            } else {
+                                None
+                            };
+                            if let Some(acc_c) = acc_opt {
+                                // 仅当 tmp 死于本指令对后，且最多两个立即数操作数（或 acc_c 为寄存器）时融合
+                                let tmp_dead = *dst == *tmp || Self::is_reg_dead_in_block(instrs, idx + 2, *tmp);
+                                let imm_count = matches!(a, Operand::Immediate { .. }) as u8
+                                    + matches!(b, Operand::Immediate { .. }) as u8
+                                    + matches!(acc_c, Operand::Immediate { .. }) as u8;
+                                if tmp_dead && imm_count <= 1 {
+                                    self.compile_float_fma(
+                                        dst,
+                                        a,
+                                        b,
+                                        acc_c,
+                                        *tmp,
+                                        *is_f32,
+                                        false,
+                                        &mut code_builder,
+                                    )?;
+                                    idx += 2;
+                                    fused = true;
+                                }
+                            }
+                        }
+                        Instruction::FloatSub {
+                            dst,
+                            src1: c,
+                            src2: sub_rhs,
+                            is_f32: is_f32_2,
+                            ..
+                        } if is_f32 == is_f32_2
+                            && *sub_rhs == Operand::Register { id: *tmp }
+                            && *c != Operand::Register { id: *tmp } =>
+                        {
+                            let tmp_dead = *dst == *tmp || Self::is_reg_dead_in_block(instrs, idx + 2, *tmp);
+                            let imm_count = matches!(a, Operand::Immediate { .. }) as u8
+                                + matches!(b, Operand::Immediate { .. }) as u8
+                                + matches!(c, Operand::Immediate { .. }) as u8;
+                            if tmp_dead && imm_count <= 1 {
+                                self.compile_float_fma(
+                                    dst,
+                                    a,
+                                    b,
+                                    c,
+                                    *tmp,
+                                    *is_f32,
+                                    true,
+                                    &mut code_builder,
+                                )?;
+                                idx += 2;
+                                fused = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if fused {
+                        continue;
+                    }
+                }
+            }
+
             self.compile_instruction(
-                instruction,
+                &instrs[idx],
                 &mut code_builder,
-                is_main_function,
-                index + 1,
+                uses_c_abi_epilogue,
+                idx,
                 function,
             )?;
+            idx += 1;
         }
+        self.fp_cache.flush_and_clear_all(&mut code_builder);
 
         // debug 模式下输出 label 信息
         if self.debug_mode {
@@ -2547,10 +3625,30 @@ impl JitCompiler for AArch64Compiler {
                     .and_then(|meta| meta.live_register_info.as_ref())
             });
 
-        // 判断是否是 GC safepoint：AllocAligned, Free, GcSafepoint 会触发 GC
+        // 判断是否是 GC safepoint：所有可能触发分配或 Fiber 切换的运行时调用均同步最新 vm_sp
         let is_gc_safepoint = matches!(
             call.intrinsic,
-            RuntimeIntrinsic::AllocAligned | RuntimeIntrinsic::Free | RuntimeIntrinsic::GcSafepoint
+            RuntimeIntrinsic::AllocAligned
+                | RuntimeIntrinsic::AllocTyped
+                | RuntimeIntrinsic::Free
+                | RuntimeIntrinsic::GcSafepoint
+                | RuntimeIntrinsic::GcAlloc
+                | RuntimeIntrinsic::StringConcat
+                | RuntimeIntrinsic::StringCharAt
+                | RuntimeIntrinsic::StringSubstring
+                | RuntimeIntrinsic::Trim
+                | RuntimeIntrinsic::CharToString
+                | RuntimeIntrinsic::ToString
+                | RuntimeIntrinsic::FiberEnter
+                | RuntimeIntrinsic::FiberSuspend
+                | RuntimeIntrinsic::FiberResume
+                | RuntimeIntrinsic::SbNew
+                | RuntimeIntrinsic::SbPushStr
+                | RuntimeIntrinsic::SbPushChar
+                | RuntimeIntrinsic::SbPushInt
+                | RuntimeIntrinsic::SbFinish
+                | RuntimeIntrinsic::SysReadFile
+                | RuntimeIntrinsic::SysEnvGet
         );
 
         let (saved_regs, stack_space) = self.save_call_clobbered_registers(
@@ -2559,6 +3657,19 @@ impl JitCompiler for AArch64Compiler {
             live_register_info,
             is_gc_safepoint,
         );
+
+        // 将保存寄存器后的最新虚拟栈顶 vm_sp (X10) 写入线程本地槽位，
+        // 使 Immix GC 仅扫描活跃虚拟栈区 `[vm_sp, stack_end)`，无需遍历 512KB
+        if is_gc_safepoint {
+            let vsp_slot = karte_gc::virtual_stack_top_slot_ptr() as i64;
+            self.emit_mov_reg_imm64(code_builder, AArch64Register::X16 as u8, vsp_slot);
+            self.emit_str_reg_mem(
+                code_builder,
+                self.vm_calling_convention.stack_pointer,
+                AArch64Register::X16 as u8,
+                0,
+            );
+        }
 
         let arg_regs = [
             AArch64Register::X0 as u8,
@@ -2606,6 +3717,121 @@ impl JitCompiler for AArch64Compiler {
         self.restore_call_clobbered_registers(code_builder, &saved_regs, stack_space);
 
         Ok(())
+    }
+
+    /// Immix 内联 bump-pointer 快路径 + FFI 慢路径回退
+    ///
+    /// 对小对象（`total_size = align8(size) + 8 <= LINE_SIZE(128)`）：
+    /// 直接从线程本地 `ThreadLocalAllocator::curr_block` 槽位读取 `cursor`/`hole_end`，
+    /// 命中时仅约 15 条指令完成 bump、写入精确 `ImmixObject` 头部与清零 payload，
+    /// 零 FFI 开销、零调用者寄存器溢出；未命中或大对象跳转至 `karte_jit_runtime_alloc_typed`。
+    fn compile_alloc(
+        &mut self,
+        dst: &Register,
+        size: usize,
+        _alignment: usize,
+        allocation_type: &karte_lir::AllocationType,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<super::compiler_trait::RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let obj_type: u8 = match allocation_type {
+            karte_lir::AllocationType::Heap => karte_gc::ObjectType::Conservative as u8,
+            karte_lir::AllocationType::HeapAtomic => karte_gc::ObjectType::Atomic as u8,
+            _ => {
+                return Err(format!(
+                    "Alloc instruction with unsupported allocation type: {:?}",
+                    allocation_type
+                )
+                .into());
+            }
+        };
+
+        let req_size = size.max(8);
+        let body_size = (req_size + 7) & !7;
+        let total_size = body_size + 8;
+        let dst_reg = self.get_physical_register(dst)?;
+
+        if total_size <= karte_gc::LINE_SIZE
+            && dst_reg != (AArch64Register::X16 as u8)
+            && dst_reg != (AArch64Register::X17 as u8)
+        {
+            self.fp_cache.invalidate_gpr(dst_reg);
+            let x16 = AArch64Register::X16 as u8;
+            let x17 = AArch64Register::X17 as u8;
+            let curr_block_slot = karte_gc::fast_alloc_curr_block_slot() as i64;
+            let slow_label = self.next_label("immix_slow");
+            let done_label = self.next_label("immix_done");
+
+            // 1. X16 = *(curr_block_slot); if null -> slow_label
+            self.emit_mov_reg_imm64(code_builder, x16, curr_block_slot);
+            self.emit_ldr_reg_mem(code_builder, x16, x16, 0);
+            self.emit_cmp_reg_imm(code_builder, x16, 0);
+            code_builder.emit_jump(JumpType::ConditionalEqual, &slow_label);
+
+            // 2. dst_reg = curr_block->cursor (offset 0), X17 = curr_block->hole_end (offset 8)
+            self.emit_ldr_reg_mem(code_builder, dst_reg, x16, 0);
+            self.emit_ldr_reg_mem(code_builder, x17, x16, 8);
+
+            // 3. 严格匹配 Block::alloc: 若 cursor + total_size >= hole_end 则走慢路径
+            self.emit_sub_reg_reg_imm(code_builder, x17, x17, total_size as i32);
+            self.emit_cmp_reg_reg(code_builder, dst_reg, x17);
+            code_builder.emit_jump(JumpType::ConditionalGreaterEqual, &slow_label);
+
+            // 4. 更新 curr_block->cursor = cursor + total_size
+            self.emit_add_reg_reg_imm(code_builder, x17, dst_reg, total_size as i32);
+            self.emit_str_reg_mem(code_builder, x17, x16, 0);
+
+            // 5. 写入 8 字节 ImmixObject 头部：
+            //    byte0=0 (byte_header), byte1=obj_type, bytes2..4=total_size(u16), bytes4..8=addr_low(u32)
+            let hdr_lo32 = ((total_size as i64) << 16) | ((obj_type as i64) << 8);
+            self.emit_mov_reg_imm64(code_builder, x16, hdr_lo32);
+            // ORR X16, X16, dst_reg, LSL #32
+            let orr_lsl32 = 0xAA00_8000u32
+                | (((dst_reg as u32) & 0x1F) << 16)
+                | ((x16 as u32) << 5)
+                | (x16 as u32);
+            code_builder.emit_u32(orr_lsl32);
+            self.emit_str_reg_mem(code_builder, x16, dst_reg, 0);
+
+            // 6. 清零 payload 字（使用成对 STP XZR, XZR 压缩存储指令数）
+            let mut off = 8usize;
+            while off + 16 <= total_size {
+                self.emit_stp_offset(code_builder, 31, 31, dst_reg, off as i32);
+                off += 16;
+            }
+            if off < total_size {
+                self.emit_str_reg_mem(code_builder, 31, dst_reg, off as i32);
+            }
+
+            // 7. 返回 body 指针 = cursor + 8
+            self.emit_add_reg_reg_imm(code_builder, dst_reg, dst_reg, 8);
+            code_builder.emit_jump(JumpType::Unconditional, &done_label);
+
+            // 慢路径：保存活跃 FP 缓存（并将 dirty 槽刷回 GPR，确保 GC 根无陈旧指针），
+            // 调用 karte_jit_runtime_alloc_typed(size, obj_type) 换块/换洞/触发 GC，再恢复 FP 缓存
+            code_builder.define_label(&slow_label)?;
+            self.fp_cache.emit_flush_dirty_without_mutating(code_builder);
+            let saved_fps = self.fp_cache.active_fp_regs();
+            AArch64FpCache::emit_save_active_fps(&saved_fps, code_builder);
+            self.emit_runtime_call(
+                code_builder,
+                RuntimeCall::alloc_typed(req_size, obj_type),
+                Some(dst),
+                ctx,
+            )?;
+            AArch64FpCache::emit_restore_active_fps(&saved_fps, code_builder);
+
+            code_builder.define_label(&done_label)?;
+            Ok(())
+        } else {
+            self.fp_cache.flush_and_clear_all(code_builder);
+            self.emit_runtime_call(
+                code_builder,
+                RuntimeCall::alloc_typed(req_size, obj_type),
+                Some(dst),
+                ctx,
+            )
+        }
     }
 
     fn compile_syscall6(
@@ -3107,5 +4333,36 @@ mod tests {
         }
 
         log::debug!("\n=== 所有比较指令测试通过！ ===");
+    }
+
+    #[test]
+    fn test_emit_div_encodes_sdiv_not_udiv() {
+        let compiler = AArch64Compiler::new(false).expect("create AArch64Compiler");
+        let mut cb = CodeBuilder::new();
+        // SDIV X0, X1, X2 => 0x9AC00C00 | (2 << 16) | (1 << 5) | 0 = 0x9AC20C20
+        compiler.emit_div_reg_reg_reg(&mut cb, 0, 1, 2);
+        let buf = cb.finalize().expect("finalize code builder");
+        let code = buf.as_bytes();
+        assert_eq!(code.len(), 4);
+        let word = u32::from_le_bytes(code[0..4].try_into().unwrap());
+        assert_eq!(word, 0x9AC20C20, "expected SDIV X0, X1, X2 (0x9AC20C20), got 0x{:08X}", word);
+        // Verify opcode[15:10] == 0b000011 (SDIV), not 0b000010 (UDIV)
+        assert_eq!((word >> 10) & 0x3F, 0b000011);
+    }
+
+    #[test]
+    fn test_aarch64_compiler_rejects_x18_and_honors_debug_mode() {
+        let compiler_debug = AArch64Compiler::new(true).expect("create AArch64Compiler");
+        assert!(compiler_debug.debug_mode);
+        let compiler_quiet = AArch64Compiler::new(false).expect("create AArch64Compiler");
+        assert!(!compiler_quiet.debug_mode);
+
+        // X18 is platform-reserved on macOS/Apple Silicon and must never be emitted
+        assert!(
+            compiler_quiet
+                .get_physical_register(&Register::Physical(18))
+                .is_err(),
+            "AArch64Compiler must reject Physical(18) (X18)"
+        );
     }
 }

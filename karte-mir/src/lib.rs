@@ -32,8 +32,15 @@ mod tests {
 }
 
 pub mod codec;
+pub mod inline;
 pub mod ir;
 pub mod lower;
+pub mod monomorphize;
+pub mod verify;
 
+pub use inline::inline_mir_program;
 pub use ir::*;
 pub use karte_common::memory::OwnershipKind;
+pub use lower::{lower_expr_to_mir_with_rich_options, RichLoweringOptions};
+pub use monomorphize::monomorphize_mir_program;
+pub use verify::{verify_mir_function, verify_mir_program, MirVerifyError};

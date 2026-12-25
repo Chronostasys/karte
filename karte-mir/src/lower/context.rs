@@ -28,9 +28,15 @@ impl<'a> LoweringContext<'a> {
             function_return_types: std::collections::HashMap::new(),
             temp_types: std::collections::HashMap::new(),
             expr_types: std::collections::HashMap::new(),
+            expr_id_index: None,
+            expr_types_by_id: std::collections::HashMap::new(),
+            handler_analyses: std::collections::HashMap::new(),
+            fiber_counter: 0,
+            structured_handler_stack: Vec::new(),
             analysis_mode: false,
             loop_stack: Vec::new(),
             return_target: None,
+            variant_to_enums: std::collections::HashMap::new(),
         };
         ctx.enter_scope();
         ctx
@@ -460,14 +466,72 @@ impl<'a> LoweringContext<'a> {
 
     /// 获取表达式的推断类型
     ///
-    /// 从expr_types映射中查询表达式的类型，如果找不到返回None
+    /// 优先通过稳定的 `ExprId` 查询 `expr_types_by_id`，找不到时回退到旧 `*const Expr` 指针表。
     pub(crate) fn get_expr_type(&self, expr: &karte_hir::Expr) -> karte_hir::Type {
+        if let Some(ref index) = self.expr_id_index {
+            if let Some(id) = index.id_of(expr) {
+                if let Some(ty) = self.expr_types_by_id.get(&id) {
+                    return ty.clone();
+                }
+            }
+        }
         let expr_ptr = expr as *const karte_hir::Expr;
         let key = expr_ptr as usize;
         self.expr_types
             .get(&key)
             .cloned()
             .unwrap_or(karte_hir::Type::Unknown)
+    }
+
+    /// 查询结构化 `handle` 表达式的静态分析结果（如 `is_tail_resumptive`）
+    pub(crate) fn get_handler_analysis(
+        &self,
+        expr: &karte_hir::Expr,
+    ) -> Option<&karte_hir::HandlerAnalysis> {
+        let index = self.expr_id_index.as_ref()?;
+        let id = index.id_of(expr)?;
+        self.handler_analyses.get(&id)
+    }
+
+    /// 检查给定表达式或其 MIR 值是否为浮点类型（返回 `Some(FloatKind)`）
+    pub(crate) fn float_kind_of(
+        &self,
+        expr: &karte_hir::Expr,
+        val: &Value,
+    ) -> Option<karte_hir::types::FloatKind> {
+        if let karte_hir::Type::Float(kind) = self.get_expr_type(expr) {
+            return Some(kind);
+        }
+        match val {
+            Value::Temp { id, ty } => {
+                if let Some(karte_hir::Type::Float(kind)) = ty {
+                    return Some(*kind);
+                }
+                if let Some(karte_hir::Type::Float(kind)) = self.temp_types.get(id) {
+                    return Some(*kind);
+                }
+            }
+            Value::Number {
+                ty: Some(karte_hir::Type::Float(kind)),
+                ..
+            }
+            | Value::Variable {
+                ty: Some(karte_hir::Type::Float(kind)),
+                ..
+            } => return Some(*kind),
+            _ => {}
+        }
+        if matches!(expr, karte_hir::Expr::Float { .. }) {
+            return Some(karte_hir::types::FloatKind::F64);
+        }
+        None
+    }
+
+    /// 为临时变量记录推断类型（供浮点传播与单态化使用）
+    pub(crate) fn record_temp_type(&mut self, val: &Value, ty: karte_hir::Type) {
+        if let Value::Temp { id, .. } = val {
+            self.temp_types.insert(*id, ty);
+        }
     }
 
     /// 获取Lambda表达式的推断类型

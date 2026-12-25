@@ -8,13 +8,16 @@
 //! - Return
 //! - Phi
 
-use crate::pass::lifetime_analysis_pass::LifetimeAnalysisResult;
+use crate::pass::analysis::{
+    ControlFlowAnalysis, DefUseAnalysis, LivenessAnalysis, LivenessAnalysisPass,
+};
+use crate::pass::instruction_info;
 use crate::pass::register_allocation::types::{AllocationTargetInfo, RegisterAllocationResult};
-use crate::pass::{AnalysisManager, FunctionPass, PassResult};
+use crate::pass::{AnalysisManager, AnalysisPass, FunctionPass, PassResult};
 use crate::{AllocationType, Instruction, LirFunction, Operand, Register, StructTypeId};
-use karte_common::calling_convention::{CallingConvention, CC};
+use karte_common::calling_convention::{CallingConvention, PhysicalRegister, CC};
 use karte_diagnostics::Span;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// 通用指令降级Pass
 #[derive(Debug)]
@@ -29,6 +32,10 @@ pub struct InstructionLoweringPass {
     inserted_early_return: bool,
     /// 下一个可用的虚拟寄存器ID
     next_register: usize,
+    /// 每个 Call/CallIndirect 指令位置之后精确活跃的物理寄存器集合（由紧凑位图 CFG 活跃度分析计算）
+    live_after_call: HashMap<usize, HashSet<PhysicalRegister>>,
+    /// 是否启用保守回退（当函数含 JumpRegister 或活跃度分析不可用时）
+    use_conservative_caller_save: bool,
 }
 
 impl InstructionLoweringPass {
@@ -40,6 +47,8 @@ impl InstructionLoweringPass {
             calling_convention,
             inserted_early_return: false,
             next_register: 40,
+            live_after_call: HashMap::new(),
+            use_conservative_caller_save: false,
         }
     }
 
@@ -54,6 +63,8 @@ impl InstructionLoweringPass {
             calling_convention,
             inserted_early_return: false,
             next_register: 40,
+            live_after_call: HashMap::new(),
+            use_conservative_caller_save: false,
         }
     }
 
@@ -228,40 +239,264 @@ impl InstructionLoweringPass {
         Register::Physical(self.calling_convention.effect_resume_temp)
     }
 
-    /// 获取指定指令位置需要保存的调用者保存寄存器
-    ///
-    /// 策略：保守保存所有 caller-saved 寄存器，确保正确性。
-    /// 精确的 liveness 分析需要完整的数据流分析（考虑循环、条件跳转等），
-    /// 目前不实现。
-    #[allow(dead_code)]
-    fn get_live_caller_saved_registers_precise(
-        &self,
-        instruction_index: usize,
-        function: &LirFunction,
-        caller_saved_convention: &HashSet<u8>,
-    ) -> HashSet<u8> {
-        let mut live_regs: HashSet<u8> = HashSet::new();
-        for instr in function.instructions.iter().skip(instruction_index + 1) {
-            if matches!(instr, Instruction::Return { .. } | Instruction::Jump { .. }) {
-                break;
+    /// 预计算函数中每个 `Call` / `CallIndirect` 之后精确活跃的物理寄存器集合（基于紧凑位图 CFG Liveness）
+    fn precompute_callsite_liveness(&mut self, function: &LirFunction, analyses: &AnalysisManager) {
+        self.live_after_call.clear();
+        self.use_conservative_caller_save = false;
+
+        let mut call_indices: Vec<usize> = Vec::new();
+        for (idx, instr) in function.instructions.iter().enumerate() {
+            match instr {
+                Instruction::Call { .. } | Instruction::CallIndirect { .. } => {
+                    call_indices.push(idx);
+                }
+                Instruction::JumpRegister { .. } => {
+                    // 含效果恢复间接跳转时保守保留全量 caller-saved
+                    self.use_conservative_caller_save = true;
+                }
+                _ => {}
             }
-            for reg in instr.get_used_registers() {
-                if let Register::Physical(phys) = reg {
-                    live_regs.insert(phys);
+        }
+        if call_indices.is_empty() || self.use_conservative_caller_save {
+            return;
+        }
+
+        // 优先复用 AnalysisManager 中已缓存的精确 LivenessAnalysis，否则现场计算一次
+        let computed_liveness: Option<LivenessAnalysis> =
+            if analyses.get_result::<LivenessAnalysis>("liveness").is_some() {
+                None
+            } else {
+                let empty_am = AnalysisManager::new();
+                let cfg_res = ControlFlowAnalysis::new().analyze_function(function, &empty_am);
+                let du_res = DefUseAnalysis::new().analyze_function(function, &empty_am);
+                if let (Ok(cfg_box), Ok(du_box)) = (cfg_res, du_res) {
+                    let mut local_am = AnalysisManager::new();
+                    local_am.store_calling_convention(self.calling_convention.clone());
+                    local_am.store_result("cfg".to_string(), cfg_box);
+                    local_am.store_result("def-use".to_string(), du_box);
+                    if let Ok(live_box) =
+                        LivenessAnalysisPass::new().analyze_function(function, &local_am)
+                    {
+                        let l = live_box
+                            .as_any()
+                            .downcast_ref::<LivenessAnalysis>()
+                            .unwrap();
+                        Some(LivenessAnalysis {
+                            live_in: l.live_in.clone(),
+                            live_out: l.live_out.clone(),
+                            live_at_instruction: HashMap::new(),
+                            register_live_instructions: l.register_live_instructions.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+        let Some(liveness) = analyses
+            .get_result::<LivenessAnalysis>("liveness")
+            .or(computed_liveness.as_ref())
+        else {
+            self.use_conservative_caller_save = true;
+            return;
+        };
+
+        // 仅针对 Call/CallIndirect 位置收集 live-out 物理寄存器（register_live_instructions 记录的是指令执行后的活跃集合）
+        for &call_idx in &call_indices {
+            self.live_after_call.insert(call_idx, HashSet::new());
+        }
+        for (&reg, live_positions) in &liveness.register_live_instructions {
+            if let Register::Physical(phys) = reg {
+                if !self.calling_convention.caller_saved.contains(&phys) {
+                    continue;
+                }
+                for &call_idx in &call_indices {
+                    if live_positions.binary_search(&call_idx).is_ok() {
+                        if let Some(set) = self.live_after_call.get_mut(&call_idx) {
+                            set.insert(phys);
+                        }
+                    }
                 }
             }
         }
-        caller_saved_convention.intersection(&live_regs).copied().collect()
     }
 
-    /// 保守策略：保存所有 caller-saved 寄存器
+    /// 获取指定调用位置需要保存的调用者保存寄存器（精确活跃度驱动，排除将被本次调用覆写的 `result`）
     fn get_live_caller_saved_registers_at(
         &self,
-        _instruction_index: usize,
-        _function: &LirFunction,
+        instruction_index: usize,
+        result: &Option<Register>,
         caller_saved_convention: &HashSet<u8>,
     ) -> HashSet<u8> {
-        caller_saved_convention.clone()
+        if self.use_conservative_caller_save {
+            let mut set = caller_saved_convention.clone();
+            if let Some(Register::Physical(res_phys)) = result {
+                set.remove(res_phys);
+            }
+            return set;
+        }
+
+        let mut live = self
+            .live_after_call
+            .get(&instruction_index)
+            .cloned()
+            .unwrap_or_default();
+
+        // 调用返回值寄存器本身会被调用覆写，绝不需要跨调用保存其旧值
+        if let Some(Register::Physical(res_phys)) = result {
+            live.remove(res_phys);
+        }
+
+        // effect_stack_pointer 是全局保留的虚拟机状态指针，正常函数调用不会破坏它
+        live.remove(&self.calling_convention.effect_stack_pointer);
+
+        live
+    }
+
+    /// 尝试使用并行复制解析将寄存器参数直接 `Move` / `Load64` 到目标参数寄存器（零虚拟栈 push/pop 往返）。
+    ///
+    /// 支持：
+    /// - 物理寄存器 / 立即数 / 标签参数（通过并行复制解析安全消除读写冲突与置换环）；
+    /// - 溢出到栈帧 `[fp + fp_offset]` 的虚拟寄存器参数（先完成所有寄存器间并行 Move，再从永不被参数 Move 覆写的 `fp` 直接单条 `Load64` 载入目标参数寄存器）；
+    /// - 允许实参读取 `return_register`（如传递上一次调用的返回值），因 `return_register` 不在参数寄存器集合内，必先被非环移动消费后再用于破环。
+    fn try_emit_direct_register_args(
+        &self,
+        arg_operands: &[Operand],
+        register_limit: usize,
+        overflow_regs: &[PhysicalRegister],
+        extra_protected: Option<PhysicalRegister>,
+        function: &LirFunction,
+        analyses: &AnalysisManager,
+        span: &Span,
+        instructions: &mut Vec<Instruction>,
+    ) -> bool {
+        let reg_arg_count = arg_operands.len().min(register_limit);
+        if reg_arg_count == 0 {
+            return true;
+        }
+
+        let scratch_reg = self.calling_convention.return_register;
+        let fp_phys = self.calling_convention.frame_pointer;
+        if self.calling_convention.argument_registers.contains(&scratch_reg)
+            || overflow_regs.contains(&scratch_reg)
+            || extra_protected == Some(scratch_reg)
+        {
+            return false;
+        }
+
+        let ra_opt = analyses.get_result::<RegisterAllocationResult>("register-allocation");
+        let arg_reg_count = self.calling_convention.argument_registers.len();
+        let mut pending: Vec<(PhysicalRegister, Operand)> = Vec::with_capacity(reg_arg_count);
+        let mut spilled_loads: Vec<(PhysicalRegister, i64)> = Vec::new();
+
+        for (i, op) in arg_operands[..reg_arg_count].iter().enumerate() {
+            let dst_phys = if i < arg_reg_count {
+                self.calling_convention.argument_registers[i]
+            } else {
+                overflow_regs[i - arg_reg_count]
+            };
+            if extra_protected == Some(dst_phys) || dst_phys == fp_phys {
+                return false;
+            }
+
+            // 溢出到栈帧的虚拟寄存器参数：记录为末尾从 [fp + offset] 直接 Load64
+            if let Operand::Register {
+                id: reg_id @ Register::Virtual(_),
+            } = op
+            {
+                if let Some(ra) = ra_opt {
+                    if let Some(AllocationTargetInfo::Spill(slot_id)) =
+                        ra.allocation_map.get(reg_id)
+                    {
+                        if let Some(&fp_offset) = function.spill_slot_offsets.get(slot_id) {
+                            spilled_loads.push((dst_phys, fp_offset));
+                            continue;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            // 其它含未降级虚拟寄存器的操作数（如复杂内存操作数）保守回退
+            let regs = instruction_info::operand_registers(op);
+            if regs.iter().any(|r| r.is_virtual()) {
+                return false;
+            }
+
+            if !matches!(op, Operand::Register { id } if *id == Register::Physical(dst_phys)) {
+                pending.push((dst_phys, op.clone()));
+            }
+        }
+
+        // 先写入局部缓冲，若破环时遇到意外的 scratch_reg 冲突可无副作用回退
+        let mut emitted: Vec<Instruction> =
+            Vec::with_capacity(pending.len() + spilled_loads.len() + 2);
+        let scratch = Register::Physical(scratch_reg);
+
+        // 并行复制解析：先发射目标不被其它待发射实参读取的 Move；遇纯置换环用 scratch_reg 破环
+        while !pending.is_empty() {
+            let ready = pending.iter().enumerate().find_map(|(idx, (dst, _))| {
+                let dst_reg = Register::Physical(*dst);
+                let read_by_other = pending.iter().enumerate().any(|(other_idx, (_, src))| {
+                    other_idx != idx && instruction_info::operand_registers(src).contains(&dst_reg)
+                });
+                if !read_by_other {
+                    Some(idx)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(idx) = ready {
+                let (dst, src) = pending.remove(idx);
+                emitted.push(Instruction::Move {
+                    dst: Register::Physical(dst),
+                    src,
+                    span: *span,
+                });
+            } else {
+                // 若剩余环中仍有操作数读取 scratch_reg，则安全回退
+                if pending
+                    .iter()
+                    .any(|(_, s)| instruction_info::operand_registers(s).contains(&scratch))
+                {
+                    return false;
+                }
+                let dst0 = pending[0].0;
+                let dst0_reg = Register::Physical(dst0);
+                emitted.push(Instruction::Move {
+                    dst: scratch,
+                    src: Operand::Register { id: dst0_reg },
+                    span: *span,
+                });
+                for (_, src) in &mut pending {
+                    match src {
+                        Operand::Register { id } if *id == dst0_reg => *id = scratch,
+                        Operand::Memory { base, .. } if *base == dst0_reg => *base = scratch,
+                        Operand::StructField { struct_addr, .. } if *struct_addr == dst0_reg => {
+                            *struct_addr = scratch
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 所有寄存器间参数搬移已完成，此时可直接将溢出参数从 [fp + fp_offset] 载入对应参数寄存器
+        // （fp 永不被参数搬移覆写，且每个 spilled_loads 目标寄存器互异、均不再被其它参数读取）
+        for (dst_phys, fp_offset) in spilled_loads {
+            emitted.push(Instruction::Load64 {
+                dst: Register::Physical(dst_phys),
+                addr: self.frame_pointer_reg,
+                offset: fp_offset,
+                span: *span,
+            });
+        }
+
+        instructions.extend(emitted);
+        true
     }
 
     /// 降级Alloc指令
@@ -293,7 +528,7 @@ impl InstructionLoweringPass {
                     span: *span,
                 });
             }
-            AllocationType::Heap | AllocationType::Static => {
+            AllocationType::Heap | AllocationType::HeapAtomic | AllocationType::Static => {
                 // 堆分配和静态分配保持原始指令
                 instructions.push(Instruction::Alloc {
                     dst: *dst,
@@ -422,9 +657,12 @@ impl InstructionLoweringPass {
         let overflow_regs = self.calling_convention.overflow_argument_registers();
         let num_stack_params = arg_operands.len().saturating_sub(register_limit);
 
-        // 获取需要保存的调用者保存寄存器
-        let live_caller_saved =
-            self.get_live_caller_saved_registers_at(instruction_index, function, &self.calling_convention.caller_saved);
+        // 获取需要保存的调用者保存寄存器（精确活跃度驱动，排除本次调用的 result 寄存器）
+        let live_caller_saved = self.get_live_caller_saved_registers_at(
+            instruction_index,
+            result,
+            &self.calling_convention.caller_saved,
+        );
         let mut caller_saved: Vec<_> = live_caller_saved.into_iter().collect();
         
         // 溢出参数使用 callee-saved 寄存器传递，需要在调用前保存/恢复
@@ -449,20 +687,11 @@ impl InstructionLoweringPass {
         self.save_registers_to_stack(&caller_saved, span, instructions);
 
         // === 参数传递 ===
-        // 使用虚拟栈作为中间存储，避免寄存器覆盖（如 mov #p2, #p4; mov #p3, #p2）
-        // 
-        // 步骤：
-        // 1. 将栈传参数逆序压入虚拟栈（callee 从 vm_sp+16 开始顺序读取）
-        // 2. 将寄存器传参数顺序压入虚拟栈
-        // 3. 从虚拟栈逆序弹出寄存器传参数到物理寄存器
-        // 4. 栈传参数留在虚拟栈上（位于返回地址之上）
-
-        // 使用 RAX（返回值寄存器）作为临时寄存器，避免与参数寄存器冲突
-        // RAX 是 caller-saved（已在上方保存到虚拟栈），且不是参数寄存器
+        // 1. 栈传参数逆序压入虚拟栈（callee 从 vm_sp+16 开始顺序读取）
+        // 2. 寄存器传参数优先走直接并行 Move（零虚拟栈 push/pop）；否则回退至虚拟栈中转
         let temp_operand_reg = Register::Physical(self.calling_convention.return_register);
 
         // 步骤 1：逆序压入栈传参数
-        // 这样 callee 可以从 vm_sp+16 开始顺序读取
         for i in (0..num_stack_params).rev() {
             let op = &arg_operands[register_limit + i];
             let resolved_op = self.resolve_spilled_operand(
@@ -484,50 +713,60 @@ impl InstructionLoweringPass {
             });
         }
 
-        // 步骤 2：顺序压入寄存器传参数
-        for i in 0..arg_operands.len().min(register_limit) {
-            let op = &arg_operands[i];
-            let resolved_op = self.resolve_spilled_operand(
-                op, function, analyses, span, temp_operand_reg, instructions,
-            );
-            instructions.push(Instruction::Sub {
-                dst: self.stack_pointer_reg,
-                src1: Operand::Register {
-                    id: self.stack_pointer_reg,
-                },
-                src2: Operand::Immediate { value: 16 },
-                span: *span,
-            });
-            instructions.push(Instruction::Store64 {
-                addr: self.stack_pointer_reg,
-                offset: 0,
-                src: resolved_op,
-                span: *span,
-            });
-        }
+        // 步骤 2 & 3：寄存器参数传递（优先无栈并行 Move，安全回退至 push/pop）
+        if !self.try_emit_direct_register_args(
+            arg_operands,
+            register_limit,
+            &overflow_regs,
+            None,
+            function,
+            analyses,
+            span,
+            instructions,
+        ) {
+            for i in 0..arg_operands.len().min(register_limit) {
+                let op = &arg_operands[i];
+                let resolved_op = self.resolve_spilled_operand(
+                    op, function, analyses, span, temp_operand_reg, instructions,
+                );
+                instructions.push(Instruction::Sub {
+                    dst: self.stack_pointer_reg,
+                    src1: Operand::Register {
+                        id: self.stack_pointer_reg,
+                    },
+                    src2: Operand::Immediate { value: 16 },
+                    span: *span,
+                });
+                instructions.push(Instruction::Store64 {
+                    addr: self.stack_pointer_reg,
+                    offset: 0,
+                    src: resolved_op,
+                    span: *span,
+                });
+            }
 
-        // 步骤 3：逆序弹出寄存器传参数到物理寄存器
-        let arg_reg_count = self.calling_convention.argument_registers.len();
-        for i in (0..arg_operands.len().min(register_limit)).rev() {
-            let phys_reg = if i < arg_reg_count {
-                self.calling_convention.argument_registers[i]
-            } else {
-                overflow_regs[i - arg_reg_count]
-            };
-            instructions.push(Instruction::Load64 {
-                dst: Register::Physical(phys_reg),
-                addr: self.stack_pointer_reg,
-                offset: 0,
-                span: *span,
-            });
-            instructions.push(Instruction::Add {
-                dst: self.stack_pointer_reg,
-                src1: Operand::Register {
-                    id: self.stack_pointer_reg,
-                },
-                src2: Operand::Immediate { value: 16 },
-                span: *span,
-            });
+            let arg_reg_count = self.calling_convention.argument_registers.len();
+            for i in (0..arg_operands.len().min(register_limit)).rev() {
+                let phys_reg = if i < arg_reg_count {
+                    self.calling_convention.argument_registers[i]
+                } else {
+                    overflow_regs[i - arg_reg_count]
+                };
+                instructions.push(Instruction::Load64 {
+                    dst: Register::Physical(phys_reg),
+                    addr: self.stack_pointer_reg,
+                    offset: 0,
+                    span: *span,
+                });
+                instructions.push(Instruction::Add {
+                    dst: self.stack_pointer_reg,
+                    src1: Operand::Register {
+                        id: self.stack_pointer_reg,
+                    },
+                    src2: Operand::Immediate { value: 16 },
+                    span: *span,
+                });
+            }
         }
 
         // 此时虚拟栈上只剩下栈传参数（顺序排列，第一个在栈顶）
@@ -582,31 +821,46 @@ impl InstructionLoweringPass {
             });
         }
 
-        // 将返回值暂存到 vm_sp 下方的安全位置（不改变 vm_sp）
+        // 处理返回值与 caller-saved 恢复：
+        // 若 return_reg 不在 caller_saved 恢复列表中，直接恢复 caller_saved 后单指令 Move result_reg, return_reg
+        // （零 [vm_sp - 8] 内存往返！）；仅当 return_reg 自身也需要恢复旧值时使用栈暂存。
         let return_reg = self.calling_convention.return_register;
-        instructions.push(Instruction::Store64 {
-            addr: self.stack_pointer_reg,
-            offset: -8,
-            src: Operand::Register {
-                id: Register::Physical(return_reg),
-            },
-            span: *span,
-        });
-
-        // 恢复caller-saved寄存器
-        self.restore_registers_from_stack(&caller_saved, span, instructions);
-
-        // 处理返回值：从暂存位置加载到 result 寄存器
-        if let Some(result_reg) = result {
-            let total_size = caller_saved.len() * 8;
-            let aligned_size = self.align_stack_size(total_size);
-            let restore_offset = -(aligned_size as i64) - 8;
-            instructions.push(Instruction::Load64 {
-                dst: *result_reg,
+        if !caller_saved.contains(&return_reg) {
+            self.restore_registers_from_stack(&caller_saved, span, instructions);
+            if let Some(result_reg) = result {
+                if *result_reg != Register::Physical(return_reg) {
+                    instructions.push(Instruction::Move {
+                        dst: *result_reg,
+                        src: Operand::Register {
+                            id: Register::Physical(return_reg),
+                        },
+                        span: *span,
+                    });
+                }
+            }
+        } else {
+            instructions.push(Instruction::Store64 {
                 addr: self.stack_pointer_reg,
-                offset: restore_offset,
+                offset: -8,
+                src: Operand::Register {
+                    id: Register::Physical(return_reg),
+                },
                 span: *span,
             });
+
+            self.restore_registers_from_stack(&caller_saved, span, instructions);
+
+            if let Some(result_reg) = result {
+                let total_size = caller_saved.len() * 8;
+                let aligned_size = self.align_stack_size(total_size);
+                let restore_offset = -(aligned_size as i64) - 8;
+                instructions.push(Instruction::Load64 {
+                    dst: *result_reg,
+                    addr: self.stack_pointer_reg,
+                    offset: restore_offset,
+                    span: *span,
+                });
+            }
         }
 
         Ok(())
@@ -635,9 +889,12 @@ impl InstructionLoweringPass {
         let overflow_regs = self.calling_convention.overflow_argument_registers();
         let num_stack_params = arg_operands.len().saturating_sub(register_limit);
 
-        // 获取需要保存的调用者保存寄存器
-        let live_caller_saved =
-            self.get_live_caller_saved_registers_at(instruction_index, function, &self.calling_convention.caller_saved);
+        // 获取需要保存的调用者保存寄存器（精确活跃度驱动，排除本次调用的 result 寄存器）
+        let live_caller_saved = self.get_live_caller_saved_registers_at(
+            instruction_index,
+            result,
+            &self.calling_convention.caller_saved,
+        );
         let mut caller_saved: Vec<_> = live_caller_saved.into_iter().collect();
         
         // 溢出参数使用 callee-saved 寄存器传递，需要在调用前保存/恢复
@@ -660,28 +917,19 @@ impl InstructionLoweringPass {
         // 保存caller-saved寄存器到栈
         self.save_registers_to_stack(&caller_saved, span, instructions);
 
-        // 将函数地址移动到临时寄存器（RAX = effect_resume_temp）
-        // RAX 是 caller-saved，已在上方保存到虚拟栈。
-        // RAX 不是参数寄存器（argument_registers 和 overflow_regs 都不包含 RAX），
-        // 因此后续的参数弹出不会覆盖 RAX 中的函数指针。
+        // 将函数地址移动到临时寄存器（effect_resume_temp）
         let temp_func_reg = self.effect_resume_temp_register();
-        instructions.push(Instruction::Move {
-            dst: temp_func_reg,
-            src: Operand::Register {
-                id: *function_register,
-            },
-            span: *span,
-        });
+        if *function_register != temp_func_reg {
+            instructions.push(Instruction::Move {
+                dst: temp_func_reg,
+                src: Operand::Register {
+                    id: *function_register,
+                },
+                span: *span,
+            });
+        }
 
         // === 参数传递 ===
-        // 与 Call 相同的机制：
-        // 1. 逆序压入栈传参数
-        // 2. 顺序压入寄存器传参数
-        // 3. 逆序弹出寄存器传参数到物理寄存器
-        // 4. 栈传参数留在虚拟栈上
-
-        // 使用 RAX（返回值寄存器）作为临时寄存器，避免与参数寄存器冲突
-        // RAX 是 caller-saved（已在上方保存到虚拟栈），且不是参数寄存器
         let temp_operand_reg = Register::Physical(self.calling_convention.return_register);
 
         // 步骤 1：逆序压入栈传参数
@@ -706,53 +954,63 @@ impl InstructionLoweringPass {
             });
         }
 
-        // 步骤 2：顺序压入寄存器传参数
-        for i in 0..arg_operands.len().min(register_limit) {
-            let op = &arg_operands[i];
-            let resolved_op = self.resolve_spilled_operand(
-                op, function, analyses, span, temp_operand_reg, instructions,
-            );
-            instructions.push(Instruction::Sub {
-                dst: self.stack_pointer_reg,
-                src1: Operand::Register {
-                    id: self.stack_pointer_reg,
-                },
-                src2: Operand::Immediate { value: 16 },
-                span: *span,
-            });
-            instructions.push(Instruction::Store64 {
-                addr: self.stack_pointer_reg,
-                offset: 0,
-                src: resolved_op,
-                span: *span,
-            });
+        // 步骤 2 & 3：寄存器参数传递（优先无栈并行 Move，保护 temp_func_reg 不被覆写）
+        if !self.try_emit_direct_register_args(
+            arg_operands,
+            register_limit,
+            &overflow_regs,
+            Some(self.calling_convention.effect_resume_temp),
+            function,
+            analyses,
+            span,
+            instructions,
+        ) {
+            for i in 0..arg_operands.len().min(register_limit) {
+                let op = &arg_operands[i];
+                let resolved_op = self.resolve_spilled_operand(
+                    op, function, analyses, span, temp_operand_reg, instructions,
+                );
+                instructions.push(Instruction::Sub {
+                    dst: self.stack_pointer_reg,
+                    src1: Operand::Register {
+                        id: self.stack_pointer_reg,
+                    },
+                    src2: Operand::Immediate { value: 16 },
+                    span: *span,
+                });
+                instructions.push(Instruction::Store64 {
+                    addr: self.stack_pointer_reg,
+                    offset: 0,
+                    src: resolved_op,
+                    span: *span,
+                });
+            }
+
+            let arg_reg_count = self.calling_convention.argument_registers.len();
+            for i in (0..arg_operands.len().min(register_limit)).rev() {
+                let phys_reg = if i < arg_reg_count {
+                    self.calling_convention.argument_registers[i]
+                } else {
+                    overflow_regs[i - arg_reg_count]
+                };
+                instructions.push(Instruction::Load64 {
+                    dst: Register::Physical(phys_reg),
+                    addr: self.stack_pointer_reg,
+                    offset: 0,
+                    span: *span,
+                });
+                instructions.push(Instruction::Add {
+                    dst: self.stack_pointer_reg,
+                    src1: Operand::Register {
+                        id: self.stack_pointer_reg,
+                    },
+                    src2: Operand::Immediate { value: 16 },
+                    span: *span,
+                });
+            }
         }
 
-        // 步骤 3：逆序弹出寄存器传参数到物理寄存器
-        let arg_reg_count = self.calling_convention.argument_registers.len();
-        for i in (0..arg_operands.len().min(register_limit)).rev() {
-            let phys_reg = if i < arg_reg_count {
-                self.calling_convention.argument_registers[i]
-            } else {
-                overflow_regs[i - arg_reg_count]
-            };
-            instructions.push(Instruction::Load64 {
-                dst: Register::Physical(phys_reg),
-                addr: self.stack_pointer_reg,
-                offset: 0,
-                span: *span,
-            });
-            instructions.push(Instruction::Add {
-                dst: self.stack_pointer_reg,
-                src1: Operand::Register {
-                    id: self.stack_pointer_reg,
-                },
-                src2: Operand::Immediate { value: 16 },
-                span: *span,
-            });
-        }
-
-        // 栈传参数留在虚拟栈上，RAX 仍持有函数指针（未被参数弹出覆盖）
+        // 栈传参数留在虚拟栈上，temp_func_reg 仍持有函数指针
 
         // 压入返回地址（在栈传参数之上）
         instructions.push(Instruction::Sub {
@@ -770,7 +1028,7 @@ impl InstructionLoweringPass {
             span: *span,
         });
 
-        // 间接跳转（通过 RAX 中的函数指针）
+        // 间接跳转（通过 temp_func_reg 中的函数指针）
         instructions.push(Instruction::JumpIndirect {
             function_register: temp_func_reg,
             span: *span,
@@ -804,31 +1062,43 @@ impl InstructionLoweringPass {
             });
         }
 
-        // 将返回值暂存到 vm_sp 下方的安全位置
         let return_reg = self.calling_convention.return_register;
-        instructions.push(Instruction::Store64 {
-            addr: self.stack_pointer_reg,
-            offset: -8,
-            src: Operand::Register {
-                id: Register::Physical(return_reg),
-            },
-            span: *span,
-        });
-
-        // 恢复caller-saved寄存器
-        self.restore_registers_from_stack(&caller_saved, span, instructions);
-
-        // 处理返回值
-        if let Some(result_reg) = result {
-            let total_size = caller_saved.len() * 8;
-            let aligned_size = self.align_stack_size(total_size);
-            let restore_offset = -(aligned_size as i64) - 8;
-            instructions.push(Instruction::Load64 {
-                dst: *result_reg,
+        if !caller_saved.contains(&return_reg) {
+            self.restore_registers_from_stack(&caller_saved, span, instructions);
+            if let Some(result_reg) = result {
+                if *result_reg != Register::Physical(return_reg) {
+                    instructions.push(Instruction::Move {
+                        dst: *result_reg,
+                        src: Operand::Register {
+                            id: Register::Physical(return_reg),
+                        },
+                        span: *span,
+                    });
+                }
+            }
+        } else {
+            instructions.push(Instruction::Store64 {
                 addr: self.stack_pointer_reg,
-                offset: restore_offset,
+                offset: -8,
+                src: Operand::Register {
+                    id: Register::Physical(return_reg),
+                },
                 span: *span,
             });
+
+            self.restore_registers_from_stack(&caller_saved, span, instructions);
+
+            if let Some(result_reg) = result {
+                let total_size = caller_saved.len() * 8;
+                let aligned_size = self.align_stack_size(total_size);
+                let restore_offset = -(aligned_size as i64) - 8;
+                instructions.push(Instruction::Load64 {
+                    dst: *result_reg,
+                    addr: self.stack_pointer_reg,
+                    offset: restore_offset,
+                    span: *span,
+                });
+            }
         }
 
         Ok(())
@@ -944,7 +1214,10 @@ impl FunctionPass for InstructionLoweringPass {
         self.stack_pointer_reg = Register::Physical(self.calling_convention.stack_pointer);
         self.frame_pointer_reg = Register::Physical(self.calling_convention.frame_pointer);
 
-        let mut new_instructions = Vec::new();
+        // 在取出指令前基于精确 CFG 数据流活跃度计算每个 Call/CallIndirect 之后的活跃寄存器
+        self.precompute_callsite_liveness(function, analyses);
+
+        let mut new_instructions = Vec::with_capacity(function.instructions.len());
         let mut changed = false;
         let instructions_to_process = std::mem::take(&mut function.instructions);
 

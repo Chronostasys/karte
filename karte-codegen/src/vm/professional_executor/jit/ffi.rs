@@ -5,6 +5,7 @@ use karte_lir::Register;
 #[derive(Debug, Clone, Copy)]
 pub enum RuntimeIntrinsic {
     AllocAligned,
+    AllocTyped,
     Free,
     Retain,
     Release,
@@ -27,12 +28,38 @@ pub enum RuntimeIntrinsic {
     MemStore64,
     GcAlloc,
     RawSyscall6,
+    FiberCreate,
+    FiberEnter,
+    FiberSuspend,
+    FiberResume,
+    FiberAbort,
+    FiberDestroy,
+    FiberResult,
+    FiberSuspendTag,
+    FiberSuspendPayload,
+    SysReadFile,
+    SysWriteFile,
+    SysFileExists,
+    SysRemoveFile,
+    SysEprintln,
+    SysEnvGet,
+    SysClockMonotonicNs,
+    SbNew,
+    SbPushStr,
+    SbPushChar,
+    SbPushInt,
+    SbLen,
+    SbFinish,
+    EvidencePush,
+    EvidencePop,
+    EvidenceLookup,
 }
 
 impl RuntimeIntrinsic {
     pub fn symbol_ptr(self) -> *const () {
         match self {
             RuntimeIntrinsic::AllocAligned => runtime::karte_jit_runtime_alloc_aligned as *const (),
+            RuntimeIntrinsic::AllocTyped => runtime::karte_jit_runtime_alloc_typed as *const (),
             RuntimeIntrinsic::Free => runtime::karte_jit_runtime_free as *const (),
             RuntimeIntrinsic::Retain => runtime::karte_jit_runtime_retain as *const (),
             RuntimeIntrinsic::Release => runtime::karte_jit_runtime_release as *const (),
@@ -89,12 +116,65 @@ impl RuntimeIntrinsic {
             RuntimeIntrinsic::RawSyscall6 => {
                 runtime::karte_jit_runtime_raw_syscall6 as *const ()
             }
+            RuntimeIntrinsic::FiberCreate => runtime::karte_rt_fiber_create as *const (),
+            RuntimeIntrinsic::FiberEnter => runtime::karte_rt_fiber_enter as *const (),
+            RuntimeIntrinsic::FiberSuspend => runtime::karte_rt_fiber_suspend as *const (),
+            RuntimeIntrinsic::FiberResume => runtime::karte_rt_fiber_resume as *const (),
+            RuntimeIntrinsic::FiberAbort => runtime::karte_rt_fiber_abort as *const (),
+            RuntimeIntrinsic::FiberDestroy => runtime::karte_rt_fiber_destroy as *const (),
+            RuntimeIntrinsic::FiberResult => runtime::karte_rt_fiber_result as *const (),
+            RuntimeIntrinsic::FiberSuspendTag => runtime::karte_rt_fiber_suspend_tag as *const (),
+            RuntimeIntrinsic::FiberSuspendPayload => {
+                runtime::karte_rt_fiber_suspend_payload as *const ()
+            }
+            RuntimeIntrinsic::SysReadFile => runtime::karte_rt_sys_read_file as *const (),
+            RuntimeIntrinsic::SysWriteFile => runtime::karte_rt_sys_write_file as *const (),
+            RuntimeIntrinsic::SysFileExists => runtime::karte_rt_sys_file_exists as *const (),
+            RuntimeIntrinsic::SysRemoveFile => runtime::karte_rt_sys_remove_file as *const (),
+            RuntimeIntrinsic::SysEprintln => runtime::karte_rt_sys_eprintln as *const (),
+            RuntimeIntrinsic::SysEnvGet => runtime::karte_rt_sys_env_get as *const (),
+            RuntimeIntrinsic::SysClockMonotonicNs => {
+                runtime::karte_rt_sys_clock_monotonic_ns as *const ()
+            }
+            RuntimeIntrinsic::SbNew => runtime::karte_rt_sb_new as *const (),
+            RuntimeIntrinsic::SbPushStr => runtime::karte_rt_sb_push_str as *const (),
+            RuntimeIntrinsic::SbPushChar => runtime::karte_rt_sb_push_char as *const (),
+            RuntimeIntrinsic::SbPushInt => runtime::karte_rt_sb_push_int as *const (),
+            RuntimeIntrinsic::SbLen => runtime::karte_rt_sb_len as *const (),
+            RuntimeIntrinsic::SbFinish => runtime::karte_rt_sb_finish as *const (),
+            RuntimeIntrinsic::EvidencePush => runtime::karte_rt_evidence_push as *const (),
+            RuntimeIntrinsic::EvidencePop => runtime::karte_rt_evidence_pop as *const (),
+            RuntimeIntrinsic::EvidenceLookup => runtime::karte_rt_evidence_lookup as *const (),
+        }
+    }
+
+    /// 根据符号名解析外部运行时原语（供 `Instruction::ExternCall` 使用）
+    pub fn from_symbol_name(name: &str) -> Option<Self> {
+        match name {
+            "karte_rt_sys_read_file" => Some(Self::SysReadFile),
+            "karte_rt_sys_write_file" => Some(Self::SysWriteFile),
+            "karte_rt_sys_file_exists" => Some(Self::SysFileExists),
+            "karte_rt_sys_remove_file" => Some(Self::SysRemoveFile),
+            "karte_rt_sys_eprintln" => Some(Self::SysEprintln),
+            "karte_rt_sys_env_get" => Some(Self::SysEnvGet),
+            "karte_rt_sys_clock_monotonic_ns" => Some(Self::SysClockMonotonicNs),
+            "karte_rt_sb_new" => Some(Self::SbNew),
+            "karte_rt_sb_push_str" => Some(Self::SbPushStr),
+            "karte_rt_sb_push_char" => Some(Self::SbPushChar),
+            "karte_rt_sb_push_int" => Some(Self::SbPushInt),
+            "karte_rt_sb_len" => Some(Self::SbLen),
+            "karte_rt_sb_finish" => Some(Self::SbFinish),
+            "karte_rt_evidence_push" => Some(Self::EvidencePush),
+            "karte_rt_evidence_pop" => Some(Self::EvidencePop),
+            "karte_rt_evidence_lookup" => Some(Self::EvidenceLookup),
+            _ => None,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             RuntimeIntrinsic::AllocAligned => "karte_jit_runtime_alloc_aligned",
+            RuntimeIntrinsic::AllocTyped => "karte_jit_runtime_alloc_typed",
             RuntimeIntrinsic::Free => "karte_jit_runtime_free",
             RuntimeIntrinsic::Retain => "karte_jit_runtime_retain",
             RuntimeIntrinsic::Release => "karte_jit_runtime_release",
@@ -117,13 +197,74 @@ impl RuntimeIntrinsic {
             RuntimeIntrinsic::MemStore64 => "karte_jit_runtime_mem_store64",
             RuntimeIntrinsic::GcAlloc => "karte_jit_runtime_gc_alloc",
             RuntimeIntrinsic::RawSyscall6 => "karte_jit_runtime_raw_syscall6",
+            RuntimeIntrinsic::FiberCreate => "karte_rt_fiber_create",
+            RuntimeIntrinsic::FiberEnter => "karte_rt_fiber_enter",
+            RuntimeIntrinsic::FiberSuspend => "karte_rt_fiber_suspend",
+            RuntimeIntrinsic::FiberResume => "karte_rt_fiber_resume",
+            RuntimeIntrinsic::FiberAbort => "karte_rt_fiber_abort",
+            RuntimeIntrinsic::FiberDestroy => "karte_rt_fiber_destroy",
+            RuntimeIntrinsic::FiberResult => "karte_rt_fiber_result",
+            RuntimeIntrinsic::FiberSuspendTag => "karte_rt_fiber_suspend_tag",
+            RuntimeIntrinsic::FiberSuspendPayload => "karte_rt_fiber_suspend_payload",
+            RuntimeIntrinsic::SysReadFile => "karte_rt_sys_read_file",
+            RuntimeIntrinsic::SysWriteFile => "karte_rt_sys_write_file",
+            RuntimeIntrinsic::SysFileExists => "karte_rt_sys_file_exists",
+            RuntimeIntrinsic::SysRemoveFile => "karte_rt_sys_remove_file",
+            RuntimeIntrinsic::SysEprintln => "karte_rt_sys_eprintln",
+            RuntimeIntrinsic::SysEnvGet => "karte_rt_sys_env_get",
+            RuntimeIntrinsic::SysClockMonotonicNs => "karte_rt_sys_clock_monotonic_ns",
+            RuntimeIntrinsic::SbNew => "karte_rt_sb_new",
+            RuntimeIntrinsic::SbPushStr => "karte_rt_sb_push_str",
+            RuntimeIntrinsic::SbPushChar => "karte_rt_sb_push_char",
+            RuntimeIntrinsic::SbPushInt => "karte_rt_sb_push_int",
+            RuntimeIntrinsic::SbLen => "karte_rt_sb_len",
+            RuntimeIntrinsic::SbFinish => "karte_rt_sb_finish",
+            RuntimeIntrinsic::EvidencePush => "karte_rt_evidence_push",
+            RuntimeIntrinsic::EvidencePop => "karte_rt_evidence_pop",
+            RuntimeIntrinsic::EvidenceLookup => "karte_rt_evidence_lookup",
         }
     }
 
     pub fn has_result(self) -> bool {
         matches!(
             self,
-            RuntimeIntrinsic::AllocAligned | RuntimeIntrinsic::StringConcat | RuntimeIntrinsic::StringEqual | RuntimeIntrinsic::StringCompare | RuntimeIntrinsic::StringCharAt | RuntimeIntrinsic::StringSubstring | RuntimeIntrinsic::StringContains | RuntimeIntrinsic::SplitCount | RuntimeIntrinsic::Trim | RuntimeIntrinsic::CharToString | RuntimeIntrinsic::ToString | RuntimeIntrinsic::MemLoad64 | RuntimeIntrinsic::GcAlloc | RuntimeIntrinsic::RawSyscall6
+            RuntimeIntrinsic::AllocAligned
+                | RuntimeIntrinsic::AllocTyped
+                | RuntimeIntrinsic::StringConcat
+                | RuntimeIntrinsic::StringEqual
+                | RuntimeIntrinsic::StringCompare
+                | RuntimeIntrinsic::StringCharAt
+                | RuntimeIntrinsic::StringSubstring
+                | RuntimeIntrinsic::StringContains
+                | RuntimeIntrinsic::SplitCount
+                | RuntimeIntrinsic::Trim
+                | RuntimeIntrinsic::CharToString
+                | RuntimeIntrinsic::ToString
+                | RuntimeIntrinsic::MemLoad64
+                | RuntimeIntrinsic::GcAlloc
+                | RuntimeIntrinsic::RawSyscall6
+                | RuntimeIntrinsic::FiberCreate
+                | RuntimeIntrinsic::FiberEnter
+                | RuntimeIntrinsic::FiberSuspend
+                | RuntimeIntrinsic::FiberResume
+                | RuntimeIntrinsic::FiberResult
+                | RuntimeIntrinsic::FiberSuspendTag
+                | RuntimeIntrinsic::FiberSuspendPayload
+                | RuntimeIntrinsic::SysReadFile
+                | RuntimeIntrinsic::SysWriteFile
+                | RuntimeIntrinsic::SysFileExists
+                | RuntimeIntrinsic::SysRemoveFile
+                | RuntimeIntrinsic::SysEnvGet
+                | RuntimeIntrinsic::SysClockMonotonicNs
+                | RuntimeIntrinsic::SbNew
+                | RuntimeIntrinsic::SbPushStr
+                | RuntimeIntrinsic::SbPushChar
+                | RuntimeIntrinsic::SbPushInt
+                | RuntimeIntrinsic::SbLen
+                | RuntimeIntrinsic::SbFinish
+                | RuntimeIntrinsic::EvidencePush
+                | RuntimeIntrinsic::EvidencePop
+                | RuntimeIntrinsic::EvidenceLookup
         )
     }
 }
@@ -149,6 +290,16 @@ impl RuntimeCall {
             args: vec![
                 RuntimeArg::Immediate(size.max(8) as i64),
                 RuntimeArg::Immediate(alignment.max(8) as i64),
+            ],
+        }
+    }
+
+    pub fn alloc_typed(size: usize, obj_type: u8) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::AllocTyped,
+            args: vec![
+                RuntimeArg::Immediate(size.max(8) as i64),
+                RuntimeArg::Immediate(obj_type as i64),
             ],
         }
     }
@@ -300,6 +451,83 @@ impl RuntimeCall {
         }
     }
 
+    pub fn fiber_create(entry_fn: Register, arg: Register, stack_size: usize) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::FiberCreate,
+            args: vec![
+                RuntimeArg::Register(entry_fn),
+                RuntimeArg::Register(arg),
+                RuntimeArg::Immediate(stack_size as i64),
+            ],
+        }
+    }
+
+    pub fn fiber_enter(handle: Register) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::FiberEnter,
+            args: vec![RuntimeArg::Register(handle)],
+        }
+    }
+
+    pub fn fiber_suspend(tag: Register, payload: Register) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::FiberSuspend,
+            args: vec![RuntimeArg::Register(tag), RuntimeArg::Register(payload)],
+        }
+    }
+
+    pub fn fiber_resume(handle: Register, resume_val: Register) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::FiberResume,
+            args: vec![
+                RuntimeArg::Register(handle),
+                RuntimeArg::Register(resume_val),
+            ],
+        }
+    }
+
+    pub fn fiber_abort(handle: Register) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::FiberAbort,
+            args: vec![RuntimeArg::Register(handle)],
+        }
+    }
+
+    pub fn fiber_destroy(handle: Register) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::FiberDestroy,
+            args: vec![RuntimeArg::Register(handle)],
+        }
+    }
+
+    pub fn fiber_result(handle: Register) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::FiberResult,
+            args: vec![RuntimeArg::Register(handle)],
+        }
+    }
+
+    pub fn fiber_suspend_tag(handle: Register) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::FiberSuspendTag,
+            args: vec![RuntimeArg::Register(handle)],
+        }
+    }
+
+    pub fn fiber_suspend_payload(handle: Register) -> Self {
+        Self {
+            intrinsic: RuntimeIntrinsic::FiberSuspendPayload,
+            args: vec![RuntimeArg::Register(handle)],
+        }
+    }
+
+    pub fn extern_call(intrinsic: RuntimeIntrinsic, args: &[Register]) -> Self {
+        Self {
+            intrinsic,
+            args: args.iter().copied().map(RuntimeArg::Register).collect(),
+        }
+    }
+
     pub fn expects_result(&self) -> bool {
         self.intrinsic.has_result()
     }
@@ -319,5 +547,86 @@ mod tests {
         let release = RuntimeCall::release(dummy);
         assert!(matches!(release.intrinsic, RuntimeIntrinsic::Release));
         assert_eq!(release.args.len(), 1);
+    }
+
+    #[test]
+    fn fiber_intrinsics_have_valid_symbols_and_metadata() {
+        let cases = [
+            (RuntimeIntrinsic::FiberCreate, "karte_rt_fiber_create", true),
+            (RuntimeIntrinsic::FiberEnter, "karte_rt_fiber_enter", true),
+            (
+                RuntimeIntrinsic::FiberSuspend,
+                "karte_rt_fiber_suspend",
+                true,
+            ),
+            (RuntimeIntrinsic::FiberResume, "karte_rt_fiber_resume", true),
+            (RuntimeIntrinsic::FiberAbort, "karte_rt_fiber_abort", false),
+            (
+                RuntimeIntrinsic::FiberDestroy,
+                "karte_rt_fiber_destroy",
+                false,
+            ),
+            (RuntimeIntrinsic::FiberResult, "karte_rt_fiber_result", true),
+            (
+                RuntimeIntrinsic::FiberSuspendTag,
+                "karte_rt_fiber_suspend_tag",
+                true,
+            ),
+            (
+                RuntimeIntrinsic::FiberSuspendPayload,
+                "karte_rt_fiber_suspend_payload",
+                true,
+            ),
+        ];
+
+        for (intrinsic, expected_name, expected_result) in cases {
+            assert_eq!(intrinsic.name(), expected_name);
+            assert_eq!(intrinsic.has_result(), expected_result);
+            assert!(!intrinsic.symbol_ptr().is_null());
+        }
+
+        let r0 = Register::Physical(1);
+        let r1 = Register::Physical(2);
+        let create = RuntimeCall::fiber_create(r0, r1, 65536);
+        assert_eq!(create.args.len(), 3);
+        assert!(create.expects_result());
+
+        let abort = RuntimeCall::fiber_abort(r0);
+        assert_eq!(abort.args.len(), 1);
+        assert!(!abort.expects_result());
+    }
+
+    #[test]
+    fn sys_and_sb_intrinsics_resolve_by_symbol_name() {
+        let cases = [
+            (RuntimeIntrinsic::SysReadFile, "karte_rt_sys_read_file", true),
+            (RuntimeIntrinsic::SysWriteFile, "karte_rt_sys_write_file", true),
+            (RuntimeIntrinsic::SysFileExists, "karte_rt_sys_file_exists", true),
+            (RuntimeIntrinsic::SysRemoveFile, "karte_rt_sys_remove_file", true),
+            (RuntimeIntrinsic::SysEprintln, "karte_rt_sys_eprintln", false),
+            (RuntimeIntrinsic::SysEnvGet, "karte_rt_sys_env_get", true),
+            (
+                RuntimeIntrinsic::SysClockMonotonicNs,
+                "karte_rt_sys_clock_monotonic_ns",
+                true,
+            ),
+            (RuntimeIntrinsic::SbNew, "karte_rt_sb_new", true),
+            (RuntimeIntrinsic::SbPushStr, "karte_rt_sb_push_str", true),
+            (RuntimeIntrinsic::SbPushChar, "karte_rt_sb_push_char", true),
+            (RuntimeIntrinsic::SbPushInt, "karte_rt_sb_push_int", true),
+            (RuntimeIntrinsic::SbLen, "karte_rt_sb_len", true),
+            (RuntimeIntrinsic::SbFinish, "karte_rt_sb_finish", true),
+        ];
+
+        for (intrinsic, symbol, expected_result) in cases {
+            assert_eq!(intrinsic.name(), symbol);
+            assert_eq!(intrinsic.has_result(), expected_result);
+            assert!(!intrinsic.symbol_ptr().is_null());
+            assert_eq!(
+                RuntimeIntrinsic::from_symbol_name(symbol).map(|i| i.name()),
+                Some(symbol)
+            );
+        }
+        assert!(RuntimeIntrinsic::from_symbol_name("unknown_sym").is_none());
     }
 }

@@ -57,7 +57,9 @@ impl LifetimeAnalyzer {
                             register_types.insert(*dst, RegisterType::StackAddress);
                             log::info!("🔍 识别栈地址寄存器: {:?} (来自alloc指令)", dst);
                         }
-                        crate::AllocationType::Heap | crate::AllocationType::Static => {
+                        crate::AllocationType::Heap
+                        | crate::AllocationType::HeapAtomic
+                        | crate::AllocationType::Static => {
                             // 堆分配和静态分配的目标寄存器是数据寄存器
                             register_types.insert(*dst, RegisterType::Data);
                         }
@@ -213,6 +215,7 @@ impl LifetimeAnalyzer {
                     Instruction::JumpGreaterEqual { target, .. } => target.0,
                     Instruction::JumpLess { target, .. } => target.0,
                     Instruction::JumpLessEqual { target, .. } => target.0,
+                    Instruction::FloatBranch { target, .. } => target.0,
                     _ => continue,
                 };
                 if let Some(&target_pos) = label_positions.get(&target_id) {
@@ -460,11 +463,26 @@ impl LifetimeAnalyzer {
             lifetimes.insert(param_reg, lifetime);
         }
 
-        // 对每个寄存器计算精确的生命周期
-        for (&register, def_positions) in &def_use.definitions {
+        // 对每个在 def_use 中出现（含仅使用未定义）的寄存器计算精确的生命周期
+        let mut all_regs: Vec<Register> = def_use
+            .definitions
+            .keys()
+            .chain(def_use.uses.keys())
+            .copied()
+            .collect();
+        all_regs.sort_by_key(|r| r.id());
+        all_regs.dedup();
+
+        for register in all_regs {
             if lifetimes.contains_key(&register) {
                 continue; // 跳过函数参数
             }
+
+            let def_positions = def_use
+                .definitions
+                .get(&register)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
 
             let mut start = usize::MAX;
             let mut end = 0;
@@ -480,11 +498,12 @@ impl LifetimeAnalyzer {
             if let Some(use_positions) = def_use.uses.get(&register) {
                 for &use_pos in use_positions {
                     uses.push(use_pos);
+                    start = start.min(use_pos);
                     end = end.max(use_pos);
                 }
             }
 
-            // 🔧 新增：计算精确的活跃区间
+            // 🔧 计算精确的活跃区间
             // 使用预计算的 register → 活跃指令列表，避免 O(registers × instructions) 遍历
             let live_ranges = self.compute_live_ranges_fast(
                 register,
@@ -722,10 +741,10 @@ impl LifetimeAnalyzer {
     ) -> HashSet<u8> {
         let mut live_physical_regs = HashSet::new();
 
-        // 1. 找出在该指令位置活跃的所有虚拟寄存器
+        // 1. 找出在该指令位置活跃的所有虚拟寄存器（精确检查分段 live_ranges）
         for lifetime in lifetimes {
-            // 检查虚拟寄存器是否在该指令位置活跃
-            if instruction_index >= lifetime.start && instruction_index <= lifetime.end {
+            // 检查虚拟寄存器是否在该指令位置精确活跃
+            if lifetime.is_live_at(instruction_index) {
                 // 2. 将活跃的虚拟寄存器映射到物理寄存器
                 if let Some(&physical_reg) = register_mapping.get(&lifetime.register) {
                     // 3. 检查该物理寄存器是否是调用者保存寄存器

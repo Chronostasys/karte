@@ -1,0 +1,86 @@
+// Real IEEE-754 Floats, Explicit Generics & Canonical Syntax Showcase
+// Demonstrates:
+//   1. Hardware IEEE-754 `f64` / `f32` arithmetic, comparisons, negation, and explicit `as` casts
+//   2. Polymorphic generic functions (`fn id<T>(x: T) -> T`) monomorphized across multiple types
+//   3. Generic structs (`struct Pair<T, U>`)
+//   4. Canonical AI-friendly syntax (`let mut`, `let (a, b)` tuple destructuring, clean block statements)
+
+struct Point {
+    x: number,
+    y: number,
+}
+
+struct Pair<T, U> {
+    first: T,
+    second: U,
+}
+
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn fmt_num(n: number) -> string {
+    to_string(n)
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn main() -> number {
+    // 1. Real IEEE-754 f64 arithmetic, negation, comparisons, and casts
+    let sum: f64 = 1.5 + 2.5;
+    let half: f64 = (7 as f64) / (2 as f64);
+    let neg_shift: f64 = -2.5 + 5.0;
+    let mid: f64 = lerp(10.0, 20.0, 0.25);
+
+    let f32_val: f32 = 1.5 as f32;
+    let roundtrip: f64 = f32_val as f64;
+    let trunc_pos: number = 3.9 as number;
+    let trunc_neg: number = (-3.7) as number;
+
+    let floats_ok = sum == 4.0
+        && half == 3.5
+        && neg_shift == 2.5
+        && mid == 12.5
+        && roundtrip == 1.5
+        && trunc_pos == 3
+        && trunc_neg == -3;
+
+    // 2. Polymorphic generic `id<T>` instantiated at multiple concrete types
+    let id_num = id(42);
+    let id_bool = id(true);
+    let id_str = id("karte");
+
+    // 3. Generic struct monomorphization (`Pair<Point, number>`)
+    let pt = Point { x: 10, y: 20 };
+    let pair = Pair { first: pt, second: 12 };
+    let pair_sum = pair.first.x + pair.first.y + pair.second;
+
+    // 4. Canonical `let (a, b)` tuple destructuring & `let mut` loop without dummy trailing values
+    let (lo, hi) = (1, 5);
+    let mut acc = 0;
+    let mut i = lo;
+    while i <= hi {
+        acc = acc + i;
+        i = i + 1;
+    }
+
+    let mid2_str = fmt_num((mid * 2.0) as number);
+    let id_num_str = fmt_num(id_num);
+    let pair_sum_str = fmt_num(pair_sum);
+    let acc_str = fmt_num(acc);
+
+    print("lerp(10, 20, 0.25) * 2 = " + mid2_str + "\n");
+    print("id(42) = " + id_num_str + ", id(\"karte\") = " + id_str + "\n");
+    print("Pair<Point, number> sum = " + pair_sum_str + "\n");
+    print("sum(1..=5) = " + acc_str + "\n");
+
+    if floats_ok && id_num == 42 && id_bool && pair_sum == 42 && acc == 15 {
+        print("All float & generic demos passed!\n");
+        0
+    } else {
+        print("Float & generic demo assertion failed!\n");
+        1
+    }
+}

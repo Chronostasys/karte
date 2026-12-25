@@ -14,15 +14,15 @@
 /// - 堆操作：HeapAllocate, HeapFree, Retain, Release
 /// - 赋值：Assignment
 use super::helpers::{
-    collect_referenced_variables, convert_binary_op, convert_pattern, convert_unary_op,
-    expr_creates_new_ref, handle_pattern_bindings, infer_expr_ownership,
+    collect_referenced_variables, convert_binary_op, convert_unary_op,
+    expr_creates_new_ref, infer_expr_ownership,
     infer_heap_layout_from_expr, lower_expression_to_temp, maybe_retain_for_escape,
     unknown_heap_layout,
 };
 use super::stmt::{handle_assignment, lower_statement};
 use super::types::LoweringContext;
 use crate::{
-    BasicBlockId, BinaryOperator as MirBinaryOp, EscapeState, HeapLayout, MatchArm, MirFunction, OperandType,
+    BasicBlockId, BinaryOperator as MirBinaryOp, EscapeState, HeapLayout, MirFunction, OperandType,
     Statement, TempId, Terminator, Value,
 };
 use karte_common::memory::OwnershipKind;
@@ -167,6 +167,7 @@ pub(crate) fn lower_expression(
                     karte_hir::Type::Function {
                         params,
                         return_type,
+                        ..
                     } => (params.clone(), return_type.clone()),
                     _ => {
                         // 类型未知时，从已编译的函数中获取参数数量
@@ -295,36 +296,40 @@ pub(crate) fn lower_expression(
             // 检查是否为字符串比较：Equal/NotEqual/Less/Greater/LessEqual/GreaterEqual 且操作数类型为 String
             // 注意：这些运算符的表达式类型是 bool，不是 String
             // 所以需要检查左操作数的类型
-            let left_ptr = left.as_ref() as *const Expr as usize;
-            let left_is_string = ctx
-                .expr_types
-                .get(&left_ptr)
-                .map(|t| matches!(t, karte_hir::Type::String))
-                .unwrap_or(false);
+            let left_ty = ctx.get_expr_type(left);
+            let right_ty = ctx.get_expr_type(right);
+            let left_is_string = matches!(left_ty, karte_hir::Type::String);
             let is_string_eq_compare = matches!(op, karte_hir::BinaryOperator::Equal | karte_hir::BinaryOperator::NotEqual)
                 && left_is_string;
             let is_string_ord_compare = matches!(op, karte_hir::BinaryOperator::Less | karte_hir::BinaryOperator::Greater | karte_hir::BinaryOperator::LessEqual | karte_hir::BinaryOperator::GreaterEqual)
                 && left_is_string;
 
-            let struct_or_enum_type = ctx
-                .expr_types
-                .get(&left_ptr)
-                .and_then(|t| match t {
-                    karte_hir::Type::Struct { name, fields } => {
-                        Some(OperandType::Struct {
-                            name: name.clone(),
-                            field_count: fields.len(),
-                        })
+            let struct_or_enum_type = match &left_ty {
+                karte_hir::Type::Struct { name, fields } => Some(OperandType::Struct {
+                    name: name.clone(),
+                    field_count: fields.len(),
+                }),
+                karte_hir::Type::Sum { .. } => Some(OperandType::TaggedUnion),
+                karte_hir::Type::Float(karte_hir::types::FloatKind::F32) => {
+                    Some(OperandType::Float32)
+                }
+                karte_hir::Type::Float(karte_hir::types::FloatKind::F64) => {
+                    Some(OperandType::Float64)
+                }
+                _ => match &right_ty {
+                    karte_hir::Type::Float(karte_hir::types::FloatKind::F32) => {
+                        Some(OperandType::Float32)
                     }
-                    karte_hir::Type::Sum { .. } => Some(OperandType::TaggedUnion),
+                    karte_hir::Type::Float(karte_hir::types::FloatKind::F64) => {
+                        Some(OperandType::Float64)
+                    }
                     _ => None,
-                });
+                },
+            };
 
             if is_string_concat {
                 // 字符串连接：Number 侧自动调用 to_string 转换为 string 再拼接
-                let right_ptr = right.as_ref() as *const Expr as usize;
-
-                let left_val = if ctx.expr_types.get(&left_ptr).map(|t| matches!(t, Type::Number)).unwrap_or(false) {
+                let left_val = if matches!(left_ty, Type::Number) {
                     let num_val = lower_expression_to_temp(ctx, left)?;
                     let str_val = ctx.new_temp();
                     ctx.add_statement(Statement::Call {
@@ -341,7 +346,7 @@ pub(crate) fn lower_expression(
                     lower_expression_to_temp(ctx, left)?
                 };
 
-                let right_val = if ctx.expr_types.get(&right_ptr).map(|t| matches!(t, Type::Number)).unwrap_or(false) {
+                let right_val = if matches!(right_ty, Type::Number) {
                     let num_val = lower_expression_to_temp(ctx, right)?;
                     let str_val = ctx.new_temp();
                     ctx.add_statement(Statement::Call {
@@ -675,12 +680,52 @@ pub(crate) fn lower_expression(
                 }
                 return Ok(());
             } else {
-                // 原有数字运算逻辑
+                // 原有数字 / 浮点 / 结构体运算逻辑
                 let left_val = lower_expression_to_temp(ctx, left)?;
                 let right_val = lower_expression_to_temp(ctx, right)?;
 
-                match (&struct_or_enum_type, &op) {
-                    (Some(_), karte_hir::BinaryOperator::NotEqual) => {
+                // 若 HIR 类型表缺失，根据已求值的 MIR 临时变量类型补充检测浮点运算
+                let resolved_operand_type = struct_or_enum_type.clone().or_else(|| {
+                    ctx.float_kind_of(left, &left_val)
+                        .or_else(|| ctx.float_kind_of(right, &right_val))
+                        .map(|kind| match kind {
+                            karte_hir::types::FloatKind::F32
+                            | karte_hir::types::FloatKind::F16
+                            | karte_hir::types::FloatKind::BF16 => OperandType::Float32,
+                            karte_hir::types::FloatKind::F64 => OperandType::Float64,
+                        })
+                });
+
+                // 传播浮点算术结果类型到 destination 临时变量
+                if let Some(op_ty) = &resolved_operand_type {
+                    let result_ty = match (op_ty, op) {
+                        (
+                            OperandType::Float64 | OperandType::Float32,
+                            karte_hir::BinaryOperator::Equal
+                            | karte_hir::BinaryOperator::NotEqual
+                            | karte_hir::BinaryOperator::Less
+                            | karte_hir::BinaryOperator::LessEqual
+                            | karte_hir::BinaryOperator::Greater
+                            | karte_hir::BinaryOperator::GreaterEqual,
+                        ) => Some(karte_hir::Type::Bool),
+                        (OperandType::Float64, _) => {
+                            Some(karte_hir::Type::Float(karte_hir::types::FloatKind::F64))
+                        }
+                        (OperandType::Float32, _) => {
+                            Some(karte_hir::Type::Float(karte_hir::types::FloatKind::F32))
+                        }
+                        _ => None,
+                    };
+                    if let Some(rt) = result_ty {
+                        ctx.record_temp_type(destination, rt);
+                    }
+                }
+
+                match (&resolved_operand_type, &op) {
+                    (
+                        Some(OperandType::Struct { .. } | OperandType::TaggedUnion),
+                        karte_hir::BinaryOperator::NotEqual,
+                    ) => {
                         // struct/enum 的 != 拆解为 == 再 BitXor 1
                         // 这样 LIR 层面只需处理 Equal 的 struct/enum 值比较（不含 BitXor）
                         // BitXor 走普通数字运算路径，避免 LIR 中复杂的寄存器冲突
@@ -689,7 +734,7 @@ pub(crate) fn lower_expression(
                             left: left_val,
                             op: convert_binary_op(&karte_hir::BinaryOperator::Equal),
                             right: right_val,
-                            operand_type: struct_or_enum_type.clone(),
+                            operand_type: resolved_operand_type.clone(),
                             span,
                         });
                         // result = equal_result ^ 1 (取反)
@@ -714,7 +759,7 @@ pub(crate) fn lower_expression(
                             left: left_val,
                             op: convert_binary_op(op),
                             right: right_val,
-                            operand_type: struct_or_enum_type.clone(),
+                            operand_type: resolved_operand_type,
                             span,
                         });
                     }
@@ -723,10 +768,18 @@ pub(crate) fn lower_expression(
         }
 
         Expr::UnaryOp { op, operand, .. } => {
-            let operand_val = lower_expression_to_temp(ctx, operand)?;
+            let mut operand_val = lower_expression_to_temp(ctx, operand)?;
+            let mut target_val = destination.clone();
+
+            if let Some(float_kind) = ctx.float_kind_of(operand, &operand_val) {
+                let fty = karte_hir::Type::Float(float_kind);
+                set_value_type(&mut operand_val, fty.clone());
+                set_value_type(&mut target_val, fty.clone());
+                ctx.record_temp_type(destination, fty);
+            }
 
             ctx.add_statement(Statement::UnaryOp {
-                target: destination.clone(),
+                target: target_val,
                 op: convert_unary_op(op),
                 operand: operand_val,
                 span,
@@ -3311,6 +3364,32 @@ pub(crate) fn lower_expression(
             lower_function_call(ctx, function, args, destination, span)?;
         }
 
+        // 真实 IEEE-754 浮点字面量（保留类型信息供后续 FloatAdd/Sub/Mul/Div/Cmp 降级）
+        Expr::Float { value, .. } => {
+            let float_kind = match ctx.get_expr_type(expr) {
+                karte_hir::Type::Float(kind) => kind,
+                _ => karte_hir::types::FloatKind::F64,
+            };
+            let bits = match float_kind {
+                karte_hir::types::FloatKind::F32
+                | karte_hir::types::FloatKind::F16
+                | karte_hir::types::FloatKind::BF16 => (*value as f32).to_bits() as u64 as i64,
+                karte_hir::types::FloatKind::F64 => value.to_bits() as i64,
+            };
+            let fty = karte_hir::Type::Float(float_kind);
+            ctx.record_temp_type(destination, fty.clone());
+            let mut target = destination.clone();
+            set_value_type(&mut target, fty.clone());
+            ctx.add_statement(Statement::Assign {
+                target,
+                source: Value::Number {
+                    value: bits,
+                    ty: Some(fty),
+                },
+                span,
+            });
+        }
+
         // ===== 代数效应 =====
         Expr::EffectPerform { tag, payload, .. } => {
             let tag_val = lower_expression_to_temp(ctx, tag)?;
@@ -3325,13 +3404,51 @@ pub(crate) fn lower_expression(
         }
         Expr::EffectResume { value, .. } => {
             let v = lower_expression_to_temp(ctx, value)?;
-            ctx.add_statement(Statement::EffectResume { value: v, span });
-            // resume 表达式结果Unknown，这里置Unit占位
-            ctx.add_statement(Statement::Assign {
-                target: destination.clone(),
-                source: Value::Unit,
-                span,
-            });
+            if let Some(handler_ctx) = ctx.structured_handler_stack.last().cloned() {
+                // One-shot 结构化处理器分支中的 resume(v)：
+                // 恢复挂起的 Fiber，写回新状态并跳回分发循环头
+                let new_status = ctx.new_temp();
+                ctx.add_statement(Statement::Call {
+                    target: Some(new_status.clone()),
+                    function: Value::Function {
+                        name: "__rt_fiber_resume".to_string(),
+                        ty: None,
+                    },
+                    args: vec![handler_ctx.fiber_handle, v],
+                    span,
+                });
+                if let Some(status_binding) = ctx.lookup_variable(&handler_ctx.status_var).cloned() {
+                    if let Value::Reference {
+                        value: status_slot, ..
+                    } = status_binding.value
+                    {
+                        ctx.add_statement(Statement::Store {
+                            target: *status_slot,
+                            value: new_status,
+                            span,
+                        });
+                    }
+                }
+                ctx.set_terminator(Terminator::Goto {
+                    target: handler_ctx.dispatch_block,
+                    span,
+                });
+                // 切到不可达续块，防止调用方继续追加指令到已终结块
+                let dead_after = ctx.new_block();
+                ctx.set_current_block(dead_after);
+                ctx.set_terminator(Terminator::Goto {
+                    target: handler_ctx.dispatch_block,
+                    span,
+                });
+            } else {
+                ctx.add_statement(Statement::EffectResume { value: v, span });
+                // resume 表达式结果Unknown，这里置Unit占位
+                ctx.add_statement(Statement::Assign {
+                    target: destination.clone(),
+                    source: Value::Unit,
+                    span,
+                });
+            }
         }
         Expr::EffectHandle {
             tag,
@@ -3380,6 +3497,30 @@ pub(crate) fn lower_expression(
 
             // 处理器里通常通过 resume 返回；若未 resume，这里不强制添加跳转
             ctx.set_current_block(current_block.unwrap());
+        }
+        Expr::EffectPerformNamed {
+            effect_name,
+            op_name,
+            args,
+            span: perform_span,
+        } => {
+            lower_effect_perform_named(ctx, effect_name, op_name, args, destination, *perform_span)?;
+        }
+        Expr::EffectHandleStructured {
+            body,
+            arms,
+            return_clause,
+            span: handle_span,
+        } => {
+            let _analysis = ctx.get_handler_analysis(expr).cloned();
+            lower_effect_handle_structured(
+                ctx,
+                body,
+                arms,
+                return_clause.as_deref(),
+                destination,
+                *handle_span,
+            )?;
         }
 
         Expr::Block {
@@ -3465,15 +3606,31 @@ pub(crate) fn lower_expression(
                     return Ok(());
                 }
             }
-            // 有参数或不是变量，按枚举构造器处理
+            // 有参数或不是变量，按枚举构造器处理；若可解析出所属枚举类型名则规范化为 QualifiedConstructor
             let arg_values: Vec<Value> = args
                 .iter()
                 .map(|a| lower_expression_to_temp(ctx, a))
                 .collect::<Result<Vec<_>, _>>()?;
-            let constructor_value = Value::Constructor {
-                name: name.clone(),
-                args: arg_values,
-                ty: None,
+            let enum_hint = match ctx.get_expr_type(expr) {
+                karte_hir::Type::Sum { name: enum_name, .. } => Some(enum_name),
+                _ => None,
+            };
+            let constructor_value = match super::match_compiler::resolve_canonical_enum_for_variant(
+                ctx,
+                name,
+                enum_hint.as_deref(),
+            ) {
+                Some(enum_name) => Value::QualifiedConstructor {
+                    type_name: enum_name,
+                    constructor_name: name.clone(),
+                    args: arg_values,
+                    ty: None,
+                },
+                None => Value::Constructor {
+                    name: name.clone(),
+                    args: arg_values,
+                    ty: None,
+                },
             };
 
             ctx.add_statement(Statement::Assign {
@@ -3508,280 +3665,36 @@ pub(crate) fn lower_expression(
         }
 
         Expr::Match { expr, arms, .. } => {
-            // 1. 计算匹配表达式的值
-            let match_value = lower_expression_to_temp(ctx, expr)?;
-
-            // 保存 match 之前的变量绑定快照（遍历所有作用域）
-            let pre_match_bindings: std::collections::HashMap<String, Value> = ctx
-                .scopes
-                .iter()
-                    // .rev() removed for correct inner scope priority
-                .flat_map(|scope| {
-                    scope.bindings.iter().map(|(k, v)| (k.clone(), v.value.clone()))
-                })
-                .collect();
-
-            // 2. 为每个匹配分支创建基本块
-            let mut mir_arms = Vec::new();
-            let mut arm_blocks = Vec::new();
-
-            for arm in arms {
-                let arm_block = ctx.new_block();
-                arm_blocks.push(arm_block);
-
-                // 转换HIR模式到MIR模式
-                let mir_pattern = convert_pattern(&arm.pattern)?;
-                mir_arms.push(MatchArm {
-                    pattern: mir_pattern,
-                    target: arm_block,
-                });
-            }
-
-            // 3. 创建合并块（所有分支的结果汇聚到这里）
-            let merge_block = ctx.new_block();
-
-            // 4. 设置当前块的终结器为Match
-            ctx.set_terminator(Terminator::Match {
-                value: match_value.clone(),
-                arms: mir_arms,
-                default: None, // 暂时不支持默认分支
-                span,
-            });
-
-            // 5. 为每个分支生成代码，并收集 Phi 信息
-            let mut arm_actual_blocks: Vec<BasicBlockId> = Vec::new();
-            let mut arm_bindings_list: Vec<std::collections::HashMap<String, Value>> = Vec::new();
-            // 记录每个 arm 是否提前终止（continue/break/return）
-            let mut arm_terminated_early: Vec<bool> = Vec::new();
-
-            for (i, arm) in arms.iter().enumerate() {
-                let arm_block = arm_blocks[i];
-                ctx.set_current_block(arm_block);
-
-                // 处理模式绑定（如果有的话）
-                ctx.enter_scope();
-                handle_pattern_bindings(ctx, &arm.pattern, &match_value)?;
-
-                if let Some(ref guard_expr) = arm.guard {
-                    // 带 guard 的 arm：arm_block 作为 guard 检查块
-                    // 结构: arm_block(guard check) -> body_block(执行体) -> merge_block
-                    //                            -> guard_fail_block -> 下一个 arm 的块
-                    let body_block = ctx.new_block();
-
-                    ctx.set_current_block(arm_block);
-
-                    // 在 guard 检查块中求值 guard 表达式
-                    let guard_value = lower_expression_to_temp(ctx, guard_expr)?;
-
-                    // guard 失败时跳转到下一个 arm 的块（或 merge_block）
-                    let guard_fail_target = if i + 1 < arms.len() {
-                        arm_blocks[i + 1]
-                    } else {
-                        merge_block
-                    };
-
-                    ctx.set_terminator(Terminator::Branch {
-                        condition: guard_value,
-                        then_block: body_block,
-                        else_block: guard_fail_target,
-                        span: arm.span,
-                    });
-
-                    // 在 body 块中生成分支体的代码
-                    ctx.set_current_block(body_block);
-                    lower_expression(ctx, &arm.body, destination)?;
-
-                    // 检测提前终止（检查 body_block 的终结器）
-                    let actual_block = ctx.current_block();
-                    let terminated_early = if actual_block != body_block {
-                        let terminator_info = {
-                            let func = ctx.current_function_mut();
-                            func.basic_blocks.get(&body_block)
-                                .and_then(|b| b.terminator.clone())
-                        };
-                        match terminator_info {
-                            Some(Terminator::Return { .. }) => true,
-                            Some(Terminator::Goto { target, .. }) => {
-                                ctx.loop_stack.iter().any(|lc| {
-                                    lc.continue_target == target || lc.break_target == target
-                                })
-                            }
-                            Some(_) => false,
-                            None => false,
-                        }
-                    } else {
-                        false
-                    };
-                    arm_terminated_early.push(terminated_early);
-
-                    if !terminated_early {
-                        arm_actual_blocks.push(actual_block);
-                        ctx.set_terminator(Terminator::Goto {
-                            target: merge_block,
-                            span: arm.span,
-                        });
-                    }
-                } else {
-                    // 无 guard 的 arm：原有逻辑
-                    ctx.set_current_block(arm_block);
-
-                    lower_expression(ctx, &arm.body, destination)?;
-
-                    let actual_block = ctx.current_block();
-                    let terminated_early = if actual_block != arm_block {
-                        let terminator_info = {
-                            let func = ctx.current_function_mut();
-                            func.basic_blocks.get(&arm_block)
-                                .and_then(|b| b.terminator.clone())
-                        };
-                        match terminator_info {
-                            Some(Terminator::Return { .. }) => true,
-                            Some(Terminator::Goto { target, .. }) => {
-                                ctx.loop_stack.iter().any(|lc| {
-                                    lc.continue_target == target || lc.break_target == target
-                                })
-                            }
-                            Some(_) => false,
-                            None => false,
-                        }
-                    } else {
-                        false
-                    };
-                    arm_terminated_early.push(terminated_early);
-
-                    if !terminated_early {
-                        arm_actual_blocks.push(actual_block);
-                        ctx.set_terminator(Terminator::Goto {
-                            target: merge_block,
-                            span: arm.span,
-                        });
-                    }
-                }
-
-                // 先退出 arm 作用域，再收集 arm_bindings
-                // 这样 arm 作用域中的模式变量和 shadow 不会污染 arm_bindings
-                ctx.exit_scope(arm.span, false);
-
-                // 收集 arm_bindings：在 exit_scope 之后，只包含外层作用域的绑定
-                if !arm_terminated_early.last().unwrap() {
-                    let arm_bindings: std::collections::HashMap<String, Value> = ctx
-                        .scopes
-                        .iter()
-                        .flat_map(|scope| {
-                            scope.bindings.iter().map(|(k, v)| (k.clone(), v.value.clone()))
-                        })
-                        .collect();
-                    arm_bindings_list.push(arm_bindings);
-                }
-
-                // 恢复绑定到 match 之前的状态（下一个 arm 需从原始状态开始）
-                for scope in ctx.scopes.iter_mut() {
-                    for (name, binding) in scope.bindings.iter_mut() {
-                        if let Some(pre_val) = pre_match_bindings.get(name) {
-                            binding.value = pre_val.clone();
-                        }
-                    }
-                }
-            }
-
-            // 6. 切换到合并块，为被修改的变量插入 N 路 Phi 节点
-            ctx.set_current_block(merge_block);
-
-            for (name, pre_value) in &pre_match_bindings {
-                // 收集每个 arm 的值
-                let arm_values: Vec<Value> = arm_bindings_list
-                    .iter()
-                    .map(|bindings| {
-                        bindings.get(name).cloned().unwrap_or_else(|| pre_value.clone())
-                    })
-                    .collect();
-
-                // 检查是否有任何 arm 修改了此变量
-                let any_changed = arm_values.iter().any(|v| v != pre_value);
-
-                if any_changed {
-                    // 检查 incoming 值是否混合了 Reference 和非 Reference
-                    let any_is_ref = arm_values.iter().any(|v| matches!(v, Value::Reference { .. }));
-
-                    if any_is_ref {
-                        // 至少一个 arm 有闭包捕获（Reference），需要统一为 shared_location
-                        let mut incoming: Vec<(BasicBlockId, Value)> = Vec::new();
-
-                        for (arm_idx, arm_value) in arm_values.iter().enumerate() {
-                            let arm_actual_block = arm_actual_blocks[arm_idx];
-                            let loc = if let Value::Reference { value: ref_inner, .. } = arm_value {
-                                ref_inner.as_ref().clone()
-                            } else {
-                                // 非 Reference 值：创建 shared_location 并存储值
-                                let loc = ctx.new_temp();
-                                if !ctx.analysis_mode {
-                                    let alloc_size = ctx.heap_alloc_size_for_value(arm_value);
-                                    ctx.add_statement(Statement::HeapAlloc {
-                                        target: loc.clone(),
-                                        size: alloc_size,
-                                        object_type: "shared_var".to_string(),
-                                        span,
-                                    });
-                                    ctx.add_statement(Statement::Store {
-                                        target: loc.clone(),
-                                        value: arm_value.clone(),
-                                        span,
-                                    });
-                                }
-                                loc
-                            };
-                            incoming.push((arm_actual_block, loc));
-                        }
-
-                        let phi_temp = ctx.new_temp();
-                        if !ctx.analysis_mode {
-                            ctx.add_statement(Statement::Phi {
-                                target: phi_temp.clone(),
-                                incoming,
-                                span,
-                            });
-                        }
-                        // 变量绑定更新为 Reference，指向 Phi 选出的 shared_location
-                        ctx.update_variable(name, Value::Reference {
-                            value: Box::new(phi_temp),
-                            ty: None,
-                        }, None);
-                    } else {
-                        // 正常情况：都不是 Reference
-                        let incoming: Vec<(BasicBlockId, Value)> = arm_actual_blocks
-                            .iter()
-                            .zip(arm_values.iter())
-                            .map(|(block, value): (&BasicBlockId, &Value)| (*block, value.clone()))
-                            .collect();
-
-                        let phi_temp = ctx.new_temp();
-                        if !ctx.analysis_mode {
-                            ctx.add_statement(Statement::Phi {
-                                target: phi_temp.clone(),
-                                incoming,
-                                span,
-                            });
-                        }
-                        ctx.update_variable(name, phi_temp, None);
-                    }
-                }
-            }
+            super::match_compiler::lower_match(ctx, expr, arms, destination, span)?;
         }
 
         Expr::StructLiteral { name, fields, span } => {
-            // 1. 计算所有字段的值
+            // 1. 计算所有字段的值（携带推断类型供泛型结构体单态化使用）
             let mut mir_fields = std::collections::BTreeMap::new();
             for field in fields {
-                let field_value = lower_expression_to_temp(ctx, &field.value)?;
+                let mut field_value = lower_expression_to_temp(ctx, &field.value)?;
+                let fty = ctx.get_expr_type(&field.value);
+                if !matches!(fty, karte_hir::Type::Unknown) {
+                    set_value_type(&mut field_value, fty);
+                }
                 mir_fields.insert(field.name.clone(), field_value);
             }
+
+            let struct_ty = match ctx.get_expr_type(expr) {
+                karte_hir::Type::Unknown => None,
+                concrete => Some(concrete),
+            };
 
             // 2. 创建结构体值并赋值给目标
             let struct_value = Value::Struct {
                 name: name.clone(),
                 fields: mir_fields,
-                ty: None,
+                ty: struct_ty.clone(),
             };
+
+            if let Some(st) = struct_ty {
+                ctx.record_temp_type(destination, st);
+            }
 
             ctx.add_statement(Statement::Assign {
                 target: destination.clone(),
@@ -4598,23 +4511,35 @@ pub(crate) fn lower_expression(
         }
 
         // ===== 类型转换 (as 表达式) =====
-        Expr::TypeCast { expr, target_type, span } => {
+        Expr::TypeCast { expr: inner_expr, target_type, span } => {
             // 先 lower 内部表达式到临时变量
-            let source = lower_expression_to_temp(ctx, expr)?;
-            
-            // 从 target_type 提取位宽和符号性
+            let mut source = lower_expression_to_temp(ctx, inner_expr)?;
+            let src_ty = ctx.get_expr_type(inner_expr);
+            if !matches!(src_ty, Type::Unknown) {
+                set_value_type(&mut source, src_ty);
+            } else if let Some(fk) = ctx.float_kind_of(inner_expr, &source) {
+                set_value_type(&mut source, Type::Float(fk));
+            }
+
+            // 从 target_type 提取位宽和符号性（支持真实 f32/f64 浮点转换）
             let (dst_bits, signed) = match target_type {
                 Type::Int(kind) => ((kind.size_in_bytes() * 8) as u8, kind.is_signed()),
-                Type::Number => (64, true),  // Number 等同于 i64
-                Type::Bool => (8, false),    // Bool 用 U8 表示
+                Type::Number => (64, true), // Number 等同于 i64
+                Type::Bool => (8, false),   // Bool 用 U8 表示
+                Type::Float(karte_hir::types::FloatKind::F32) => (32, true),
+                Type::Float(karte_hir::types::FloatKind::F64) => (64, true),
                 _ => {
                     // 不支持的转换目标类型，直接透传
-                    lower_expression(ctx, expr, destination)?;
+                    lower_expression(ctx, inner_expr, destination)?;
                     return Ok(());
                 }
             };
-            
-            let target = ctx.new_temp();
+
+            let mut target = ctx.new_temp();
+            set_value_type(&mut target, target_type.clone());
+            ctx.record_temp_type(&target, target_type.clone());
+            ctx.record_temp_type(destination, target_type.clone());
+
             ctx.add_statement(Statement::TypeCast {
                 target: target.clone(),
                 source,
@@ -4622,10 +4547,12 @@ pub(crate) fn lower_expression(
                 signed,
                 span: *span,
             });
-            
+
             // 将结果移动到目标寄存器
+            let mut dst_typed = destination.clone();
+            set_value_type(&mut dst_typed, target_type.clone());
             ctx.add_statement(Statement::Assign {
-                target: destination.clone(),
+                target: dst_typed,
                 source: target,
                 span: *span,
             });
@@ -4661,13 +4588,16 @@ fn lower_lambda_expression(
         Some(karte_hir::Type::Function {
             params,
             return_type,
+            effects,
         })
         | Some(karte_hir::Type::Closure {
             params,
             return_type,
+            effects,
         }) => Some(karte_hir::Type::Closure {
             params: params.clone(),
             return_type: return_type.clone(),
+            effects: effects.clone(),
         }),
         _ => None,
     };
@@ -4889,10 +4819,12 @@ fn lower_lambda_expression(
             karte_hir::Type::Function {
                 params: param_types,
                 return_type,
+                ..
             }
             | karte_hir::Type::Closure {
                 params: param_types,
                 return_type,
+                ..
             } => {
                 // 注意：all_params 包含 __env 作为第一个参数，但 param_types 不包含 __env
                 // 因此我们只设置原始参数的类型，跳过 __env
@@ -5003,10 +4935,10 @@ fn infer_and_register_lambda_return_type(
     if should_register_callable {
         // Lambda返回可调用类型，注册为闭包类型
         // 使用一个泛型的闭包签名
-        let callable_type = karte_hir::Type::Closure {
-            params: vec![],                                  // 参数类型未知
-            return_type: Box::new(karte_hir::Type::Unknown), // 返回类型未知
-        };
+        let callable_type = karte_hir::Type::closure(
+            vec![],                                  // 参数类型未知
+            karte_hir::Type::Unknown,                // 返回类型未知
+        );
         ctx.register_function_return_type(lambda_name.to_string(), callable_type);
     }
 }
@@ -5145,6 +5077,77 @@ fn lower_function_call(
             ctx.add_statement(Statement::Call {
                 target: Some(destination.clone()),
                 function: Value::Function { name: "__runtime_raw_syscall6".to_string(), ty: None },
+                args: arg_vals,
+                span,
+            });
+            return Ok(());
+        }
+
+        // Wave 10: 硬件浮点开方内置函数 `sqrt(x: f64/f32) -> f64/f32`
+        if name == "sqrt" && ctx.lookup_variable(name).is_none() && !ctx.program.functions.contains_key(name) {
+            if args.len() != 1 {
+                ctx.errors.push(format!("sqrt 需要 1 个参数，实际得到 {}", args.len()));
+                return Err(ctx.errors.clone());
+            }
+            let mut arg_val = lower_expression_to_temp(ctx, &args[0])?;
+            let float_kind = ctx
+                .float_kind_of(&args[0], &arg_val)
+                .unwrap_or(karte_hir::types::FloatKind::F64);
+            let fty = karte_hir::Type::Float(float_kind);
+            set_value_type(&mut arg_val, fty.clone());
+            ctx.record_temp_type(destination, fty.clone());
+            let mut target_val = destination.clone();
+            set_value_type(&mut target_val, fty);
+            ctx.add_statement(Statement::Call {
+                target: Some(target_val),
+                function: Value::Function {
+                    name: "__builtin_sqrt".to_string(),
+                    ty: None,
+                },
+                args: vec![arg_val],
+                span,
+            });
+            return Ok(());
+        }
+
+        // Wave 8: 跨平台 OS Syslib 与 O(N) GC-safe StringBuilder 内置函数
+        const EXTERN_SYS_SB_BUILTINS: &[(&str, &str, usize)] = &[
+            ("sys_read_file", "__extern_karte_rt_sys_read_file", 1),
+            ("sys_write_file", "__extern_karte_rt_sys_write_file", 2),
+            ("sys_file_exists", "__extern_karte_rt_sys_file_exists", 1),
+            ("sys_remove_file", "__extern_karte_rt_sys_remove_file", 1),
+            ("sys_eprintln", "__extern_karte_rt_sys_eprintln", 1),
+            ("sys_env_get", "__extern_karte_rt_sys_env_get", 1),
+            ("sys_clock_ns", "__extern_karte_rt_sys_clock_monotonic_ns", 0),
+            ("sb_new", "__extern_karte_rt_sb_new", 1),
+            ("sb_push_str", "__extern_karte_rt_sb_push_str", 2),
+            ("sb_push_char", "__extern_karte_rt_sb_push_char", 2),
+            ("sb_push_int", "__extern_karte_rt_sb_push_int", 2),
+            ("sb_len", "__extern_karte_rt_sb_len", 1),
+            ("sb_finish", "__extern_karte_rt_sb_finish", 1),
+        ];
+        if let Some(&(_, extern_fn, expected_arity)) =
+            EXTERN_SYS_SB_BUILTINS.iter().find(|&&(builtin, _, _)| builtin == name)
+        {
+            if args.len() != expected_arity {
+                ctx.errors.push(format!(
+                    "{} 需要 {} 个参数，实际得到 {}",
+                    name,
+                    expected_arity,
+                    args.len()
+                ));
+                return Err(ctx.errors.clone());
+            }
+            let arg_vals: Vec<Value> = args
+                .iter()
+                .map(|a| lower_expression_to_temp(ctx, a))
+                .collect::<Result<_, _>>()?;
+            ctx.add_statement(Statement::Call {
+                target: Some(destination.clone()),
+                function: Value::Function {
+                    name: extern_fn.to_string(),
+                    ty: None,
+                },
                 args: arg_vals,
                 span,
             });
@@ -5518,6 +5521,19 @@ fn lower_function_call(
 
     match &func_val {
         Value::Function { name, .. } => {
+            // 为直接函数调用的实参附加推断类型（供 MIR 泛型单态化按具体类型特化调用点）
+            let typed_args: Vec<Value> = arg_vals
+                .into_iter()
+                .zip(args.iter())
+                .map(|(mut val, arg_expr)| {
+                    let arg_ty = ctx.get_expr_type(arg_expr);
+                    if !matches!(arg_ty, karte_hir::Type::Unknown) {
+                        set_value_type(&mut val, arg_ty);
+                    }
+                    val
+                })
+                .collect();
+
             // 直接函数调用（不是闭包参数的情况）
             ctx.add_statement(Statement::Call {
                 target: Some(destination.clone()),
@@ -5525,7 +5541,7 @@ fn lower_function_call(
                     name: name.clone(),
                     ty: None,
                 },
-                args: arg_vals,
+                args: typed_args,
                 span,
             });
             // 标注返回类型（如果返回函数/闭包）
@@ -5603,6 +5619,1257 @@ fn lower_function_call(
             }
         }
     }
+
+    Ok(())
+}
+
+/// 为 MIR `Value` 附加类型标注（供浮点运算和单态化传播）
+fn set_value_type(val: &mut Value, new_ty: karte_hir::Type) {
+    match val {
+        Value::Variable { ty, .. }
+        | Value::Number { ty, .. }
+        | Value::Boolean { ty, .. }
+        | Value::StringLiteral { ty, .. }
+        | Value::Temp { ty, .. }
+        | Value::Constructor { ty, .. }
+        | Value::QualifiedConstructor { ty, .. }
+        | Value::Struct { ty, .. }
+        | Value::Function { ty, .. }
+        | Value::Closure { ty, .. }
+        | Value::Reference { ty, .. } => {
+            *ty = Some(new_ty);
+        }
+        Value::Unit => {}
+    }
+}
+
+/// 为具名效应操作 `(effect_name, op_name)` 计算确定性 61 位正整数 tag（`>= 0x10_0000`），
+/// 避免与旧式手工整数 tag（1, 2, 10 等）冲突。
+pub(crate) fn compute_effect_op_tag(effect_name: &str, op_name: &str) -> i64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x00000100000001B3;
+    let mut hash = FNV_OFFSET;
+    for &b in effect_name.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash ^= b'.' as u64;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    for &b in op_name.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    let positive_60 = (hash & 0x0FFF_FFFF_FFFF_FFFF) as i64;
+    0x10_0000 + positive_60
+}
+
+/// 降低具名效应调用：`perform Eff.op(args...)`
+///
+/// 优先通过线程本地 Evidence Stack 快速路径（零 Fiber 切换）直接调用尾恢复处理闭包；
+/// 若未命中（返回 `0`）或被内层非尾恢复 Fiber 哨兵遮蔽，则回退到 `__rt_fiber_suspend`。
+fn lower_effect_perform_named(
+    ctx: &mut LoweringContext,
+    effect_name: &str,
+    op_name: &str,
+    args: &[Expr],
+    destination: &Value,
+    span: karte_diagnostics::Span,
+) -> Result<(), Vec<String>> {
+    let tag = compute_effect_op_tag(effect_name, op_name);
+
+    let payload = match args.len() {
+        0 => Value::Number { value: 0, ty: None },
+        1 => lower_expression_to_temp(ctx, &args[0])?,
+        n => {
+            let mut arg_vals = Vec::with_capacity(n);
+            for arg in args {
+                arg_vals.push(lower_expression_to_temp(ctx, arg)?);
+            }
+            let pack_ptr = ctx.new_temp();
+            ctx.add_statement(Statement::HeapAlloc {
+                target: pack_ptr.clone(),
+                size: n * 8,
+                object_type: "effect_args".to_string(),
+                span,
+            });
+            for (idx, arg_val) in arg_vals.into_iter().enumerate() {
+                let slot_addr = ctx.new_temp();
+                ctx.add_statement(Statement::BinaryOp {
+                    target: slot_addr.clone(),
+                    left: pack_ptr.clone(),
+                    op: MirBinaryOp::Add,
+                    right: Value::Number {
+                        value: (idx * 8) as i64,
+                        ty: None,
+                    },
+                    operand_type: None,
+                    span,
+                });
+                ctx.add_statement(Statement::UnsafeStore {
+                    addr: slot_addr,
+                    value: arg_val,
+                    byte_size: 8,
+                    span,
+                });
+            }
+            pack_ptr
+        }
+    };
+
+    // 1. 查线程本地 Evidence Stack：命中则走零 Fiber 切换快路径
+    let ev_closure = ctx.new_temp();
+    ctx.add_statement(Statement::Call {
+        target: Some(ev_closure.clone()),
+        function: Value::Function {
+            name: "__extern_karte_rt_evidence_lookup".to_string(),
+            ty: None,
+        },
+        args: vec![Value::Number { value: tag, ty: None }],
+        span,
+    });
+
+    let is_ev_hit = ctx.new_temp();
+    ctx.add_statement(Statement::BinaryOp {
+        target: is_ev_hit.clone(),
+        left: ev_closure.clone(),
+        op: MirBinaryOp::NotEqual,
+        right: Value::Number { value: 0, ty: None },
+        operand_type: None,
+        span,
+    });
+
+    let ev_fast_bb = ctx.new_block();
+    let fiber_slow_bb = ctx.new_block();
+
+    ctx.set_terminator(Terminator::Branch {
+        condition: is_ev_hit,
+        then_block: ev_fast_bb,
+        else_block: fiber_slow_bb,
+        span,
+    });
+
+    // 快路径：直接解包 Closure { function_ptr, env_ptr } 并调用 fn_ptr(env_ptr, payload)
+    ctx.set_current_block(ev_fast_bb);
+    let fn_ptr = ctx.new_temp();
+    ctx.add_statement(Statement::FieldAccess {
+        target: fn_ptr.clone(),
+        object: ev_closure.clone(),
+        field: "function_ptr".to_string(),
+        span,
+    });
+    let env_ptr = ctx.new_temp();
+    ctx.add_statement(Statement::FieldAccess {
+        target: env_ptr.clone(),
+        object: ev_closure,
+        field: "env_ptr".to_string(),
+        span,
+    });
+    ctx.add_statement(Statement::Call {
+        target: Some(destination.clone()),
+        function: fn_ptr,
+        args: vec![env_ptr, payload.clone()],
+        span,
+    });
+
+    // 慢路径：非尾恢复 Fiber suspend
+    ctx.set_current_block(fiber_slow_bb);
+    ctx.add_statement(Statement::Call {
+        target: Some(destination.clone()),
+        function: Value::Function {
+            name: "__rt_fiber_suspend".to_string(),
+            ty: None,
+        },
+        args: vec![Value::Number { value: tag, ty: None }, payload],
+        span,
+    });
+
+    // 在两个分支后分配 done_bb（保持 BTreeMap 拓扑序）
+    let done_bb = ctx.new_block();
+    ctx.set_current_block(ev_fast_bb);
+    ctx.set_terminator(Terminator::Goto {
+        target: done_bb,
+        span,
+    });
+    ctx.set_current_block(fiber_slow_bb);
+    ctx.set_terminator(Terminator::Goto {
+        target: done_bb,
+        span,
+    });
+    ctx.set_current_block(done_bb);
+    Ok(())
+}
+
+fn stmt_contains_resume(stmt: &karte_hir::Statement) -> bool {
+    match stmt {
+        karte_hir::Statement::Let { value, .. } => expr_contains_resume(value),
+        karte_hir::Statement::Expression { expr, .. } => expr_contains_resume(expr),
+        karte_hir::Statement::Assignment { target, value, .. } => {
+            expr_contains_resume(target) || expr_contains_resume(value)
+        }
+        _ => false,
+    }
+}
+
+fn expr_contains_resume(expr: &Expr) -> bool {
+    match expr {
+        Expr::EffectResume { .. } => true,
+        Expr::Block {
+            statements,
+            final_expr,
+            ..
+        } => {
+            statements.iter().any(stmt_contains_resume)
+                || final_expr
+                    .as_ref()
+                    .map(|e| expr_contains_resume(e))
+                    .unwrap_or(false)
+        }
+        Expr::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_contains_resume(condition)
+                || expr_contains_resume(then_branch)
+                || else_branch
+                    .as_ref()
+                    .map(|e| expr_contains_resume(e))
+                    .unwrap_or(false)
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            expr_contains_resume(left) || expr_contains_resume(right)
+        }
+        Expr::UnaryOp { operand, .. } => expr_contains_resume(operand),
+        Expr::FunctionCall { function, args, .. } => {
+            expr_contains_resume(function) || args.iter().any(expr_contains_resume)
+        }
+        Expr::Match { expr, arms, .. } => {
+            expr_contains_resume(expr)
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .map(|g| expr_contains_resume(g))
+                        .unwrap_or(false)
+                        || expr_contains_resume(&a.body)
+                })
+        }
+        Expr::While {
+            condition, body, ..
+        } => expr_contains_resume(condition) || expr_contains_resume(body),
+        Expr::Return { value, .. } => value
+            .as_ref()
+            .map(|e| expr_contains_resume(e))
+            .unwrap_or(false),
+        Expr::Assignment { target, value, .. } => {
+            expr_contains_resume(target) || expr_contains_resume(value)
+        }
+        Expr::EffectHandleStructured { .. } | Expr::EffectHandle { .. } | Expr::Lambda { .. } => {
+            false
+        }
+        _ => false,
+    }
+}
+
+fn expr_performs_effect(expr: &Expr, effect_name: &str) -> bool {
+    match expr {
+        Expr::EffectPerformNamed {
+            effect_name: eff,
+            args,
+            ..
+        } => eff == effect_name || args.iter().any(|a| expr_performs_effect(a, effect_name)),
+        Expr::EffectResume { value, .. } => expr_performs_effect(value, effect_name),
+        Expr::Block {
+            statements,
+            final_expr,
+            ..
+        } => {
+            statements.iter().any(|s| match s {
+                karte_hir::Statement::Let { value, .. } => expr_performs_effect(value, effect_name),
+                karte_hir::Statement::Expression { expr, .. } => {
+                    expr_performs_effect(expr, effect_name)
+                }
+                karte_hir::Statement::Assignment { target, value, .. } => {
+                    expr_performs_effect(target, effect_name)
+                        || expr_performs_effect(value, effect_name)
+                }
+                _ => false,
+            }) || final_expr
+                .as_ref()
+                .map(|e| expr_performs_effect(e, effect_name))
+                .unwrap_or(false)
+        }
+        Expr::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_performs_effect(condition, effect_name)
+                || expr_performs_effect(then_branch, effect_name)
+                || else_branch
+                    .as_ref()
+                    .map(|e| expr_performs_effect(e, effect_name))
+                    .unwrap_or(false)
+        }
+        Expr::BinaryOp { left, right, .. } => {
+            expr_performs_effect(left, effect_name) || expr_performs_effect(right, effect_name)
+        }
+        Expr::UnaryOp { operand, .. } => expr_performs_effect(operand, effect_name),
+        Expr::FunctionCall { function, args, .. } => {
+            expr_performs_effect(function, effect_name)
+                || args.iter().any(|a| expr_performs_effect(a, effect_name))
+        }
+        Expr::Match { expr, arms, .. } => {
+            expr_performs_effect(expr, effect_name)
+                || arms
+                    .iter()
+                    .any(|a| expr_performs_effect(&a.body, effect_name))
+        }
+        _ => false,
+    }
+}
+
+/// 判断单个效应分支体是否为严格尾恢复（所有路径均以且仅以尾部 `resume(v)` 结束，不重触发自身效应）
+fn is_tail_resumptive_arm(arm: &karte_hir::EffectHandlerArm) -> bool {
+    !expr_performs_effect(&arm.body, &arm.effect_name) && is_tail_resumptive_expr(&arm.body)
+}
+
+fn is_tail_resumptive_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::EffectResume { value, .. } => !expr_contains_resume(value),
+        Expr::Block {
+            statements,
+            final_expr,
+            ..
+        } => {
+            if let Some(fe) = final_expr {
+                !statements.iter().any(stmt_contains_resume) && is_tail_resumptive_expr(fe)
+            } else if let Some((last, init)) = statements.split_last() {
+                !init.iter().any(stmt_contains_resume)
+                    && matches!(
+                        last,
+                        karte_hir::Statement::Expression { expr, .. }
+                            if is_tail_resumptive_expr(expr)
+                    )
+            } else {
+                false
+            }
+        }
+        Expr::If {
+            condition,
+            then_branch,
+            else_branch: Some(eb),
+            ..
+        } => {
+            !expr_contains_resume(condition)
+                && is_tail_resumptive_expr(then_branch)
+                && is_tail_resumptive_expr(eb)
+        }
+        _ => false,
+    }
+}
+
+/// 直接基于原始 `&Expr` 指针降级尾恢复分支体（保留 `expr_id_index` 与 `expr_types` 指针命中），
+/// 将尾部 `resume(v)` 转换为直接向 `destination` 写入 `v`。
+fn lower_tail_resumptive_body(
+    ctx: &mut LoweringContext,
+    expr: &Expr,
+    destination: &Value,
+) -> Result<(), Vec<String>> {
+    match expr {
+        Expr::EffectResume { value, .. } => lower_expression(ctx, value, destination),
+        Expr::Block {
+            statements,
+            final_expr,
+            span,
+        } => {
+            ctx.enter_scope();
+            if let Some(fe) = final_expr {
+                for stmt in statements {
+                    lower_statement(ctx, stmt)?;
+                }
+                lower_tail_resumptive_body(ctx, fe, destination)?;
+            } else if let Some((last, init)) = statements.split_last() {
+                for stmt in init {
+                    lower_statement(ctx, stmt)?;
+                }
+                if let karte_hir::Statement::Expression { expr: tail_e, .. } = last {
+                    lower_tail_resumptive_body(ctx, tail_e, destination)?;
+                }
+            }
+            ctx.exit_scope(*span, false);
+            Ok(())
+        }
+        Expr::If {
+            condition,
+            then_branch,
+            else_branch: Some(eb),
+            span,
+        } => {
+            let cond_val = lower_expression_to_temp(ctx, condition)?;
+            let then_bb = ctx.new_block();
+            let else_bb = ctx.new_block();
+            ctx.set_terminator(Terminator::Branch {
+                condition: cond_val,
+                then_block: then_bb,
+                else_block: else_bb,
+                span: *span,
+            });
+            ctx.set_current_block(then_bb);
+            lower_tail_resumptive_body(ctx, then_branch, destination)?;
+            let then_end = ctx.current_block();
+            ctx.set_current_block(else_bb);
+            lower_tail_resumptive_body(ctx, eb, destination)?;
+            let else_end = ctx.current_block();
+            let merge_bb = ctx.new_block();
+            ctx.set_current_block(then_end);
+            ctx.set_terminator(Terminator::Goto {
+                target: merge_bb,
+                span: *span,
+            });
+            ctx.set_current_block(else_end);
+            ctx.set_terminator(Terminator::Goto {
+                target: merge_bb,
+                span: *span,
+            });
+            ctx.set_current_block(merge_bb);
+            Ok(())
+        }
+        other => lower_expression(ctx, other, destination),
+    }
+}
+
+/// 尾恢复结构化 `handle` 快速路径（零 Fiber 分配、零栈切换）：
+/// 将每个尾恢复分支编译为普通闭包函数并压入线程本地 Evidence Stack，直接内联求值 `body`，
+/// 退出时弹出 Evidence Stack 并按需执行 `return(v)` 子句。
+fn lower_effect_handle_tail_resumptive(
+    ctx: &mut LoweringContext,
+    body: &Expr,
+    arms: &[karte_hir::EffectHandlerArm],
+    return_clause: Option<&karte_hir::EffectReturnClause>,
+    destination: &Value,
+    span: karte_diagnostics::Span,
+) -> Result<(), Vec<String>> {
+    // 1. 为每个尾恢复分支编译闭包 `__ev_handler_{id}(__env, __payload)` 并压入 Evidence Stack
+    for arm in arms {
+        let tag = compute_effect_op_tag(&arm.effect_name, &arm.op_name);
+        let param_set: std::collections::HashSet<&str> =
+            arm.params.iter().map(|s| s.as_str()).collect();
+
+        // 收集分支体捕获的外层自由变量（排除分支形参），共享 shared_var 槽位以支持可变状态
+        let mut free_vars: Vec<(String, Option<String>)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut captured_locs: Vec<Value> = Vec::new();
+
+        for var_name in collect_referenced_variables(&arm.body) {
+            if param_set.contains(var_name.as_str()) || !seen.insert(var_name.clone()) {
+                continue;
+            }
+            if let Some(binding) = ctx.lookup_variable(&var_name).cloned() {
+                free_vars.push((var_name.clone(), binding.struct_name.clone()));
+                let resolved = ctx.resolve_value(&binding.value);
+                match &resolved {
+                    Value::Reference { value: inner, .. } => {
+                        captured_locs.push(inner.as_ref().clone());
+                    }
+                    _ => {
+                        let shared_loc = ctx.new_temp();
+                        let alloc_size = ctx.heap_alloc_size_for_value(&resolved);
+                        ctx.add_statement(Statement::HeapAlloc {
+                            target: shared_loc.clone(),
+                            size: alloc_size,
+                            object_type: "shared_var".to_string(),
+                            span: arm.span,
+                        });
+                        ctx.add_statement(Statement::Store {
+                            target: shared_loc.clone(),
+                            value: resolved,
+                            span: arm.span,
+                        });
+                        ctx.update_variable(
+                            &var_name,
+                            Value::Reference {
+                                value: Box::new(shared_loc.clone()),
+                                ty: None,
+                            },
+                            binding.ownership,
+                        );
+                        captured_locs.push(shared_loc);
+                    }
+                }
+            }
+        }
+
+        let env_arg = if free_vars.is_empty() {
+            Value::Number { value: 0, ty: None }
+        } else {
+            let env_temp = ctx.new_temp();
+            ctx.add_statement(Statement::HeapAlloc {
+                target: env_temp.clone(),
+                size: free_vars.len() * 8,
+                object_type: "ev_env".to_string(),
+                span: arm.span,
+            });
+            for (idx, loc) in captured_locs.iter().enumerate() {
+                let off_temp = ctx.new_temp();
+                ctx.add_statement(Statement::BinaryOp {
+                    target: off_temp.clone(),
+                    left: env_temp.clone(),
+                    op: MirBinaryOp::Add,
+                    right: Value::Number {
+                        value: (idx * 8) as i64,
+                        ty: None,
+                    },
+                    operand_type: None,
+                    span: arm.span,
+                });
+                ctx.add_statement(Statement::Store {
+                    target: off_temp,
+                    value: loc.clone(),
+                    span: arm.span,
+                });
+            }
+            env_temp
+        };
+
+        let handler_id = ctx.fiber_counter;
+        ctx.fiber_counter += 1;
+        let handler_fn_name = format!("__ev_handler_{}", handler_id);
+
+        let saved_fn = ctx.current_function_name.clone();
+        let saved_block = ctx.current_block;
+        let saved_scopes = ctx.clone_scopes();
+        let saved_temp_types = std::mem::take(&mut ctx.temp_types);
+        let saved_temp_value_map = std::mem::take(&mut ctx.temp_value_map);
+        let saved_loop_stack = std::mem::take(&mut ctx.loop_stack);
+        let saved_return_target = ctx.return_target.take();
+        let saved_handler_stack = std::mem::take(&mut ctx.structured_handler_stack);
+
+        ctx.start_function(
+            handler_fn_name.clone(),
+            vec!["__env".to_string(), "__payload".to_string()],
+            vec![None, None],
+        );
+
+        // 解包捕获的外层变量
+        if !free_vars.is_empty() {
+            if let Some(env_binding) = ctx.lookup_variable("__env").cloned() {
+                let env_val = env_binding.value.clone();
+                for (index, (cap_name, struct_name)) in free_vars.iter().enumerate() {
+                    let slot_ptr = ctx.new_temp();
+                    ctx.add_statement(Statement::BinaryOp {
+                        target: slot_ptr.clone(),
+                        left: env_val.clone(),
+                        op: MirBinaryOp::Add,
+                        right: Value::Number {
+                            value: (index * 8) as i64,
+                            ty: None,
+                        },
+                        operand_type: None,
+                        span: arm.span,
+                    });
+                    let shared_loc = ctx.new_temp();
+                    ctx.add_statement(Statement::Dereference {
+                        target: shared_loc.clone(),
+                        reference: slot_ptr,
+                        span: arm.span,
+                    });
+                    ctx.bind_variable_with_struct_name(
+                        cap_name.clone(),
+                        Value::Reference {
+                            value: Box::new(shared_loc),
+                            ty: None,
+                        },
+                        None,
+                        struct_name.clone(),
+                    );
+                }
+            }
+        }
+
+        // 解包操作参数
+        if let Some(payload_binding) = ctx.lookup_variable("__payload").cloned() {
+            let payload_val = payload_binding.value.clone();
+            match arm.params.len() {
+                0 => {}
+                1 => {
+                    ctx.bind_variable(arm.params[0].clone(), payload_val, None);
+                }
+                _ => {
+                    for (idx, pname) in arm.params.iter().enumerate() {
+                        let slot_addr = ctx.new_temp();
+                        ctx.add_statement(Statement::BinaryOp {
+                            target: slot_addr.clone(),
+                            left: payload_val.clone(),
+                            op: MirBinaryOp::Add,
+                            right: Value::Number {
+                                value: (idx * 8) as i64,
+                                ty: None,
+                            },
+                            operand_type: None,
+                            span: arm.span,
+                        });
+                        let pval = ctx.new_temp();
+                        ctx.add_statement(Statement::UnsafeLoad {
+                            target: pval.clone(),
+                            addr: slot_addr,
+                            byte_size: 8,
+                            span: arm.span,
+                        });
+                        ctx.bind_variable(pname.clone(), pval, None);
+                    }
+                }
+            }
+        }
+
+        let handler_ret = ctx.new_temp();
+        lower_tail_resumptive_body(ctx, &arm.body, &handler_ret)?;
+        let cur_bb = ctx.current_block();
+        if let Some(blk) = ctx.current_function_mut().basic_blocks.get_mut(&cur_bb) {
+            if blk.terminator.is_none() {
+                blk.terminator = Some(Terminator::Return {
+                    value: Some(handler_ret),
+                    span: arm.span,
+                });
+            }
+        }
+        ctx.finish_function();
+
+        // 恢复外层函数上下文
+        ctx.current_function_name = saved_fn;
+        ctx.current_block = saved_block;
+        ctx.restore_scopes(saved_scopes);
+        ctx.temp_types = saved_temp_types;
+        ctx.temp_value_map = saved_temp_value_map;
+        ctx.loop_stack = saved_loop_stack;
+        ctx.return_target = saved_return_target;
+        ctx.structured_handler_stack = saved_handler_stack;
+
+        // 构造堆上标准 Closure { function_ptr, env_ptr } 并压入 Evidence Stack
+        let mut closure_fields = std::collections::BTreeMap::new();
+        closure_fields.insert(
+            "function_ptr".to_string(),
+            Value::Function {
+                name: handler_fn_name,
+                ty: None,
+            },
+        );
+        closure_fields.insert("env_ptr".to_string(), env_arg);
+        let closure_temp = ctx.new_temp();
+        ctx.add_statement(Statement::Assign {
+            target: closure_temp.clone(),
+            source: Value::Struct {
+                name: "Closure".to_string(),
+                fields: closure_fields,
+                ty: None,
+            },
+            span: arm.span,
+        });
+
+        ctx.add_statement(Statement::Call {
+            target: None,
+            function: Value::Function {
+                name: "__extern_karte_rt_evidence_push".to_string(),
+                ty: None,
+            },
+            args: vec![Value::Number { value: tag, ty: None }, closure_temp],
+            span: arm.span,
+        });
+    }
+
+    // 2. 在当前栈帧直接内联执行 `body`（零 Fiber 切换！）
+    let body_result = lower_expression_to_temp(ctx, body)?;
+
+    // 3. 弹出本层 Evidence 记录
+    ctx.add_statement(Statement::Call {
+        target: None,
+        function: Value::Function {
+            name: "__extern_karte_rt_evidence_pop".to_string(),
+            ty: None,
+        },
+        args: vec![Value::Number {
+            value: arms.len() as i64,
+            ty: None,
+        }],
+        span,
+    });
+
+    // 4. 若存在 `return(v)` 子句则对结果做最终变换
+    if let Some(rc) = return_clause {
+        ctx.enter_scope();
+        ctx.bind_variable(rc.param.clone(), body_result, None);
+        lower_expression(ctx, &rc.body, destination)?;
+        ctx.exit_scope(rc.span, false);
+    } else {
+        ctx.add_statement(Statement::Assign {
+            target: destination.clone(),
+            source: body_result,
+            span,
+        });
+    }
+
+    Ok(())
+}
+
+/// 降低结构化 One-shot `handle body { Eff.op(...) => ..., return(v) => ... }`
+///
+/// - 当所有分支均为严格尾恢复时，走线程本地 Evidence Stack 快速路径（零 Fiber 切换）；
+/// - 否则走 Wave 2 `karte_rt_fiber_*` 通用 One-shot Fiber 路径（支持 0-shot abort 与任意控制流），
+///   并在进入 Fiber 前压入 `(tag, 0)` 遮蔽哨兵以正确遮蔽外层同 tag 尾恢复 handler。
+fn lower_effect_handle_structured(
+    ctx: &mut LoweringContext,
+    body: &Expr,
+    arms: &[karte_hir::EffectHandlerArm],
+    return_clause: Option<&karte_hir::EffectReturnClause>,
+    destination: &Value,
+    span: karte_diagnostics::Span,
+) -> Result<(), Vec<String>> {
+    use super::types::StructuredHandlerContext;
+
+    if !arms.is_empty() && arms.iter().all(is_tail_resumptive_arm) {
+        return lower_effect_handle_tail_resumptive(
+            ctx,
+            body,
+            arms,
+            return_clause,
+            destination,
+            span,
+        );
+    }
+
+    // 1. 收集 `body` 中引用的外层自由变量，复用闭包 shared_var 捕获机制
+    let mut free_vars: Vec<(String, Option<String>)> = Vec::new();
+    let mut seen_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut captured_var_locations: Vec<Value> = Vec::new();
+
+    for var_name in collect_referenced_variables(body) {
+        if !seen_vars.insert(var_name.clone()) {
+            continue;
+        }
+        if let Some(binding) = ctx.lookup_variable(&var_name).cloned() {
+            free_vars.push((var_name.clone(), binding.struct_name.clone()));
+            let resolved_value = ctx.resolve_value(&binding.value);
+            match &resolved_value {
+                Value::Reference { value: inner, .. } => {
+                    captured_var_locations.push(inner.as_ref().clone());
+                }
+                _ => {
+                    if let Some(ref struct_name) = binding.struct_name {
+                        let struct_size = ctx
+                            .program
+                            .get_struct_type(struct_name)
+                            .map(|t| t.fields.len().max(1) * 8)
+                            .unwrap_or(8);
+                        let heap_copy = ctx.new_temp();
+                        ctx.add_statement(Statement::HeapAlloc {
+                            target: heap_copy.clone(),
+                            size: struct_size,
+                            object_type: "struct_copy".to_string(),
+                            span,
+                        });
+                        ctx.add_statement(Statement::Store {
+                            target: heap_copy.clone(),
+                            value: binding.value.clone(),
+                            span,
+                        });
+                        let shared_location = ctx.new_temp();
+                        ctx.add_statement(Statement::HeapAlloc {
+                            target: shared_location.clone(),
+                            size: 8,
+                            object_type: "shared_var".to_string(),
+                            span,
+                        });
+                        ctx.add_statement(Statement::Store {
+                            target: shared_location.clone(),
+                            value: heap_copy,
+                            span,
+                        });
+                        ctx.update_variable(
+                            &var_name,
+                            Value::Reference {
+                                value: Box::new(shared_location.clone()),
+                                ty: None,
+                            },
+                            None,
+                        );
+                        captured_var_locations.push(shared_location);
+                    } else {
+                        let shared_location = ctx.new_temp();
+                        let alloc_size = ctx.heap_alloc_size_for_value(&binding.value);
+                        ctx.add_statement(Statement::HeapAlloc {
+                            target: shared_location.clone(),
+                            size: alloc_size,
+                            object_type: "shared_var".to_string(),
+                            span,
+                        });
+                        ctx.add_statement(Statement::Store {
+                            target: shared_location.clone(),
+                            value: binding.value.clone(),
+                            span,
+                        });
+                        ctx.update_variable(
+                            &var_name,
+                            Value::Reference {
+                                value: Box::new(shared_location.clone()),
+                                ty: None,
+                            },
+                            None,
+                        );
+                        captured_var_locations.push(shared_location);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. 打包捕获环境（无捕获则传 0）
+    let env_arg = if captured_var_locations.is_empty() {
+        Value::Number { value: 0, ty: None }
+    } else {
+        let env_temp = ctx.new_temp();
+        ctx.add_statement(Statement::HeapAlloc {
+            target: env_temp.clone(),
+            size: captured_var_locations.len() * 8,
+            object_type: "fiber_env".to_string(),
+            span,
+        });
+        for (i, shared_loc) in captured_var_locations.iter().enumerate() {
+            let offset_temp = ctx.new_temp();
+            ctx.add_statement(Statement::BinaryOp {
+                target: offset_temp.clone(),
+                left: env_temp.clone(),
+                op: MirBinaryOp::Add,
+                right: Value::Number {
+                    value: (i * 8) as i64,
+                    ty: None,
+                },
+                operand_type: None,
+                span,
+            });
+            ctx.add_statement(Statement::Store {
+                target: offset_temp,
+                value: shared_loc.clone(),
+                span,
+            });
+        }
+        env_temp
+    };
+
+    // 3. 编译独立 Fiber body 入口函数 `__fiber_body_{id}(__env)`
+    let fiber_id = ctx.fiber_counter;
+    ctx.fiber_counter += 1;
+    let body_fn_name = format!("__fiber_body_{}", fiber_id);
+
+    let saved_fn = ctx.current_function_name.clone();
+    let saved_block = ctx.current_block;
+    let saved_scopes = ctx.clone_scopes();
+    let saved_temp_types = std::mem::take(&mut ctx.temp_types);
+    let saved_temp_value_map = std::mem::take(&mut ctx.temp_value_map);
+    let saved_loop_stack = std::mem::take(&mut ctx.loop_stack);
+    let saved_return_target = ctx.return_target.take();
+    let saved_handler_stack = std::mem::take(&mut ctx.structured_handler_stack);
+
+    ctx.start_function(body_fn_name.clone(), vec!["__env".to_string()], vec![None]);
+
+    if !free_vars.is_empty() {
+        if let Some(env_binding) = ctx.lookup_variable("__env").cloned() {
+            let env_value = env_binding.value.clone();
+            for (index, (captured_name, struct_name)) in free_vars.iter().enumerate() {
+                let slot_ptr = ctx.new_temp();
+                ctx.add_statement(Statement::BinaryOp {
+                    target: slot_ptr.clone(),
+                    left: env_value.clone(),
+                    op: MirBinaryOp::Add,
+                    right: Value::Number {
+                        value: (index * 8) as i64,
+                        ty: None,
+                    },
+                    operand_type: None,
+                    span,
+                });
+                let shared_location = ctx.new_temp();
+                ctx.add_statement(Statement::Dereference {
+                    target: shared_location.clone(),
+                    reference: slot_ptr,
+                    span,
+                });
+                ctx.bind_variable_with_struct_name(
+                    captured_name.clone(),
+                    Value::Reference {
+                        value: Box::new(shared_location),
+                        ty: None,
+                    },
+                    None,
+                    struct_name.clone(),
+                );
+            }
+        }
+    }
+
+    let body_ret = lower_expression_to_temp(ctx, body)?;
+    let body_cur_bb = ctx.current_block();
+    if let Some(blk) = ctx.current_function_mut().basic_blocks.get_mut(&body_cur_bb) {
+        if blk.terminator.is_none() {
+            blk.terminator = Some(Terminator::Return {
+                value: Some(body_ret),
+                span,
+            });
+        }
+    }
+    ctx.finish_function();
+
+    // 恢复外层函数上下文
+    ctx.current_function_name = saved_fn;
+    ctx.current_block = saved_block;
+    ctx.restore_scopes(saved_scopes);
+    ctx.temp_types = saved_temp_types;
+    ctx.temp_value_map = saved_temp_value_map;
+    ctx.loop_stack = saved_loop_stack;
+    ctx.return_target = saved_return_target;
+    ctx.structured_handler_stack = saved_handler_stack;
+
+    // 4. 在进入 Fiber 之前先分配状态与结果槽，避免 enter 返回后、读取 suspend_payload 之前触发 GC 迁移
+    let status_slot = ctx.new_temp();
+    ctx.add_statement(Statement::HeapAlloc {
+        target: status_slot.clone(),
+        size: 8,
+        object_type: "shared_var".to_string(),
+        span,
+    });
+
+    let result_slot = ctx.new_temp();
+    ctx.add_statement(Statement::HeapAlloc {
+        target: result_slot.clone(),
+        size: 8,
+        object_type: "shared_var".to_string(),
+        span,
+    });
+
+    // 在外层函数栈帧中创建并进入 Fiber，执行分发循环
+    let fiber_handle = ctx.new_temp();
+    ctx.add_statement(Statement::Call {
+        target: Some(fiber_handle.clone()),
+        function: Value::Function {
+            name: "__rt_fiber_create".to_string(),
+            ty: None,
+        },
+        args: vec![
+            Value::Function {
+                name: body_fn_name,
+                ty: None,
+            },
+            env_arg,
+            Value::Number { value: 0, ty: None },
+        ],
+        span,
+    });
+
+    // 为非尾恢复 Fiber handler 压入 Evidence 遮蔽哨兵 (tag, 0)，
+    // 确保内层 Fiber 遮蔽外层同 tag 尾恢复 handler
+    for arm in arms {
+        let tag = compute_effect_op_tag(&arm.effect_name, &arm.op_name);
+        ctx.add_statement(Statement::Call {
+            target: None,
+            function: Value::Function {
+                name: "__extern_karte_rt_evidence_push".to_string(),
+                ty: None,
+            },
+            args: vec![
+                Value::Number { value: tag, ty: None },
+                Value::Number { value: 0, ty: None },
+            ],
+            span: arm.span,
+        });
+    }
+
+    let init_status = ctx.new_temp();
+    ctx.add_statement(Statement::Call {
+        target: Some(init_status.clone()),
+        function: Value::Function {
+            name: "__rt_fiber_enter".to_string(),
+            ty: None,
+        },
+        args: vec![fiber_handle.clone()],
+        span,
+    });
+    ctx.add_statement(Statement::Store {
+        target: status_slot.clone(),
+        value: init_status,
+        span,
+    });
+
+    let status_var_name = format!("__fiber_status_{}", fiber_id);
+    ctx.enter_scope();
+    ctx.bind_variable(
+        status_var_name.clone(),
+        Value::Reference {
+            value: Box::new(status_slot.clone()),
+            ty: None,
+        },
+        None,
+    );
+
+    let dispatch_bb = ctx.new_block();
+    let completed_bb = ctx.new_block();
+    let suspended_bb = ctx.new_block();
+    let done_bb = ctx.new_block();
+
+    ctx.set_terminator(Terminator::Goto {
+        target: dispatch_bb,
+        span,
+    });
+
+    // dispatch_bb: 检查 status == FIBER_STATUS_COMPLETED (0)
+    ctx.set_current_block(dispatch_bb);
+    let cur_status = ctx.new_temp();
+    ctx.add_statement(Statement::Dereference {
+        target: cur_status.clone(),
+        reference: status_slot.clone(),
+        span,
+    });
+    let is_completed = ctx.new_temp();
+    ctx.add_statement(Statement::BinaryOp {
+        target: is_completed.clone(),
+        left: cur_status,
+        op: MirBinaryOp::Equal,
+        right: Value::Number { value: 0, ty: None },
+        operand_type: None,
+        span,
+    });
+    ctx.set_terminator(Terminator::Branch {
+        condition: is_completed,
+        then_block: completed_bb,
+        else_block: suspended_bb,
+        span,
+    });
+
+    // completed_bb: 读取返回值，销毁 Fiber，可选执行 return(v) 子句
+    ctx.set_current_block(completed_bb);
+    let raw_result = ctx.new_temp();
+    ctx.add_statement(Statement::Call {
+        target: Some(raw_result.clone()),
+        function: Value::Function {
+            name: "__rt_fiber_result".to_string(),
+            ty: None,
+        },
+        args: vec![fiber_handle.clone()],
+        span,
+    });
+    ctx.add_statement(Statement::Call {
+        target: None,
+        function: Value::Function {
+            name: "__rt_fiber_destroy".to_string(),
+            ty: None,
+        },
+        args: vec![fiber_handle.clone()],
+        span,
+    });
+    if let Some(ret_clause) = return_clause {
+        ctx.enter_scope();
+        ctx.bind_variable(ret_clause.param.clone(), raw_result, None);
+        let transformed = lower_expression_to_temp(ctx, &ret_clause.body)?;
+        ctx.exit_scope(ret_clause.span, false);
+        ctx.add_statement(Statement::Store {
+            target: result_slot.clone(),
+            value: transformed,
+            span: ret_clause.span,
+        });
+    } else {
+        ctx.add_statement(Statement::Store {
+            target: result_slot.clone(),
+            value: raw_result,
+            span,
+        });
+    }
+    ctx.set_terminator(Terminator::Goto {
+        target: done_bb,
+        span,
+    });
+
+    // suspended_bb: 读取 tag 与 payload，按 arm 分派
+    ctx.set_current_block(suspended_bb);
+    let susp_tag = ctx.new_temp();
+    ctx.add_statement(Statement::Call {
+        target: Some(susp_tag.clone()),
+        function: Value::Function {
+            name: "__rt_fiber_suspend_tag".to_string(),
+            ty: None,
+        },
+        args: vec![fiber_handle.clone()],
+        span,
+    });
+    let susp_payload = ctx.new_temp();
+    ctx.add_statement(Statement::Call {
+        target: Some(susp_payload.clone()),
+        function: Value::Function {
+            name: "__rt_fiber_suspend_payload".to_string(),
+            ty: None,
+        },
+        args: vec![fiber_handle.clone()],
+        span,
+    });
+
+    for arm in arms {
+        let arm_bb = ctx.new_block();
+        let next_check_bb = ctx.new_block();
+        let arm_tag = compute_effect_op_tag(&arm.effect_name, &arm.op_name);
+        let is_arm_match = ctx.new_temp();
+        ctx.add_statement(Statement::BinaryOp {
+            target: is_arm_match.clone(),
+            left: susp_tag.clone(),
+            op: MirBinaryOp::Equal,
+            right: Value::Number {
+                value: arm_tag,
+                ty: None,
+            },
+            operand_type: None,
+            span: arm.span,
+        });
+        ctx.set_terminator(Terminator::Branch {
+            condition: is_arm_match,
+            then_block: arm_bb,
+            else_block: next_check_bb,
+            span: arm.span,
+        });
+
+        // 在外层函数作用域中执行 arm body（可直接读取与修改外层局部变量）
+        ctx.set_current_block(arm_bb);
+        ctx.enter_scope();
+        match arm.params.len() {
+            0 => {}
+            1 => {
+                ctx.bind_variable(arm.params[0].clone(), susp_payload.clone(), None);
+            }
+            _ => {
+                for (idx, param_name) in arm.params.iter().enumerate() {
+                    let slot_addr = ctx.new_temp();
+                    ctx.add_statement(Statement::BinaryOp {
+                        target: slot_addr.clone(),
+                        left: susp_payload.clone(),
+                        op: MirBinaryOp::Add,
+                        right: Value::Number {
+                            value: (idx * 8) as i64,
+                            ty: None,
+                        },
+                        operand_type: None,
+                        span: arm.span,
+                    });
+                    let param_val = ctx.new_temp();
+                    ctx.add_statement(Statement::UnsafeLoad {
+                        target: param_val.clone(),
+                        addr: slot_addr,
+                        byte_size: 8,
+                        span: arm.span,
+                    });
+                    ctx.bind_variable(param_name.clone(), param_val, None);
+                }
+            }
+        }
+
+        ctx.structured_handler_stack.push(StructuredHandlerContext {
+            fiber_handle: fiber_handle.clone(),
+            status_var: status_var_name.clone(),
+            dispatch_block: dispatch_bb,
+        });
+        let arm_val = lower_expression_to_temp(ctx, &arm.body)?;
+        ctx.structured_handler_stack.pop();
+        ctx.exit_scope(arm.span, false);
+
+        // 若该分支路径未调用 resume（0-shot abort）：中止并销毁 Fiber，返回分支值
+        let cur_arm_bb = ctx.current_block();
+        let needs_abort = ctx
+            .current_function_mut()
+            .basic_blocks
+            .get(&cur_arm_bb)
+            .map(|b| b.terminator.is_none())
+            .unwrap_or(false);
+        if needs_abort {
+            ctx.add_statement(Statement::Call {
+                target: None,
+                function: Value::Function {
+                    name: "__rt_fiber_abort".to_string(),
+                    ty: None,
+                },
+                args: vec![fiber_handle.clone()],
+                span: arm.span,
+            });
+            ctx.add_statement(Statement::Call {
+                target: None,
+                function: Value::Function {
+                    name: "__rt_fiber_destroy".to_string(),
+                    ty: None,
+                },
+                args: vec![fiber_handle.clone()],
+                span: arm.span,
+            });
+            ctx.add_statement(Statement::Store {
+                target: result_slot.clone(),
+                value: arm_val,
+                span: arm.span,
+            });
+            ctx.set_terminator(Terminator::Goto {
+                target: done_bb,
+                span: arm.span,
+            });
+        }
+
+        ctx.set_current_block(next_check_bb);
+    }
+
+    // 未匹配任何 arm：向上层嵌套 handle 转发挂起，并在外层 resume 后继续驱动本层 Fiber
+    let forwarded_val = ctx.new_temp();
+    ctx.add_statement(Statement::Call {
+        target: Some(forwarded_val.clone()),
+        function: Value::Function {
+            name: "__rt_fiber_suspend".to_string(),
+            ty: None,
+        },
+        args: vec![susp_tag, susp_payload],
+        span,
+    });
+    let next_status = ctx.new_temp();
+    ctx.add_statement(Statement::Call {
+        target: Some(next_status.clone()),
+        function: Value::Function {
+            name: "__rt_fiber_resume".to_string(),
+            ty: None,
+        },
+        args: vec![fiber_handle, forwarded_val],
+        span,
+    });
+    ctx.add_statement(Statement::Store {
+        target: status_slot,
+        value: next_status,
+        span,
+    });
+    ctx.set_terminator(Terminator::Goto {
+        target: dispatch_bb,
+        span,
+    });
+
+    // done_bb: 弹出 Fiber 遮蔽哨兵并读出最终结果赋给 destination
+    ctx.set_current_block(done_bb);
+    if !arms.is_empty() {
+        ctx.add_statement(Statement::Call {
+            target: None,
+            function: Value::Function {
+                name: "__extern_karte_rt_evidence_pop".to_string(),
+                ty: None,
+            },
+            args: vec![Value::Number {
+                value: arms.len() as i64,
+                ty: None,
+            }],
+            span,
+        });
+    }
+    ctx.exit_scope(span, false);
+    ctx.add_statement(Statement::Dereference {
+        target: destination.clone(),
+        reference: result_slot,
+        span,
+    });
 
     Ok(())
 }

@@ -8,9 +8,15 @@
 // - 悬停信息
 
 pub mod backend;
+pub mod call_graph;
 pub mod compiler_bridge;
 pub mod document_store;
+pub mod formatter;
+pub mod position;
 
 pub use backend::Backend;
-pub use compiler_bridge::CompilerBridge;
+pub use call_graph::CallGraph;
+pub use compiler_bridge::{CompilerBridge, DocumentAnalysis};
 pub use document_store::DocumentStore;
+pub use formatter::{FormatOptions, Formatter};
+pub use position::SourceIndex;

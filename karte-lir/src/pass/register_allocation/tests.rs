@@ -62,6 +62,7 @@ fn test_register_type_analysis() {
         instruction_metadata: HashMap::new(),
         target_arch: None,
         spill_slot_offsets: HashMap::new(),
+        stack_slots: Default::default(),
     };
 
     let calling_convention = types::CallingConvention::standard();
@@ -295,6 +296,7 @@ fn test_parameter_return_conflict() {
         instruction_metadata: std::collections::HashMap::new(),
         target_arch: None,
         spill_slot_offsets: std::collections::HashMap::new(),
+        stack_slots: Default::default(),
     };
 
     let mut pass = SimpleStackRegisterAllocation::new();

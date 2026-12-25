@@ -68,11 +68,26 @@ impl PassRegistry {
 
         // 降级和优化
         registry.register_function_pass(Box::new(|| Box::new(EffectLoweringPass::new())));
+        registry.register_function_pass(Box::new(|| {
+            Box::new(crate::pass::escape_promotion::EscapePromotionPass::new())
+        }));
+        registry.register_function_pass(Box::new(|| Box::new(crate::pass::sroa::SroaPass::new())));
         registry.register_function_pass(Box::new(|| Box::new(ConstantFolding::new())));
 
         // SSA 和内存优化
         registry.register_function_pass(Box::new(|| Box::new(SsaConstructionPass::new())));
         registry.register_function_pass(Box::new(|| Box::new(Memory2RegPass::new())));
+        registry.register_function_pass(Box::new(|| {
+            Box::new(crate::pass::copy_propagation::CopyPropagation::new())
+        }));
+        registry.register_function_pass(Box::new(|| Box::new(SsaDeadCodeElimination::new())));
+        registry.register_function_pass(Box::new(|| {
+            Box::new(crate::pass::jump_threading::JumpThreadingPass::new())
+        }));
+        registry.register_function_pass(Box::new(|| Box::new(crate::pass::licm::LicmPass::new())));
+        registry.register_function_pass(Box::new(|| {
+            Box::new(crate::pass::copy_propagation::StoreLoadForwarding::new())
+        }));
         registry.register_function_pass(Box::new(|| Box::new(PhiEliminationPass::new())));
 
         // Codegen前准备 - 显式化跳转和基本块布局优化（必须在寄存器分配前）
@@ -92,10 +107,6 @@ impl PassRegistry {
 
         // 最终降级
         registry.register_function_pass(Box::new(|| Box::new(InstructionLoweringPass::new())));
-
-        // StorePair/LoadPair �窺孔优化（在指令降级之后）
-        // 🔧 暂时禁用，因为16字节对齐问题
-        // registry.register_function_pass(Box::new(|| Box::new(PeepholeOptimizationPass::new(16))));
 
         // === 注册额外的工具 Pass（用于字符串 pipeline 的灵活性）===
         registry.register_function_pass(Box::new(|| Box::new(PrintIRPass::new())));
@@ -301,6 +312,9 @@ impl PassRegistry {
             // 因为CFG分析不理解effect指令，会错误地认为handler块不可达
             Box::new(EffectLoweringPass::new()),
             Box::new(ConstantFolding::new()),
+            // 🚀 过程内堆到栈逃逸提升 + 结构体标量替换：在 SSA/Memory2Reg 之前将非逃逸聚合体拆解为标量栈槽
+            Box::new(crate::pass::escape_promotion::EscapePromotionPass::new()),
+            Box::new(crate::pass::sroa::SroaPass::new()),
             Box::new(SsaConstructionPass::new()),
         ]);
 
@@ -319,6 +333,14 @@ impl PassRegistry {
         }
 
         manager.add_function_passes(vec![
+            Box::new(crate::pass::copy_propagation::CopyPropagation::new()),
+            Box::new(SsaDeadCodeElimination::new()),
+            // 🚀 常量单例跳转穿透（穿透已知标签的 Phi 分派链并折叠空转发块）
+            Box::new(crate::pass::jump_threading::JumpThreadingPass::new()),
+            Box::new(crate::pass::copy_propagation::CopyPropagation::new()),
+            Box::new(SsaDeadCodeElimination::new()),
+            // 🚀 循环不变代码外提（SSA 形式下安全外提纯计算与只读不变加载）
+            Box::new(crate::pass::licm::LicmPass::new()),
             Box::new(PhiEliminationPass::new()),
             // 🔧 显式化跳转 - 必须在基本块布局优化前，避免重排破坏隐式fall-through
             Box::new(ExplicitJumpPass::new()),
@@ -366,6 +388,9 @@ impl PassRegistry {
             // 🔧 2025-12: Effect指令降级必须在CFG相关pass之前运行
             Box::new(EffectLoweringPass::new()),
             Box::new(ConstantFolding::new()),
+            // 🚀 过程内堆到栈逃逸提升 + 结构体标量替换（Performance 同步启用）
+            Box::new(crate::pass::escape_promotion::EscapePromotionPass::new()),
+            Box::new(crate::pass::sroa::SroaPass::new()),
             Box::new(SsaConstructionPass::new()),
         ]);
 
@@ -384,6 +409,14 @@ impl PassRegistry {
         }
 
         manager.add_function_passes(vec![
+            Box::new(crate::pass::copy_propagation::CopyPropagation::new()),
+            Box::new(SsaDeadCodeElimination::new()),
+            // 🚀 常量单例跳转穿透（穿透已知标签的 Phi 分派链并折叠空转发块）
+            Box::new(crate::pass::jump_threading::JumpThreadingPass::new()),
+            Box::new(crate::pass::copy_propagation::CopyPropagation::new()),
+            Box::new(SsaDeadCodeElimination::new()),
+            // 🚀 循环不变代码外提（SSA 形式下安全外提纯计算与只读不变加载）
+            Box::new(crate::pass::licm::LicmPass::new()),
             Box::new(PhiEliminationPass::new()),
             // 🔧 显式化跳转 - 必须在基本块布局优化前
             Box::new(ExplicitJumpPass::new()),
@@ -407,10 +440,12 @@ impl PassRegistry {
             Box::new(PeepholeOptimizer::new()),
             Box::new(crate::pass::memory_optimization::MemoryOptimizationPass::new()),
             Box::new(DeadCodeElimination::new()),
-            // 额外的优化轮次
+            // 额外的优化轮次（含 Peephole 清理新产生的冗余 Move/偏移计算，确保 Performance 不劣于 Balanced）
             Box::new(ConstantFolding::new()),
+            Box::new(PeepholeOptimizer::new()),
             Box::new(DeadCodeElimination::new()),
             Box::new(InstructionLoweringPass::new()),
+            Box::new(PeepholeOptimizer::new()),
             // 🔧 调用位置活跃寄存器标注 - 必须在 InstructionLowering 之后运行
             Box::new(CallsiteLiveRegisterPass::new()),
             Box::new(VerifyPass::new()),

@@ -1,20 +1,76 @@
 module std.hashmap
 
+// Backwards-compatible legacy string->string hashmap upgraded with automatic
+// 2x geometric growth & rehashing at 0.7 load factor via an indirect 32-byte header:
+//   m + 0:  len (live entries)
+//   m + 8:  cap (slot count)
+//   m + 16: buf (backing table pointer, cap * 24 bytes)
+//   m + 24: tombstones (deleted slots, purged on rehash)
+
 fn hm_hash(key: string) -> number {
     let n = len(key);
-    let h = 5381;
-    let i = 0;
+    let mut h = 5381;
+    let mut i = 0;
     while i < n {
         h = h * 33 + str_index(key, i);
         i = i + 1;
-    };
-    if h < 0 { 0 - h } else { h }
+    }
+    h bitand 9223372036854775807
+}
+
+fn _hm_alloc_buf(cap: number) -> number {
+    let buf = gc_alloc(cap * 24);
+    let mut i = 0;
+    while i < cap {
+        let slot = buf + i * 24;
+        mem_store64(slot, 0);
+        mem_store64(slot + 8, 0);
+        mem_store64(slot + 16, 0);
+        i = i + 1;
+    }
+    buf
+}
+
+fn _hm_rehash(m: number, new_cap: number) -> () {
+    let old_cap = mem_load64(m + 8);
+    let old_buf = mem_load64(m + 16);
+    let new_buf = _hm_alloc_buf(new_cap);
+    let mut i = 0;
+    while i < old_cap {
+        let old_slot = old_buf + i * 24;
+        if mem_load64(old_slot) == 1 {
+            let k_raw = mem_load64(old_slot + 8);
+            let v_raw = mem_load64(old_slot + 16);
+            let k: string = unsafe_cast(k_raw);
+            let h = hm_hash(k) % new_cap;
+            let mut j = 0;
+            while j < new_cap {
+                let idx = (h + j) % new_cap;
+                let dst = new_buf + idx * 24;
+                if mem_load64(dst) == 0 {
+                    mem_store64(dst, 1);
+                    mem_store64(dst + 8, k_raw);
+                    mem_store64(dst + 16, v_raw);
+                    break;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    mem_store64(m + 8, new_cap);
+    mem_store64(m + 16, new_buf);
+    mem_store64(m + 24, 0);
 }
 
 fn hm_new(cap: number) -> number {
-    let m = gc_alloc(8 + cap * 24);
+    let actual_cap = if cap <= 0 { 8 } else { cap };
+    let m = gc_alloc(32);
+    let buf = _hm_alloc_buf(actual_cap);
     mem_store64(m, 0);
-    mem_store64(m + 8, cap);
+    mem_store64(m + 8, actual_cap);
+    mem_store64(m + 16, buf);
+    mem_store64(m + 24, 0);
     m
 }
 
@@ -27,104 +83,143 @@ fn hm_cap(m: number) -> number {
 }
 
 fn hm_insert(m: number, key: string, val: string) -> number {
+    let cur_len = mem_load64(m);
+    let cur_cap = mem_load64(m + 8);
+    if cur_cap <= 0 {
+        return m;
+    }
+    let cur_tomb = mem_load64(m + 24);
+    if (cur_len + cur_tomb + 1) * 10 >= cur_cap * 7 {
+        let next_cap = if (cur_len + 1) * 2 >= cur_cap { cur_cap * 2 } else { cur_cap };
+        _hm_rehash(m, next_cap);
+    }
+
     let cap = mem_load64(m + 8);
+    let buf = mem_load64(m + 16);
     let h = hm_hash(key) % cap;
-    let i = 0;
+    let mut first_tombstone = 0 - 1;
+    let mut i = 0;
     while i < cap {
         let idx = (h + i) % cap;
-        let slot = m + 8 + idx * 24;
+        let slot = buf + idx * 24;
         let used = mem_load64(slot);
         if used == 0 {
-            mem_store64(slot, 1);
-            mem_store64(slot + 8, key);
-            mem_store64(slot + 16, val);
-            let len = mem_load64(m);
-            mem_store64(m, len + 1);
-            i = cap;
+            let target = if first_tombstone >= 0 {
+                mem_store64(m + 24, mem_load64(m + 24) - 1);
+                buf + first_tombstone * 24
+            } else {
+                slot
+            };
+            mem_store64(target, 1);
+            mem_store64(target + 8, key);
+            mem_store64(target + 16, val);
+            mem_store64(m, mem_load64(m) + 1);
+            return m;
+        }
+        if used == 2 {
+            if first_tombstone < 0 {
+                first_tombstone = idx;
+            }
         } else {
             let k = unsafe_cast(mem_load64(slot + 8));
-            if str_equal(k, key) {
+            if str_equal(k, key) != 0 {
                 mem_store64(slot + 16, val);
-                i = cap;
-            } else {
-                i = i + 1;
+                return m;
             }
         }
-    };
+        i = i + 1;
+    }
+
+    if first_tombstone >= 0 {
+        let target = buf + first_tombstone * 24;
+        mem_store64(target, 1);
+        mem_store64(target + 8, key);
+        mem_store64(target + 16, val);
+        mem_store64(m, mem_load64(m) + 1);
+        mem_store64(m + 24, mem_load64(m + 24) - 1);
+    }
     m
 }
 
 fn hm_get(m: number, key: string) -> string {
     let cap = mem_load64(m + 8);
+    if cap <= 0 {
+        return "";
+    }
+    let buf = mem_load64(m + 16);
     let h = hm_hash(key) % cap;
-    let i = 0;
-    let result = "";
+    let mut i = 0;
     while i < cap {
         let idx = (h + i) % cap;
-        let slot = m + 8 + idx * 24;
+        let slot = buf + idx * 24;
         let used = mem_load64(slot);
         if used == 0 {
-            i = cap;
-        } else {
+            return "";
+        }
+        if used == 1 {
             let k = unsafe_cast(mem_load64(slot + 8));
-            if str_equal(k, key) {
-                result = unsafe_cast(mem_load64(slot + 16));
-                i = cap;
-            } else {
-                i = i + 1;
+            if str_equal(k, key) != 0 {
+                return unsafe_cast(mem_load64(slot + 16));
             }
         }
-    };
-    result
+        i = i + 1;
+    }
+    ""
 }
 
 fn hm_contains(m: number, key: string) -> number {
     let cap = mem_load64(m + 8);
+    if cap <= 0 {
+        return 0;
+    }
+    let buf = mem_load64(m + 16);
     let h = hm_hash(key) % cap;
-    let i = 0;
-    let found = 0;
+    let mut i = 0;
     while i < cap {
         let idx = (h + i) % cap;
-        let slot = m + 8 + idx * 24;
+        let slot = buf + idx * 24;
         let used = mem_load64(slot);
         if used == 0 {
-            i = cap;
-        } else {
+            return 0;
+        }
+        if used == 1 {
             let k = unsafe_cast(mem_load64(slot + 8));
-            if str_equal(k, key) {
-                found = 1;
-                i = cap;
-            } else {
-                i = i + 1;
+            if str_equal(k, key) != 0 {
+                return 1;
             }
         }
-    };
-    found
+        i = i + 1;
+    }
+    0
 }
 
 fn hm_remove(m: number, key: string) -> number {
     let cap = mem_load64(m + 8);
+    if cap <= 0 {
+        return m;
+    }
+    let buf = mem_load64(m + 16);
     let h = hm_hash(key) % cap;
-    let i = 0;
+    let mut i = 0;
     while i < cap {
         let idx = (h + i) % cap;
-        let slot = m + 8 + idx * 24;
+        let slot = buf + idx * 24;
         let used = mem_load64(slot);
         if used == 0 {
-            i = cap;
-        } else {
+            return m;
+        }
+        if used == 1 {
             let k = unsafe_cast(mem_load64(slot + 8));
-            if str_equal(k, key) {
-                mem_store64(slot, 0);
+            if str_equal(k, key) != 0 {
+                mem_store64(slot, 2);
                 mem_store64(slot + 8, 0);
                 mem_store64(slot + 16, 0);
-                let len = mem_load64(m);
-                mem_store64(m, len - 1);
-                i = cap;
-            } else {
-                i = i + 1;
+                mem_store64(m, mem_load64(m) - 1);
+                mem_store64(m + 24, mem_load64(m + 24) + 1);
+                return m;
             }
         }
-    };
+        i = i + 1;
+    }
     m
 }

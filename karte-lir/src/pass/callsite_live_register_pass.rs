@@ -51,6 +51,16 @@ impl CallsiteLiveRegisterPass {
                 | Instruction::PrintNumber { .. }
                 | Instruction::PrintBool { .. }
                 | Instruction::Panic { .. }
+                | Instruction::FiberCreate { .. }
+                | Instruction::FiberEnter { .. }
+                | Instruction::FiberSuspend { .. }
+                | Instruction::FiberResume { .. }
+                | Instruction::FiberAbort { .. }
+                | Instruction::FiberDestroy { .. }
+                | Instruction::FiberResult { .. }
+                | Instruction::FiberSuspendTag { .. }
+                | Instruction::FiberSuspendPayload { .. }
+                | Instruction::ExternCall { .. }
         )
     }
 
@@ -61,10 +71,10 @@ impl CallsiteLiveRegisterPass {
     ) -> LiveRegisterInfo {
         let mut live_registers = Vec::new();
 
-        // 遍历所有寄存器生命周期
+        // 遍历所有寄存器生命周期（精确检查分段活跃区间 live_ranges）
         for lifetime in &lifetime_result.lifetimes {
-            // 检查寄存器是否在当前位置活跃
-            if instruction_index >= lifetime.start && instruction_index <= lifetime.end {
+            // 检查寄存器是否在当前位置精确活跃（避免在生命周期空洞处误标）
+            if lifetime.is_live_at(instruction_index) {
                 match lifetime.register {
                     Register::Physical(phys_reg) => {
                         live_registers.push(Register::Physical(phys_reg));

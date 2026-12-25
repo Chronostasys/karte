@@ -6,7 +6,7 @@ use karte_ir_codec::{IrDisplay, IrParse, ParseError, ParseResult};
 use karte_ir_derive::IrCodec;
 use nom::IResult;
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// 基本块标识符
@@ -210,13 +210,17 @@ pub enum GcRootKind {
     Custom { label: String },
 }
 
-/// 操作数的类型信息，用于 struct/enum 的值比较
+/// 操作数的类型信息，用于 struct/enum 值比较与浮点 IEEE-754 运算
 #[derive(Debug, Clone, PartialEq)]
 pub enum OperandType {
     /// 结构体类型：逐字段比较
     Struct { name: String, field_count: usize },
     /// 标签联合体类型（枚举）：先比较 tag，再比较 data
     TaggedUnion,
+    /// 64 位 IEEE-754 浮点数（f64）
+    Float64,
+    /// 32 位 IEEE-754 浮点数（f32）
+    Float32,
 }
 
 /// MIR语句 - 低级操作
@@ -756,6 +760,9 @@ pub struct MirProgram {
     pub function_symbols: HashMap<String, String>,
     #[ir_codec(skip)]
     pub external_function_symbols: HashMap<String, String>,
+    /// 带有显式泛型类型参数的函数名集合（供 MIR 单态化使用）
+    #[ir_codec(skip)]
+    pub generic_functions: HashSet<String>,
 }
 
 impl Default for MirProgram {
@@ -774,6 +781,7 @@ impl MirProgram {
             struct_types: HashMap::new(),
             function_symbols: HashMap::new(),
             external_function_symbols: HashMap::new(),
+            generic_functions: HashSet::new(),
         }
     }
 

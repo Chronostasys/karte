@@ -36,7 +36,7 @@ mod tests {
 
     #[test]
     fn test_tokenize_error() {
-        let input = "1 + @";
+        let input = "1 + $";
         let (tokens, diagnostics) = tokenize(input);
 
         assert!(diagnostics.has_errors());

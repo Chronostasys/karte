@@ -316,12 +316,14 @@ impl CallingConvention {
     #[cfg(target_arch = "aarch64")]
     pub fn standard() -> Self {
         let mut caller_saved = HashSet::new();
-        // x0-x9, x12-x18 是 caller-saved
+        // x0-x9, x12-x15 是 caller-saved
         // x10(vm_sp), x11(vm_fp) 作为 callee-saved，与 x86_64 的 R10/R11 一致
+        // x16/x17 是 JIT 内部 scratch (IP0/IP1)，x18 是 macOS/Apple Silicon 平台保留寄存器，
+        // 均不可参与寄存器分配或 caller-saved 集合
         for reg in 0..=9u8 {
             caller_saved.insert(reg);
         }
-        for reg in 12..=18u8 {
+        for reg in 12..=15u8 {
             caller_saved.insert(reg);
         }
 
@@ -361,7 +363,7 @@ impl CallingConvention {
                 temps.extend_from_slice(&[
                     REG_X8, REG_X9, REG_X12, REG_X13, REG_X14, REG_X15,
                 ]);
-                temps.extend_from_slice(&[REG_X16, REG_X17, REG_X18]);
+                // 排除 X16/X17 (JIT scratch) 与 X18 (Apple Silicon 平台保留寄存器)
                 for reg in 19..=28u8 {
                     temps.push(reg);
                 }
@@ -544,14 +546,15 @@ impl CallingConvention {
         // RISC-V: ra(27) 硬件返回地址，t0(8)/t1(9) 是 codegen 隐式临时寄存器
         //   riscv_compiler.rs 在返回、比较等操作中使用 Karte #8(t0) 作为临时寄存器
         //   （不在 LIR 中体现，但编译器隐式依赖）
-        // AArch64: X16(IP0) 和 X17(IP1) 被 codegen 用作临时寄存器
+        // AArch64: X16(IP0) 和 X17(IP1) 被 codegen 用作临时寄存器，
+        //   X18 是 Apple Silicon/macOS OS 保留的平台寄存器
         let extra_reserved: &[PhysicalRegister] =
             if self.argument_registers == vec![7u8, 6, 2, 1, 8, 9] {
                 &[4, 5] // x86_64 的 RSP, RBP
             } else if self.argument_registers == vec![0u8, 1, 2, 3, 4, 5, 6, 7] {
                 &[8, 9, 27] // RISC-V 的 t0, t1(隐式临时), ra
             } else {
-                &[16, 17] // AArch64 的 X16(IP0), X17(IP1)
+                &[16, 17, 18] // AArch64 的 X16(IP0), X17(IP1), X18(平台保留)
             };
 
         // 确定最大的寄存器编号：从 callee_saved + caller_saved + temp_registers 中取最大值
@@ -666,6 +669,33 @@ mod tests {
         assert!(!allocatable.contains(&cc.frame_pointer), "帧指针不应被分配");
         // R8/R9/R12 不再全局保留——EffectLoweringPass 在 regalloc 前运行，
         // 含 effect 操作的函数会自动占用这些寄存器
+
+        // aarch64 特有检查
+        #[cfg(target_arch = "aarch64")]
+        {
+            // X16/X17 是 JIT 内部 scratch 寄存器，X18 是 Apple Silicon/macOS 平台保留寄存器
+            for &(reg, name) in &[
+                (REG_X16, "X16 (JIT scratch)"),
+                (REG_X17, "X17 (JIT scratch)"),
+                (REG_X18, "X18 (platform reserved)"),
+            ] {
+                assert!(
+                    !allocatable.contains(&reg),
+                    "{} 不应在可分配寄存器中",
+                    name
+                );
+                assert!(
+                    !cc.temp_registers.contains(&reg),
+                    "{} 不应在 temp_registers 中",
+                    name
+                );
+                assert!(
+                    !cc.caller_saved.contains(&reg),
+                    "{} 不应在 caller_saved 中",
+                    name
+                );
+            }
+        }
 
         // x86_64 特有检查
         #[cfg(target_arch = "x86_64")]

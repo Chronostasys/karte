@@ -55,108 +55,115 @@ impl IndexInstructionTransformer {
             .push(IndexTransformOperation::Insert(index, new_instruction));
     }
 
-    /// 应用所有变换到函数，自动修正 index 偏移
+    /// 单趟 O(N + T) 应用所有变换到函数（使用 `Vec::with_capacity`，零循环内 `Vec::insert`/`Vec::remove`）
+    ///
+    /// 语义：
+    /// - 所有 `Insert(i, inst)` 按 FIFO 顺序插入在原始指令 `i` 之前（`i == len` 追加到末尾）
+    /// - `Remove(i)` 删除原始指令 `i`
+    /// - `Replace(i, inst)` 替换原始指令 `i`（同一索引多次替换时后者覆盖前者）
+    /// - 同步单趟重映射 `function.instruction_metadata`
     pub fn apply_to_function(&mut self, function: &mut LirFunction) -> (bool, usize, usize, usize) {
         if self.transforms.is_empty() {
             return (false, 0, 0, 0);
         }
 
-        info!(
-            "🔧 应用 {} 个 index-based 变换，原lir: \n{}",
+        let old_len = function.instructions.len();
+        debug!(
+            "🔧 单趟 O(N+T) 应用 {} 个 index-based 变换 (原指令数={})",
             self.transforms.len(),
-            function
+            old_len
         );
-        let mut modified = false;
-        let mut removed_count = 0;
-        let mut replaced_count = 0;
-        let mut inserted_count = 0;
 
-        for op in &self.transforms {
-            let mut idx = match op {
-                IndexTransformOperation::Remove(i) => *i,
-                IndexTransformOperation::Replace(i, _) => *i,
-                IndexTransformOperation::Insert(i, _) => *i,
-            };
+        let mut removed = vec![false; old_len];
+        let mut replacements: Vec<Option<Instruction>> = vec![None; old_len];
+        // inserts_before[i] 存放插入在原始位置 i 之前的指令（i == old_len 表示追加在末尾）
+        let mut inserts_before: Vec<Vec<Instruction>> = vec![Vec::new(); old_len + 1];
 
-            // 根据历史修正 index 偏移
-            for (hist_idx, hist_op) in &self.history {
-                if *hist_idx < idx {
-                    match hist_op {
-                        IndexTransformOperation::Remove(_) => {
-                            idx = idx.saturating_sub(1);
-                        }
-                        IndexTransformOperation::Insert(_, _) => {
-                            idx += 1;
-                        }
-                        _ => {}
-                    }
-                } else if *hist_idx == idx {
-                    // 插入在当前位置，后续操作要向后偏移
-                    if let IndexTransformOperation::Insert(_, _) = hist_op {
-                        idx += 1;
-                    }
-                }
-            }
+        let mut removed_count = 0usize;
+        let mut replaced_count = 0usize;
+        let mut inserted_count = 0usize;
 
-            debug!(
-                "🔧 应用变换: 原始index={:?}, 修正后index={}",
-                match op {
-                    IndexTransformOperation::Remove(i) => *i,
-                    IndexTransformOperation::Replace(i, _) => *i,
-                    IndexTransformOperation::Insert(i, _) => *i,
-                },
-                idx
-            );
-
+        for op in self.transforms.drain(..) {
             match op {
-                IndexTransformOperation::Remove(_) => {
-                    if idx < function.instructions.len() {
-                        debug!("🔧 删除指令 [{}]: {:?}", idx, function.instructions[idx]);
-                        function.instructions.remove(idx);
-
-                        // 🔧 同步更新 metadata 索引
-                        update_metadata_on_remove(&mut function.instruction_metadata, idx);
-
-                        modified = true;
+                IndexTransformOperation::Remove(i) => {
+                    if i < old_len && !removed[i] {
+                        removed[i] = true;
                         removed_count += 1;
                     }
                 }
-                IndexTransformOperation::Replace(_, new_instr) => {
-                    if idx < function.instructions.len() {
-                        debug!(
-                            "🔧 替换指令 [{}]: {} -> {}",
-                            idx, function.instructions[idx], new_instr
-                        );
-                        function.instructions[idx] = new_instr.clone();
-                        // Replace 不需要更新索引，metadata 保持在同一位置
-                        modified = true;
-                        replaced_count += 1;
+                IndexTransformOperation::Replace(i, new_instr) => {
+                    if i < old_len && !removed[i] {
+                        if replacements[i].is_none() {
+                            replaced_count += 1;
+                        }
+                        replacements[i] = Some(new_instr);
                     }
                 }
-                IndexTransformOperation::Insert(_, new_instr) => {
-                    if idx <= function.instructions.len() {
-                        debug!("🔧 插入指令 [{}]: {}", idx, new_instr);
-                        function.instructions.insert(idx, new_instr.clone());
-
-                        // 🔧 同步更新 metadata 索引
-                        update_metadata_on_insert(&mut function.instruction_metadata, idx);
-
-                        modified = true;
+                IndexTransformOperation::Insert(i, new_instr) => {
+                    if i <= old_len {
+                        inserts_before[i].push(new_instr);
                         inserted_count += 1;
                     }
                 }
             }
-
-            // 记录到历史
-            self.history.push((idx, op.clone()));
         }
 
-        self.transforms.clear();
-        info!(
-            "🔧 index-based 变换完成，修改: {} lir:\n{}",
-            modified, function
+        let modified = removed_count > 0 || replaced_count > 0 || inserted_count > 0;
+        if !modified {
+            return (false, 0, 0, 0);
+        }
+
+        let new_cap = old_len + inserted_count - removed_count;
+        let mut new_instructions = Vec::with_capacity(new_cap);
+        let old_instructions = std::mem::take(&mut function.instructions);
+        let has_metadata = !function.instruction_metadata.is_empty();
+        let mut old_metadata = if has_metadata {
+            std::mem::take(&mut function.instruction_metadata)
+        } else {
+            std::collections::HashMap::new()
+        };
+        let mut new_metadata = if has_metadata {
+            std::collections::HashMap::with_capacity(old_metadata.len())
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        for (i, orig_inst) in old_instructions.into_iter().enumerate() {
+            if !inserts_before[i].is_empty() {
+                new_instructions.extend(std::mem::take(&mut inserts_before[i]));
+            }
+            if !removed[i] {
+                let new_idx = new_instructions.len();
+                if let Some(repl) = replacements[i].take() {
+                    new_instructions.push(repl);
+                } else {
+                    new_instructions.push(orig_inst);
+                }
+                if has_metadata {
+                    if let Some(meta) = old_metadata.remove(&i) {
+                        new_metadata.insert(new_idx, meta);
+                    }
+                }
+            }
+        }
+
+        if !inserts_before[old_len].is_empty() {
+            new_instructions.extend(std::mem::take(&mut inserts_before[old_len]));
+        }
+
+        function.instructions = new_instructions;
+        if has_metadata {
+            function.instruction_metadata = new_metadata;
+        }
+
+        debug!(
+            "🔧 index-based 变换完成: -{} ~{} +{} (新指令数={})",
+            removed_count,
+            replaced_count,
+            inserted_count,
+            function.instructions.len()
         );
-        (modified, removed_count, replaced_count, inserted_count)
+        (true, removed_count, replaced_count, inserted_count)
     }
 
     /// 清空所有待处理的变换

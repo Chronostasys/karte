@@ -11,8 +11,6 @@ license.workspace = true
 # 使用默认特性，包括 conservative_stack_scan 和 llvm_stackmap
 immix = { path = "./immix" }
 
-# 类型系统和 HIR（用于逃逸分析集成）
-karte-hir = { path = "../karte-hir" }
 karte-common = { path = "../karte-common" }
 
 # 错误处理
@@ -26,7 +24,7 @@ log.workspace = true
 parking_lot = "0.12"
 
 [dev-dependencies]
-env_logger = "0.10"
+env_logger.workspace = true
 
 [lib]
 name = "karte_gc"

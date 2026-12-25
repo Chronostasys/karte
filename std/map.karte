@@ -1,0 +1,467 @@
+module std.map
+
+// Encapsulated auto-rehashing hash maps backed by a 32-byte GC header:
+//   hdr + 0:  buf pointer (cap * 24 bytes; each slot is [state, key, val])
+//   hdr + 8:  len (live occupied entries)
+//   hdr + 16: cap (slot count, >= 8)
+//   hdr + 24: tombstones (deleted slots; purged automatically on rehash)
+//
+// Slot state values: 0 = empty, 1 = occupied, 2 = tombstone.
+// Automatic 2x geometric growth & rehash triggers when:
+//   (len + tombstones + 1) * 10 >= cap * 7  (load factor >= 0.7)
+
+struct StrMap {
+    hdr: number,
+    _keep: Option<string>,
+}
+
+struct Map<V> {
+    hdr: number,
+    _marker: Option<V>,
+}
+
+struct IntMap<V> {
+    hdr: number,
+    _marker: Option<V>,
+}
+
+fn _map_str_hash(key: string) -> number {
+    let n = len(key);
+    let mut h = 5381;
+    let mut i = 0;
+    while i < n {
+        h = h * 33 + str_index(key, i);
+        i = i + 1;
+    }
+    h bitand 9223372036854775807
+}
+
+fn _map_int_hash(key: number) -> number {
+    let mut x = key;
+    x = (x bitxor (x shr 16)) * 73244475;
+    x = (x bitxor (x shr 16)) * 73244475;
+    x = x bitxor (x shr 16);
+    x bitand 9223372036854775807
+}
+
+fn _map_alloc_table(cap: number) -> number {
+    let buf = gc_alloc(cap * 24);
+    let mut i = 0;
+    while i < cap {
+        let slot = buf + i * 24;
+        mem_store64(slot, 0);
+        mem_store64(slot + 8, 0);
+        mem_store64(slot + 16, 0);
+        i = i + 1;
+    }
+    buf
+}
+
+fn _map_new_hdr(cap: number) -> number {
+    let actual_cap = if cap < 8 { 8 } else { cap };
+    let hdr = gc_alloc(32);
+    let buf = _map_alloc_table(actual_cap);
+    mem_store64(hdr, buf);
+    mem_store64(hdr + 8, 0);
+    mem_store64(hdr + 16, actual_cap);
+    mem_store64(hdr + 24, 0);
+    hdr
+}
+
+fn _str_rehash(hdr: number, new_cap: number) -> () {
+    let old_buf = mem_load64(hdr);
+    let old_cap = mem_load64(hdr + 16);
+    let new_buf = _map_alloc_table(new_cap);
+    let mut i = 0;
+    while i < old_cap {
+        let old_slot = old_buf + i * 24;
+        if mem_load64(old_slot) == 1 {
+            let k_raw = mem_load64(old_slot + 8);
+            let v_raw = mem_load64(old_slot + 16);
+            let k: string = unsafe_cast(k_raw);
+            let h = _map_str_hash(k) % new_cap;
+            let mut j = 0;
+            while j < new_cap {
+                let idx = (h + j) % new_cap;
+                let dst = new_buf + idx * 24;
+                if mem_load64(dst) == 0 {
+                    mem_store64(dst, 1);
+                    mem_store64(dst + 8, k_raw);
+                    mem_store64(dst + 16, v_raw);
+                    break;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    mem_store64(hdr, new_buf);
+    mem_store64(hdr + 16, new_cap);
+    mem_store64(hdr + 24, 0);
+}
+
+fn _str_insert_raw(hdr: number, key: string, val_raw: number) -> () {
+    let cur_len = mem_load64(hdr + 8);
+    let cur_cap = mem_load64(hdr + 16);
+    let cur_tomb = mem_load64(hdr + 24);
+    if (cur_len + cur_tomb + 1) * 10 >= cur_cap * 7 {
+        let next_cap = if (cur_len + 1) * 2 >= cur_cap { cur_cap * 2 } else { cur_cap };
+        _str_rehash(hdr, next_cap);
+    }
+
+    let buf = mem_load64(hdr);
+    let cap = mem_load64(hdr + 16);
+    let h = _map_str_hash(key) % cap;
+    let mut first_tomb = 0 - 1;
+    let mut i = 0;
+    while i < cap {
+        let idx = (h + i) % cap;
+        let slot = buf + idx * 24;
+        let used = mem_load64(slot);
+        if used == 0 {
+            let target = if first_tomb >= 0 {
+                mem_store64(hdr + 24, mem_load64(hdr + 24) - 1);
+                buf + first_tomb * 24
+            } else {
+                slot
+            };
+            mem_store64(target, 1);
+            mem_store64(target + 8, unsafe_cast(key));
+            mem_store64(target + 16, val_raw);
+            mem_store64(hdr + 8, mem_load64(hdr + 8) + 1);
+            return ();
+        }
+        if used == 2 {
+            if first_tomb < 0 {
+                first_tomb = idx;
+            }
+        } else {
+            let k: string = unsafe_cast(mem_load64(slot + 8));
+            if str_equal(k, key) != 0 {
+                mem_store64(slot + 16, val_raw);
+                return ();
+            }
+        }
+        i = i + 1;
+    }
+
+    if first_tomb >= 0 {
+        let target = buf + first_tomb * 24;
+        mem_store64(target, 1);
+        mem_store64(target + 8, unsafe_cast(key));
+        mem_store64(target + 16, val_raw);
+        mem_store64(hdr + 8, mem_load64(hdr + 8) + 1);
+        mem_store64(hdr + 24, mem_load64(hdr + 24) - 1);
+    }
+}
+
+fn _str_find_slot(hdr: number, key: string) -> number {
+    let buf = mem_load64(hdr);
+    let cap = mem_load64(hdr + 16);
+    if cap <= 0 {
+        return 0;
+    }
+    let h = _map_str_hash(key) % cap;
+    let mut i = 0;
+    while i < cap {
+        let idx = (h + i) % cap;
+        let slot = buf + idx * 24;
+        let used = mem_load64(slot);
+        if used == 0 {
+            return 0;
+        }
+        if used == 1 {
+            let k: string = unsafe_cast(mem_load64(slot + 8));
+            if str_equal(k, key) != 0 {
+                return slot;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn _str_remove_raw(hdr: number, key: string) -> bool {
+    let slot = _str_find_slot(hdr, key);
+    if slot == 0 {
+        return false;
+    }
+    mem_store64(slot, 2);
+    mem_store64(slot + 8, 0);
+    mem_store64(slot + 16, 0);
+    mem_store64(hdr + 8, mem_load64(hdr + 8) - 1);
+    mem_store64(hdr + 24, mem_load64(hdr + 24) + 1);
+    true
+}
+
+fn _map_clear_hdr(hdr: number) -> () {
+    let cap = mem_load64(hdr + 16);
+    let buf = _map_alloc_table(cap);
+    mem_store64(hdr, buf);
+    mem_store64(hdr + 8, 0);
+    mem_store64(hdr + 24, 0);
+}
+
+// ============================================================================
+// Public API: StrMap (string -> string)
+// ============================================================================
+
+fn strmap_with_capacity(cap: number) -> StrMap {
+    StrMap { hdr: _map_new_hdr(cap), _keep: None }
+}
+
+fn strmap_new() -> StrMap {
+    strmap_with_capacity(8)
+}
+
+fn strmap_insert(m: StrMap, key: string, val: string) -> () {
+    _str_insert_raw(m.hdr, key, unsafe_cast(val));
+}
+
+fn strmap_get(m: StrMap, key: string) -> Option<string> {
+    let slot = _str_find_slot(m.hdr, key);
+    if slot == 0 {
+        None
+    } else {
+        Some(unsafe_cast(mem_load64(slot + 16)))
+    }
+}
+
+fn strmap_contains(m: StrMap, key: string) -> bool {
+    _str_find_slot(m.hdr, key) != 0
+}
+
+fn strmap_remove(m: StrMap, key: string) -> bool {
+    _str_remove_raw(m.hdr, key)
+}
+
+fn strmap_len(m: StrMap) -> number {
+    mem_load64(m.hdr + 8)
+}
+
+fn strmap_cap(m: StrMap) -> number {
+    mem_load64(m.hdr + 16)
+}
+
+fn strmap_is_empty(m: StrMap) -> bool {
+    mem_load64(m.hdr + 8) == 0
+}
+
+fn strmap_clear(m: StrMap) -> () {
+    _map_clear_hdr(m.hdr);
+}
+
+// ============================================================================
+// Public API: Generic Map<V> (string -> V)
+// ============================================================================
+
+fn map_with_capacity<V>(cap: number) -> Map<V> {
+    Map { hdr: _map_new_hdr(cap), _marker: None }
+}
+
+fn map_new<V>() -> Map<V> {
+    map_with_capacity(8)
+}
+
+fn map_insert<V>(m: Map<V>, key: string, val: V) -> () {
+    _str_insert_raw(m.hdr, key, unsafe_cast(val));
+}
+
+fn map_get<V>(m: Map<V>, key: string) -> Option<V> {
+    let slot = _str_find_slot(m.hdr, key);
+    if slot == 0 {
+        None
+    } else {
+        Some(unsafe_cast(mem_load64(slot + 16)))
+    }
+}
+
+fn map_contains<V>(m: Map<V>, key: string) -> bool {
+    _str_find_slot(m.hdr, key) != 0
+}
+
+fn map_remove<V>(m: Map<V>, key: string) -> bool {
+    _str_remove_raw(m.hdr, key)
+}
+
+fn map_len<V>(m: Map<V>) -> number {
+    mem_load64(m.hdr + 8)
+}
+
+fn map_cap<V>(m: Map<V>) -> number {
+    mem_load64(m.hdr + 16)
+}
+
+fn map_is_empty<V>(m: Map<V>) -> bool {
+    mem_load64(m.hdr + 8) == 0
+}
+
+fn map_clear<V>(m: Map<V>) -> () {
+    _map_clear_hdr(m.hdr);
+}
+
+// ============================================================================
+// Public API: Generic IntMap<V> (number -> V)
+// ============================================================================
+
+fn _int_rehash(hdr: number, new_cap: number) -> () {
+    let old_buf = mem_load64(hdr);
+    let old_cap = mem_load64(hdr + 16);
+    let new_buf = _map_alloc_table(new_cap);
+    let mut i = 0;
+    while i < old_cap {
+        let old_slot = old_buf + i * 24;
+        if mem_load64(old_slot) == 1 {
+            let k = mem_load64(old_slot + 8);
+            let v_raw = mem_load64(old_slot + 16);
+            let h = _map_int_hash(k) % new_cap;
+            let mut j = 0;
+            while j < new_cap {
+                let idx = (h + j) % new_cap;
+                let dst = new_buf + idx * 24;
+                if mem_load64(dst) == 0 {
+                    mem_store64(dst, 1);
+                    mem_store64(dst + 8, k);
+                    mem_store64(dst + 16, v_raw);
+                    break;
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    mem_store64(hdr, new_buf);
+    mem_store64(hdr + 16, new_cap);
+    mem_store64(hdr + 24, 0);
+}
+
+fn _int_insert_raw(hdr: number, key: number, val_raw: number) -> () {
+    let cur_len = mem_load64(hdr + 8);
+    let cur_cap = mem_load64(hdr + 16);
+    let cur_tomb = mem_load64(hdr + 24);
+    if (cur_len + cur_tomb + 1) * 10 >= cur_cap * 7 {
+        let next_cap = if (cur_len + 1) * 2 >= cur_cap { cur_cap * 2 } else { cur_cap };
+        _int_rehash(hdr, next_cap);
+    }
+
+    let buf = mem_load64(hdr);
+    let cap = mem_load64(hdr + 16);
+    let h = _map_int_hash(key) % cap;
+    let mut first_tomb = 0 - 1;
+    let mut i = 0;
+    while i < cap {
+        let idx = (h + i) % cap;
+        let slot = buf + idx * 24;
+        let used = mem_load64(slot);
+        if used == 0 {
+            let target = if first_tomb >= 0 {
+                mem_store64(hdr + 24, mem_load64(hdr + 24) - 1);
+                buf + first_tomb * 24
+            } else {
+                slot
+            };
+            mem_store64(target, 1);
+            mem_store64(target + 8, key);
+            mem_store64(target + 16, val_raw);
+            mem_store64(hdr + 8, mem_load64(hdr + 8) + 1);
+            return ();
+        }
+        if used == 2 {
+            if first_tomb < 0 {
+                first_tomb = idx;
+            }
+        } else {
+            if mem_load64(slot + 8) == key {
+                mem_store64(slot + 16, val_raw);
+                return ();
+            }
+        }
+        i = i + 1;
+    }
+
+    if first_tomb >= 0 {
+        let target = buf + first_tomb * 24;
+        mem_store64(target, 1);
+        mem_store64(target + 8, key);
+        mem_store64(target + 16, val_raw);
+        mem_store64(hdr + 8, mem_load64(hdr + 8) + 1);
+        mem_store64(hdr + 24, mem_load64(hdr + 24) - 1);
+    }
+}
+
+fn _int_find_slot(hdr: number, key: number) -> number {
+    let buf = mem_load64(hdr);
+    let cap = mem_load64(hdr + 16);
+    if cap <= 0 {
+        return 0;
+    }
+    let h = _map_int_hash(key) % cap;
+    let mut i = 0;
+    while i < cap {
+        let idx = (h + i) % cap;
+        let slot = buf + idx * 24;
+        let used = mem_load64(slot);
+        if used == 0 {
+            return 0;
+        }
+        if used == 1 && mem_load64(slot + 8) == key {
+            return slot;
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn intmap_with_capacity<V>(cap: number) -> IntMap<V> {
+    IntMap { hdr: _map_new_hdr(cap), _marker: None }
+}
+
+fn intmap_new<V>() -> IntMap<V> {
+    intmap_with_capacity(8)
+}
+
+fn intmap_insert<V>(m: IntMap<V>, key: number, val: V) -> () {
+    _int_insert_raw(m.hdr, key, unsafe_cast(val));
+}
+
+fn intmap_get<V>(m: IntMap<V>, key: number) -> Option<V> {
+    let slot = _int_find_slot(m.hdr, key);
+    if slot == 0 {
+        None
+    } else {
+        Some(unsafe_cast(mem_load64(slot + 16)))
+    }
+}
+
+fn intmap_contains<V>(m: IntMap<V>, key: number) -> bool {
+    _int_find_slot(m.hdr, key) != 0
+}
+
+fn intmap_remove<V>(m: IntMap<V>, key: number) -> bool {
+    let slot = _int_find_slot(m.hdr, key);
+    if slot == 0 {
+        return false;
+    }
+    mem_store64(slot, 2);
+    mem_store64(slot + 8, 0);
+    mem_store64(slot + 16, 0);
+    mem_store64(m.hdr + 8, mem_load64(m.hdr + 8) - 1);
+    mem_store64(m.hdr + 24, mem_load64(m.hdr + 24) + 1);
+    true
+}
+
+fn intmap_len<V>(m: IntMap<V>) -> number {
+    mem_load64(m.hdr + 8)
+}
+
+fn intmap_cap<V>(m: IntMap<V>) -> number {
+    mem_load64(m.hdr + 16)
+}
+
+fn intmap_is_empty<V>(m: IntMap<V>) -> bool {
+    mem_load64(m.hdr + 8) == 0
+}
+
+fn intmap_clear<V>(m: IntMap<V>) -> () {
+    _map_clear_hdr(m.hdr);
+}

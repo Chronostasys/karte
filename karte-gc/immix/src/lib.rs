@@ -348,21 +348,101 @@ pub fn gc_remove_root(root: *mut u8) {
 
 /// 注册自定义栈扫描器到当前线程的 Collector
 /// 这允许用户提供自定义的栈扫描逻辑，例如扫描虚拟栈
+/// 返回唯一的扫描器句柄 ID，用于后续注销
 pub fn register_custom_stack_scanner(
     scanner: collector::CustomStackScanner,
     stack_start: *const u8,
     stack_end: *const u8,
-) {
+) -> u64 {
     SPACE.with(|gc| unsafe {
         if let Some(gc) = gc.get().as_mut() {
-            gc.register_custom_stack_scanner(scanner, stack_start, stack_end);
+            gc.register_custom_stack_scanner(scanner, stack_start, stack_end)
+        } else {
+            0
         }
-    });
+    })
+}
+
+/// 从当前线程的 Collector 注销自定义栈扫描器
+/// 使用 `try_with` 以确保在线程销毁阶段的 `Drop` 中调用也不会 panic
+pub fn unregister_custom_stack_scanner(id: u64) -> bool {
+    SPACE
+        .try_with(|gc| unsafe {
+            if let Some(gc) = gc.get().as_mut() {
+                gc.unregister_custom_stack_scanner(id)
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// 动态更新当前线程 Collector 中指定自定义栈扫描器的扫描范围
+pub fn update_custom_stack_scanner_range(
+    id: u64,
+    stack_start: *const u8,
+    stack_end: *const u8,
+) -> bool {
+    SPACE
+        .try_with(|gc| unsafe {
+            if let Some(gc) = gc.get().as_mut() {
+                gc.update_custom_stack_scanner_range(id, stack_start, stack_end)
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// 获取当前线程 Collector 中已注册的自定义栈扫描器数量
+pub fn custom_stack_scanner_count() -> usize {
+    SPACE
+        .try_with(|gc| unsafe {
+            gc.get()
+                .as_ref()
+                .map(|gc| gc.custom_stack_scanner_count())
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
 }
 
 #[inline(always)]
 pub fn gc_is_auto_collect_enabled() -> bool {
     GC_AUTOCOLLECT_ENABLE
+}
+
+/// 返回当前线程 `ThreadLocalAllocator::curr_block` 槽位地址（`*mut *mut Block`）。
+///
+/// 布局不变量（均由 `#[repr(C)]` 与编译期断言保证）：
+/// - `*(slot)` 为 `*mut Block`（可能为 null，表示需走慢路径）
+/// - `Block` offset 0 = `cursor: *mut u8`
+/// - `Block` offset 8 = `hole_end: *mut u8`
+/// - `ImmixObject` 头部 8 字节（小端）：byte0=0, byte1=obj_type, bytes2..4=total_size(u16), bytes4..8=addr_low(u32)
+pub fn fast_alloc_curr_block_slot() -> *mut *mut Block {
+    const _: () = {
+        assert!(std::mem::offset_of!(Block, cursor) == 0);
+        assert!(std::mem::offset_of!(Block, hole_end) == 8);
+        assert!(std::mem::size_of::<ImmixObject>() == 8);
+    };
+    SPACE.with(|gc| unsafe { gc.get().as_ref().unwrap().curr_block_slot_ptr() })
+}
+
+/// 快速无锁判断指针是否落在 Immix 主堆或大对象堆地址范围内（用于保守栈扫描过滤伪根）
+#[inline(always)]
+pub fn is_in_immix_heap(ptr: *mut u8) -> bool {
+    if (ptr as usize) < 0x1000 {
+        return false;
+    }
+    unsafe {
+        let ga = &*GLOBAL_ALLOCATOR.0;
+        ga.in_heap_range(ptr) || ga.in_big_heap(ptr)
+    }
+}
+
+/// 返回全局累计 GC 周期数
+#[inline(always)]
+pub fn gc_cycle_count() -> u64 {
+    GC_CYCLE_COUNT.load(Ordering::Relaxed)
 }
 
 pub fn no_gc_thread() {

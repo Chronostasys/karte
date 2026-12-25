@@ -5,7 +5,7 @@ use log::trace;
 use std::ptr;
 
 // GC 相关导入
-use karte_gc::{gc_alloc, gc_alloc_no_collect, gc_safepoint, ObjectType};
+use karte_gc::{gc_alloc, gc_safepoint, ObjectType};
 
 #[no_mangle]
 pub extern "C" fn karte_jit_runtime_alloc(size: u64) -> u64 {
@@ -37,7 +37,7 @@ pub extern "C" fn karte_jit_runtime_alloc_aligned(size: u64, alignment: u64) -> 
         } else {
             // 清零内存
             ptr.write_bytes(0, size as usize);
-            log::info!(
+            log::trace!(
                 "karte_jit_runtime_alloc_aligned: allocated {} bytes at {:p}, type={:?}",
                 size,
                 ptr,
@@ -250,9 +250,21 @@ pub extern "C" fn karte_jit_runtime_string_char_at(str_ptr: u64, index: u64) -> 
         if str_ptr == 0 {
             return 0;
         }
+        let len = *(str_ptr as *const i64);
+        let idx = index as i64;
+        if len <= 0 || idx < 0 || (idx as usize) >= (len as usize) {
+            // 越界或负索引安全返回空字符串，防止 OOB 读取
+            let new_ptr = gc_alloc(16, ObjectType::Atomic);
+            if new_ptr.is_null() {
+                return 0;
+            }
+            std::ptr::write_bytes(new_ptr, 0, 16);
+            return new_ptr as u64;
+        }
+
         // 先从源字符串读取目标字节（在 gc_alloc 之前）
         let data_ptr = (str_ptr as *const u8).add(8); // 跳过 8 字节 header
-        let byte_val = *data_ptr.add(index as usize);
+        let byte_val = *data_ptr.add(idx as usize);
 
         // 分配新字符串对象：16 字节（8字节 header + 8字节对齐数据区）
         let new_ptr = gc_alloc(16, ObjectType::Atomic);
@@ -637,7 +649,7 @@ pub extern "C" fn karte_jit_runtime_panic() {
 pub extern "C" fn karte_jit_runtime_raw_syscall6(
     sysno: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
 ) -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
         let ret: u64;
         unsafe {
@@ -657,14 +669,14 @@ pub extern "C" fn karte_jit_runtime_raw_syscall6(
         }
         ret
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     {
         let ret: u64;
         unsafe {
             core::arch::asm!(
                 "svc #0",
-                inlateout("x8") sysno => ret,
-                in("x0") a1,
+                in("x8") sysno,
+                inlateout("x0") a1 => ret,
                 in("x1") a2,
                 in("x2") a3,
                 in("x3") a4,
@@ -675,9 +687,184 @@ pub extern "C" fn karte_jit_runtime_raw_syscall6(
         }
         ret
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", target_os = "linux"),
+    )))]
     {
         let _ = (sysno, a1, a2, a3, a4, a5, a6);
-        0
+        (-1i64) as u64
     }
+}
+
+// ==================== 零分配 0-arg 枚举单例表（Wave 10） ====================
+
+/// 16 字节对齐的不可变 0 参数 Tagged Union 单例 `[tag, 0]`。
+///
+/// 位于静态只读数据段（Immix 堆外，GC 安全忽略），使 `None` 等零参枚举变体零堆分配。
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct ZeroArgEnumSingleton(pub [i64; 2]);
+
+const fn make_zero_arg_singletons() -> [ZeroArgEnumSingleton; 256] {
+    let mut table = [ZeroArgEnumSingleton([0, 0]); 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i] = ZeroArgEnumSingleton([i as i64, 0]);
+        i += 1;
+    }
+    table
+}
+
+/// 静态不可变 0-arg Tagged Union 单例表（覆盖 `tag in 0..256`）
+pub static ZERO_ARG_ENUM_SINGLETONS: [ZeroArgEnumSingleton; 256] = make_zero_arg_singletons();
+
+/// 查询 `tag` 对应的不可变 0-arg 单例地址（用于 JIT 零分配 `return None` 等场景）
+#[inline]
+pub fn zero_arg_singleton_ptr(tag: i64) -> Option<usize> {
+    if (0..256).contains(&tag) {
+        Some(&ZERO_ARG_ENUM_SINGLETONS[tag as usize] as *const ZeroArgEnumSingleton as usize)
+    } else {
+        None
+    }
+}
+
+// ==================== One-shot Fiber / Continuation FFI ====================
+// 供 JIT / AOT 代码调用的一次性 Fiber 运行时接口。
+
+/// 创建一条新的 One-shot Fiber。
+///
+/// - `entry_fn`: `extern "C" fn(arg: i64) -> i64` 函数指针
+/// - `arg`: 传递给 `entry_fn` 的参数（例如闭包环境指针）
+/// - `stack_size`: 可用栈大小（0 表示默认 64KB）
+/// 返回不透明 continuation 句柄（失败或参数非法返回 0）。
+#[no_mangle]
+pub extern "C" fn karte_rt_fiber_create(entry_fn: u64, arg: u64, stack_size: u64) -> u64 {
+    if entry_fn == 0 {
+        return 0;
+    }
+    let func: crate::fiber::FiberEntryFn = unsafe { std::mem::transmute(entry_fn as usize) };
+    let size = if stack_size == 0 {
+        None
+    } else {
+        Some(stack_size as usize)
+    };
+    match crate::fiber::OneShotContinuation::new_extern(func, arg as i64, size) {
+        Ok(cont) => Box::into_raw(cont) as u64,
+        Err(err) => {
+            log::error!("karte_rt_fiber_create failed: {}", err);
+            0
+        }
+    }
+}
+
+/// 首次进入一条新建的 Fiber 执行。
+///
+/// 返回值：
+/// - `0` (`FIBER_STATUS_COMPLETED`): 执行完成，可通过 `karte_rt_fiber_result` 读取返回值
+/// - `1` (`FIBER_STATUS_SUSPENDED`): 触发了挂起，可通过 `karte_rt_fiber_suspend_tag`/`payload` 读取信息
+/// - `-1` (`FIBER_STATUS_ERROR`): 句柄无效或状态错误
+#[no_mangle]
+pub extern "C" fn karte_rt_fiber_enter(handle: u64) -> i64 {
+    if handle == 0 {
+        return crate::fiber::FIBER_STATUS_ERROR;
+    }
+    let cont = unsafe { &mut *(handle as *mut crate::fiber::OneShotContinuation) };
+    match cont.enter() {
+        Ok(crate::fiber::FiberStep::Completed(_)) => crate::fiber::FIBER_STATUS_COMPLETED,
+        Ok(crate::fiber::FiberStep::Suspended { .. }) => crate::fiber::FIBER_STATUS_SUSPENDED,
+        Err(err) => {
+            log::error!("karte_rt_fiber_enter failed: {}", err);
+            crate::fiber::FIBER_STATUS_ERROR
+        }
+    }
+}
+
+/// 在当前活跃 Fiber 内部挂起（对应 `perform`），切回外层 handler；
+/// 待 handler 调用 `karte_rt_fiber_resume(handle, resume_val)` 后返回 `resume_val`。
+#[no_mangle]
+pub extern "C" fn karte_rt_fiber_suspend(tag: i64, payload: i64) -> i64 {
+    match crate::fiber::suspend_current(tag, payload) {
+        Ok(resume_val) => resume_val,
+        Err(err) => {
+            eprintln!("runtime error: karte_rt_fiber_suspend failed: {}", err);
+            std::process::abort();
+        }
+    }
+}
+
+/// 一次性恢复已挂起的 Fiber，传入 `resume_val`。
+///
+/// 严格执行 One-shot 语义：若对已消费/完成/中止的 continuation 再次调用 `resume`，
+/// 打印明确错误信息并立即中止进程，避免未定义行为。
+#[no_mangle]
+pub extern "C" fn karte_rt_fiber_resume(handle: u64, resume_val: i64) -> i64 {
+    if handle == 0 {
+        eprintln!("runtime error: karte_rt_fiber_resume called with null handle");
+        std::process::abort();
+    }
+    let cont = unsafe { &mut *(handle as *mut crate::fiber::OneShotContinuation) };
+    match cont.resume(resume_val) {
+        Ok(crate::fiber::FiberStep::Completed(_)) => crate::fiber::FIBER_STATUS_COMPLETED,
+        Ok(crate::fiber::FiberStep::Suspended { .. }) => crate::fiber::FIBER_STATUS_SUSPENDED,
+        Err(crate::fiber::FiberError::AlreadyResumed) => {
+            eprintln!("runtime error: one-shot continuation already resumed or consumed");
+            std::process::abort();
+        }
+        Err(err) => {
+            eprintln!("runtime error: karte_rt_fiber_resume failed: {}", err);
+            std::process::abort();
+        }
+    }
+}
+
+/// 0-shot 中止 Fiber：执行已注册的 `defer` 清理回调，注销 GC 扫描器并归还栈到 `FiberPool`。
+#[no_mangle]
+pub extern "C" fn karte_rt_fiber_abort(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    let cont = unsafe { &mut *(handle as *mut crate::fiber::OneShotContinuation) };
+    cont.abort();
+}
+
+/// 销毁并释放 continuation 句柄（若尚未完成/中止，自动先执行 abort 清理）。
+#[no_mangle]
+pub extern "C" fn karte_rt_fiber_destroy(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    unsafe {
+        let _ = Box::from_raw(handle as *mut crate::fiber::OneShotContinuation);
+    }
+}
+
+/// 读取已完成 Fiber 的返回值
+#[no_mangle]
+pub extern "C" fn karte_rt_fiber_result(handle: u64) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    let cont = unsafe { &*(handle as *const crate::fiber::OneShotContinuation) };
+    cont.result()
+}
+
+/// 读取已挂起 Fiber 的 effect tag
+#[no_mangle]
+pub extern "C" fn karte_rt_fiber_suspend_tag(handle: u64) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    let cont = unsafe { &*(handle as *const crate::fiber::OneShotContinuation) };
+    cont.suspend_tag()
+}
+
+/// 读取已挂起 Fiber 的 effect payload
+#[no_mangle]
+pub extern "C" fn karte_rt_fiber_suspend_payload(handle: u64) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    let cont = unsafe { &*(handle as *const crate::fiber::OneShotContinuation) };
+    cont.suspend_payload()
 }

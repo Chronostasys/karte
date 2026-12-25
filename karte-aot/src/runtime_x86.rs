@@ -56,26 +56,79 @@ const GC_HEADER_SIZE: u64 = 8;
 /// GC 触发阈值（每次分配后检查，超过此数触发 GC）
 const GC_THRESHOLD: u64 = 256;
 
+/// 运行时可变全局变量在 .data 段中的偏移布局
+pub const G_BUMP_PTR: usize = 0;
+pub const G_HEAP_START: usize = 8;
+pub const G_HEAP_LIMIT: usize = 16;
+pub const G_VSTACK_BOTTOM: usize = 24;
+pub const G_VSTACK_TOP: usize = 32;
+pub const G_ALLOC_COUNT: usize = 40;
+pub const G_GC_THRESHOLD: usize = 48;
+pub const GLOBALS_SIZE: usize = 56;
+
+/// 默认代码段 / 数据段基址 (严格 W^X 分离)
+pub const DEFAULT_CODE_BASE: u64 = 0x400000;
+pub const DEFAULT_DATA_BASE: u64 = 0x800000;
+
 /// x86_64 运行时
 #[derive(Debug, Clone)]
 pub struct X86Runtime {
     pub code: Vec<u8>,
+    /// 可写数据段 (.data)，存放所有可变运行时全局变量 (严格 W^X，与可执行代码段分离)
+    pub data: Vec<u8>,
+    pub code_base: u64,
+    pub data_base: u64,
     pub functions: Vec<RuntimeFunction>,
     /// _start 中 call main 的 rel32 修补偏移
     pub call_main_rel32_offset: usize,
+    /// RIP-relative 全局变量访问修补列表: (指令起始偏移, 全局变量在 .data 中的偏移)
+    global_patches: Vec<(usize, usize)>,
 }
 
 impl X86Runtime {
     pub fn new() -> Self {
+        Self::with_bases(DEFAULT_CODE_BASE, DEFAULT_DATA_BASE)
+    }
+
+    pub fn with_bases(code_base: u64, data_base: u64) -> Self {
         Self {
             code: Vec::new(),
+            data: vec![0u8; GLOBALS_SIZE],
+            code_base,
+            data_base,
             functions: Vec::new(),
             call_main_rel32_offset: 0,
+            global_patches: Vec::new(),
         }
     }
 
     pub fn find_offset(&self, name: &str) -> Option<usize> {
         self.functions.iter().find(|f| f.name == name).map(|f| f.offset)
+    }
+
+    /// 查找运行时全局变量在可写 `.data` 段中的虚拟地址
+    pub fn find_global_addr(&self, name: &str) -> Option<u64> {
+        let offset = match name {
+            "__bump_ptr" => G_BUMP_PTR,
+            "__heap_start" => G_HEAP_START,
+            "__heap_limit" => G_HEAP_LIMIT,
+            "__vstack_bottom" => G_VSTACK_BOTTOM,
+            "__vstack_top" => G_VSTACK_TOP,
+            "__alloc_count" => G_ALLOC_COUNT,
+            "__gc_threshold" => G_GC_THRESHOLD,
+            _ => return None,
+        };
+        Some(self.data_base + offset as u64)
+    }
+
+    /// 修补所有指向 `.data` 全局变量的 RIP-relative 访存指令
+    fn patch_globals(&mut self) {
+        for &(instr_pos, global_offset) in &self.global_patches {
+            let rip_after = self.code_base + (instr_pos + 7) as u64;
+            let target_vaddr = self.data_base + global_offset as u64;
+            let disp = (target_vaddr as i64 - rip_after as i64) as i32;
+            self.code[instr_pos + 3..instr_pos + 7].copy_from_slice(&disp.to_le_bytes());
+        }
     }
 
     /// 按需生成运行时代码。只 emit needed_intrinsics 中指定的函数。
@@ -115,6 +168,7 @@ impl X86Runtime {
         if needed("karte_jit_runtime_print_number") { self.emit_print_number(); }
         if needed("karte_jit_runtime_print_bool") { self.emit_print_bool(); }
 
+        self.patch_globals();
         self.patch_internal_calls();
     }
 
@@ -482,13 +536,6 @@ impl X86Runtime {
     //   Byte 2-3: padding
     //   Byte 4-7: total_size (含头部，16 字节对齐)
 
-    fn globals_offset(&self) -> Option<usize> {
-        self.functions.iter().find(|f| f.name == "__bump_ptr").map(|f| f.offset)
-    }
-    fn heap_limit_offset(&self) -> Option<usize> {
-        self.functions.iter().find(|f| f.name == "__heap_limit").map(|f| f.offset)
-    }
-
     // ================ 运行时函数生成 ================
 
     /// _start — 程序入口
@@ -522,12 +569,14 @@ impl X86Runtime {
         self.pop(11); self.pop(10); // 恢复 vm_sp/vm_fp
 
         // 存储全局变量 (占位, 修补 RIP-relative)
-        // bump_ptr = heap_base (mmap 返回值)
-        let bump_store = self.code.len();
-        self.mov_rip_store(0, 0);
-        // heap_start = heap_base (在 RAX 被覆盖之前先存)
+        // heap_start = heap_base (mmap 返回值，在 RAX 被覆盖之前先存)
         let heap_start_store = self.code.len();
         self.mov_rip_store(0, 0);
+        // bump_ptr = heap_base + 32 (16 字节对齐，跳过 [heap_base..heap_base+24] 的 inline header)
+        self.mov_rr(1, 0);
+        self.add_ri8(1, 32);
+        let bump_store = self.code.len();
+        self.mov_rip_store(1, 0);
         // heap_limit = heap_base + 4MB
         self.mov_rr(1, 0); self.mov_ri(0, 4*1024*1024); self.add_rr(1, 0);
         let limit_store = self.code.len();
@@ -760,47 +809,15 @@ impl X86Runtime {
         // exit_group(0)
         self.xor_rr(7, 7); self.mov_ri(0, 231); self.syscall();
 
-        // ---- 全局数据 ----
-        while self.code.len() % 8 != 0 { self.nop(); }
-        let g = self.code.len();
-        self.u64(0);                    // bump_ptr
-        self.u64(0);                    // heap_start
-        self.u64(0);                    // heap_limit
-        self.u64(0);                    // vstack_bottom
-        self.u64(0);                    // vstack_top
-        self.u64(0);                    // alloc_count
-        self.u64(0);                    // gc_threshold
-
-        self.functions.push(RuntimeFunction { name: "__bump_ptr".into(), offset: g, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__heap_start".into(), offset: g+8, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__heap_limit".into(), offset: g+16, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__vstack_bottom".into(), offset: g+24, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__vstack_top".into(), offset: g+32, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__alloc_count".into(), offset: g+40, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__gc_threshold".into(), offset: g+48, size: 8 });
-
-        // 修补所有 RIP-relative store
-        fn patch_rip_store(code: &mut Vec<u8>, store_pos: usize, target: usize) {
-            let rip_after = (store_pos + 7) as i32;
-            let disp = target as i32 - rip_after;
-            code[store_pos+3..store_pos+7].copy_from_slice(&disp.to_le_bytes());
-        }
-        patch_rip_store(&mut self.code, bump_store, g);
-        patch_rip_store(&mut self.code, heap_start_store, g+8);
-        patch_rip_store(&mut self.code, limit_store, g+16);
-        patch_rip_store(&mut self.code, vstack_bottom_store, g+24);
-        patch_rip_store(&mut self.code, vstack_top_store, g+32);
-        patch_rip_store(&mut self.code, alloc_count_store, g+40);
-        patch_rip_store(&mut self.code, threshold_store, g+48);
-
-        // 修补 heap inline header 初始化中的 heap_base load
-        fn patch_rip_load(code: &mut Vec<u8>, load_pos: usize, target: usize) {
-            let rip_after = (load_pos + 7) as i32;
-            let disp = target as i32 - rip_after;
-            code[load_pos+3..load_pos+7].copy_from_slice(&disp.to_le_bytes());
-        }
-        let g_heap_start = g + 8;
-        patch_rip_load(&mut self.code, heap_base_load, g_heap_start);
+        // ---- 全局数据位于独立的 RW .data 段，记录所有 RIP-relative 修补项 ----
+        self.global_patches.push((bump_store, G_BUMP_PTR));
+        self.global_patches.push((heap_start_store, G_HEAP_START));
+        self.global_patches.push((limit_store, G_HEAP_LIMIT));
+        self.global_patches.push((vstack_bottom_store, G_VSTACK_BOTTOM));
+        self.global_patches.push((vstack_top_store, G_VSTACK_TOP));
+        self.global_patches.push((alloc_count_store, G_ALLOC_COUNT));
+        self.global_patches.push((threshold_store, G_GC_THRESHOLD));
+        self.global_patches.push((heap_base_load, G_HEAP_START));
 
         // ---- 修补 i64→ASCII 输出的跳转标签 ----
         fn patch_jmp(code: &mut Vec<u8>, jmp_pos: usize, target: usize) {
@@ -893,16 +910,10 @@ impl X86Runtime {
         self.pop(3); self.pop(5);
         self.ret();
 
-        // ---- 修补 RIP-relative 地址 ----
-        let g = self.globals_offset().unwrap();
-        let hl = self.heap_limit_offset().unwrap();
-
-        let rip = (bump_load + 7) as i32;
-        self.code[bump_load+3..bump_load+7].copy_from_slice(&(g as i32 - rip).to_le_bytes());
-        let rip = (limit_load + 7) as i32;
-        self.code[limit_load+3..limit_load+7].copy_from_slice(&(hl as i32 - rip).to_le_bytes());
-        let rip = (bump_update + 7) as i32;
-        self.code[bump_update+3..bump_update+7].copy_from_slice(&(g as i32 - rip).to_le_bytes());
+        // ---- 记录 RIP-relative 全局修补（指向 RW .data 段）----
+        self.global_patches.push((bump_load, G_BUMP_PTR));
+        self.global_patches.push((limit_load, G_HEAP_LIMIT));
+        self.global_patches.push((bump_update, G_BUMP_PTR));
         let ja_rel = (oom_pos - (ja_pos + 6)) as i32;
         self.code[ja_pos+2..ja_pos+6].copy_from_slice(&ja_rel.to_le_bytes());
 
@@ -949,13 +960,10 @@ impl X86Runtime {
         unimplemented!("AOT 不使用手写 GC，已迁移到 std/gc.karte");
     }
     /// __karte_gc_safepoint(vm_sp) — 检查是否需要 GC
+    #[allow(dead_code)]
     fn emit_gc_safepoint(&mut self) {
         self.fn_start(runtime_names::GC_SAFEPOINT);
         self.push(5); self.push(3);
-
-        let g = self.globals_offset().unwrap();
-        let ac = self.functions.iter().find(|f| f.name == "__alloc_count").unwrap().offset;
-        let gt = self.functions.iter().find(|f| f.name == "__gc_threshold").unwrap().offset;
 
         // 加载 alloc_count
         let ac_load = self.code.len();
@@ -986,14 +994,11 @@ impl X86Runtime {
         self.ret();
 
         // ---- 修补 ----
-        let rip = (ac_load + 7) as i32;
-        self.code[ac_load+3..ac_load+7].copy_from_slice(&(ac as i32 - rip).to_le_bytes());
-        let rip = (gt_load + 7) as i32;
-        self.code[gt_load+3..gt_load+7].copy_from_slice(&(gt as i32 - rip).to_le_bytes());
+        self.global_patches.push((ac_load, G_ALLOC_COUNT));
+        self.global_patches.push((gt_load, G_GC_THRESHOLD));
         let no_gc_rel = (no_gc_label - (no_gc + 6)) as i32;
         self.code[no_gc+2..no_gc+6].copy_from_slice(&no_gc_rel.to_le_bytes());
-        let rip = (ac_reset + 7) as i32;
-        self.code[ac_reset+3..ac_reset+7].copy_from_slice(&(ac as i32 - rip).to_le_bytes());
+        self.global_patches.push((ac_reset, G_ALLOC_COUNT));
 
         // gc_collect call — 记录以便后续修补
         self.functions.push(RuntimeFunction {
@@ -2997,5 +3002,36 @@ impl X86Runtime {
             let rel = (target - rip_after) as i32;
             self.code[rel32_pos..rel32_pos+4].copy_from_slice(&rel.to_le_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_start_initializes_bump_ptr_past_inline_header() {
+        let mut rt = X86Runtime::new();
+        rt.generate_with(&std::collections::HashSet::new());
+
+        // 在 emit_start 生成的机器码中验证:
+        // mov rcx, rax (48 89 C1); add rcx, 32 (48 83 C1 20); mov [rip + disp32], rcx (48 89 0D ...)
+        // 且 disp32 指向 RW .data 段中的 __bump_ptr 全局槽位
+        let bump_addr = rt.find_global_addr("__bump_ptr").expect("__bump_ptr missing");
+        assert_eq!(bump_addr, rt.data_base + G_BUMP_PTR as u64);
+        assert_eq!(rt.data.len(), GLOBALS_SIZE);
+        let pattern: [u8; 10] = [0x48, 0x89, 0xC1, 0x48, 0x83, 0xC1, 0x20, 0x48, 0x89, 0x0D];
+        let pos = rt
+            .code
+            .windows(pattern.len())
+            .position(|w| w == pattern)
+            .expect("expected `mov rcx, rax; add rcx, 32; mov [rip+disp], rcx` in _start");
+        let mov_rip_pos = pos + 7;
+        let disp = i32::from_le_bytes(rt.code[mov_rip_pos + 3..mov_rip_pos + 7].try_into().unwrap());
+        let target_vaddr = (rt.code_base + (mov_rip_pos + 7) as u64) as i64 + disp as i64;
+        assert_eq!(
+            target_vaddr as u64, bump_addr,
+            "__bump_ptr store must target __bump_ptr global slot in RW .data segment after adding 32-byte header offset"
+        );
     }
 }

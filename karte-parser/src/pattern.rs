@@ -2,13 +2,12 @@
 //!
 //! 本模块包含解析Karte模式匹配语法的功能，支持以下模式：
 //! - 通配符模式（`_`）
-//! - 数字字面量模式
-//! - 布尔字面量模式（`true`、`false`）
-//! - 变量模式
-//! - 构造器模式（如 `Some(x)`）
-//! - 限定构造器模式（如 `Option::Some(x)`）
-//!
-//! 模式在match表达式中使用，进行模式匹配和解构。
+//! - 整数 / 字符 / 范围模式（`42`、`-5`、`'a'`、`1..=5`、`0..10`、`'a'..='z'`）
+//! - 浮点 / 字符串 / 布尔字面量模式（`3.14`、`-0.5`、`"ok"`、`true`、`false`）
+//! - 元组与单元模式（`(a, b)`、`(0, Some(x))`、`()`）
+//! - 变量与 `@` 绑定模式（`x`、`x @ Some(v)`、`n @ 1..=10`）
+//! - 构造器与限定构造器模式（`Some(x)`、`Option::Some(x)`）
+//! - 结构体解构与 `..` 省略剩余字段模式（`Point { x, y }`、`Point { x, .. }`）
 
 use crate::types::ParseError;
 use crate::Parser;
@@ -16,88 +15,21 @@ use karte_diagnostics::Span;
 use karte_lexer::Token;
 
 impl<'a> Parser<'a> {
-    /// 解析模式
-    ///
-    /// 支持的模式类型：
-    /// - `_`: 通配符，匹配任何值
-    /// - `42`: 数字字面量
-    /// - `true`/`false`: 布尔字面量
-    /// - `x`: 变量绑定
-    /// - `Some(x)`: 构造器模式
-    /// - `Option::Some(x)`: 限定构造器模式
-    pub(crate) fn parse_pattern(&mut self) -> Result<karte_hir::Pattern, ParseError> {
+    /// 解析整数/字符边界字面量（用于 `Pattern::Number` 与 `Pattern::Range`）
+    fn parse_pattern_int_bound(&mut self) -> Result<(i64, Span), ParseError> {
         if let Some(token) = self.peek() {
             match &token.token {
-                Token::Underscore => {
-                    let span = token.span;
-                    self.advance();
-                    Ok(karte_hir::Pattern::Wildcard { span })
-                }
                 Token::Number(value) => {
                     let value = *value;
                     let span = token.span;
                     self.advance();
-                    Ok(karte_hir::Pattern::Number { value, span })
+                    Ok((value, span))
                 }
                 Token::CharLiteral(value) => {
                     let value = *value;
                     let span = token.span;
                     self.advance();
-                    Ok(karte_hir::Pattern::Number { value, span })
-                }
-                Token::Identifier(name) => {
-                    let name = name.clone();
-                    let span = token.span;
-                    self.advance();
-
-                    if name == "true" {
-                        Ok(karte_hir::Pattern::Boolean { value: true, span })
-                    } else if name == "false" {
-                        Ok(karte_hir::Pattern::Boolean { value: false, span })
-                    } else {
-                        // 检查是否为限定构造器模式 TypeName::Constructor
-                        if let Some(next_token) = self.peek() {
-                            if matches!(next_token.token, Token::DoubleColon) {
-                                self.parse_qualified_constructor_pattern(name, span)
-                            } else if matches!(next_token.token, Token::LeftParen) {
-                                self.parse_constructor_pattern(name, span)
-                            } else if matches!(next_token.token, Token::LeftBrace) {
-                                // 大写字母开头 + { → 结构体解构模式
-                                if name.chars().next().map_or(false, |c| c.is_uppercase()) {
-                                    self.parse_struct_pattern(name, span)
-                                } else {
-                                    Err(ParseError::UnexpectedToken {
-                                        expected: "identifier".to_string(),
-                                        found: next_token.token.clone(),
-                                        span: next_token.span,
-                                    })
-                                }
-                            } else {
-                                // 大写字母开头的标识符视为零参数构造器模式
-                                // （枚举变体如 Red、Green、Blue），小写字母开头视为变量绑定
-                                if name.chars().next().map_or(false, |c| c.is_uppercase()) {
-                                    Ok(karte_hir::Pattern::Constructor {
-                                        name,
-                                        args: vec![],
-                                        span,
-                                    })
-                                } else {
-                                    Ok(karte_hir::Pattern::Variable { name, span })
-                                }
-                            }
-                        } else {
-                            // 大写字母开头的标识符视为零参数构造器模式
-                            if name.chars().next().map_or(false, |c| c.is_uppercase()) {
-                                Ok(karte_hir::Pattern::Constructor {
-                                    name,
-                                    args: vec![],
-                                    span,
-                                })
-                            } else {
-                                Ok(karte_hir::Pattern::Variable { name, span })
-                            }
-                        }
-                    }
+                    Ok((value, span))
                 }
                 Token::Minus => {
                     let minus_span = token.span;
@@ -107,15 +39,8 @@ impl<'a> Parser<'a> {
                             let value = *value;
                             let end_span = next_token.span;
                             self.advance();
-                            // 处理 i64::MIN 的特殊情况：lexer 将 9223372036854775808 解析为 i64::MIN
-                            // 此时 value 已经是负值，不应再取反
-                            let neg_value = if value == i64::MIN {
-                                value
-                            } else {
-                                -value
-                            };
-                            let span = Span::new(minus_span.start, end_span.end);
-                            Ok(karte_hir::Pattern::Number { value: neg_value, span })
+                            let neg_value = if value == i64::MIN { value } else { -value };
+                            Ok((neg_value, Span::new(minus_span.start, end_span.end)))
                         } else {
                             Err(ParseError::UnexpectedToken {
                                 expected: "number after '-'".to_string(),
@@ -130,6 +55,169 @@ impl<'a> Parser<'a> {
                     }
                 }
                 _ => Err(ParseError::UnexpectedToken {
+                    expected: "integer or char bound".to_string(),
+                    found: token.token.clone(),
+                    span: token.span,
+                }),
+            }
+        } else {
+            Err(ParseError::UnexpectedEof {
+                expected: "integer or char bound".to_string(),
+            })
+        }
+    }
+
+    /// 尝试将刚解析出的整数/字符字面量升级为范围模式 `start..=end` / `start..end`
+    fn finish_int_or_range_pattern(
+        &mut self,
+        start_val: i64,
+        start_span: Span,
+    ) -> Result<karte_hir::Pattern, ParseError> {
+        if let Some(next) = self.peek() {
+            if matches!(next.token, Token::DotDotEqual | Token::DoubleDot) {
+                let inclusive = matches!(next.token, Token::DotDotEqual);
+                self.advance(); // consume '..=' or '..'
+                let (end_val, end_span) = self.parse_pattern_int_bound()?;
+                return Ok(karte_hir::Pattern::Range {
+                    start: start_val,
+                    end: end_val,
+                    inclusive,
+                    span: Span::new(start_span.start, end_span.end),
+                });
+            }
+        }
+        Ok(karte_hir::Pattern::Number {
+            value: start_val,
+            span: start_span,
+        })
+    }
+
+    /// 解析模式
+    pub(crate) fn parse_pattern(&mut self) -> Result<karte_hir::Pattern, ParseError> {
+        if let Some(token) = self.peek() {
+            match &token.token {
+                Token::Underscore => {
+                    let span = token.span;
+                    self.advance();
+                    Ok(karte_hir::Pattern::Wildcard { span })
+                }
+                Token::Number(value) => {
+                    let value = *value;
+                    let span = token.span;
+                    self.advance();
+                    self.finish_int_or_range_pattern(value, span)
+                }
+                Token::CharLiteral(value) => {
+                    let value = *value;
+                    let span = token.span;
+                    self.advance();
+                    self.finish_int_or_range_pattern(value, span)
+                }
+                Token::FloatLiteral(bits) => {
+                    let value = f64::from_bits(*bits as u64);
+                    let span = token.span;
+                    self.advance();
+                    Ok(karte_hir::Pattern::Float { value, span })
+                }
+                Token::StringLiteral(value) => {
+                    let value = value.clone();
+                    let span = token.span;
+                    self.advance();
+                    Ok(karte_hir::Pattern::String { value, span })
+                }
+                Token::LeftParen => self.parse_tuple_or_grouped_pattern(),
+                Token::Identifier(name) => {
+                    let name = name.clone();
+                    let span = token.span;
+                    self.advance();
+
+                    if name == "true" {
+                        Ok(karte_hir::Pattern::Boolean { value: true, span })
+                    } else if name == "false" {
+                        Ok(karte_hir::Pattern::Boolean { value: false, span })
+                    } else if let Some(next_token) = self.peek() {
+                        if matches!(next_token.token, Token::At) {
+                            // 绑定模式: `x @ Some(v)`, `n @ 1..=10`
+                            self.advance(); // consume '@'
+                            let inner = self.parse_pattern()?;
+                            let full_span = Span::new(span.start, inner.span().end);
+                            Ok(karte_hir::Pattern::Binding {
+                                name,
+                                pattern: Box::new(inner),
+                                span: full_span,
+                            })
+                        } else if matches!(next_token.token, Token::DoubleColon) {
+                            self.parse_qualified_constructor_pattern(name, span)
+                        } else if matches!(next_token.token, Token::LeftParen) {
+                            self.parse_constructor_pattern(name, span)
+                        } else if matches!(next_token.token, Token::LeftBrace) {
+                            // 大写字母开头 + { → 结构体解构模式
+                            if name.chars().next().map_or(false, |c| c.is_uppercase()) {
+                                self.parse_struct_pattern(name, span)
+                            } else {
+                                Err(ParseError::UnexpectedToken {
+                                    expected: "identifier".to_string(),
+                                    found: next_token.token.clone(),
+                                    span: next_token.span,
+                                })
+                            }
+                        } else {
+                            // 大写字母开头的标识符视为零参数构造器模式
+                            // （枚举变体如 Red、Green、Blue），小写字母开头视为变量绑定
+                            if name.chars().next().map_or(false, |c| c.is_uppercase()) {
+                                Ok(karte_hir::Pattern::Constructor {
+                                    name,
+                                    args: vec![],
+                                    span,
+                                })
+                            } else {
+                                Ok(karte_hir::Pattern::Variable { name, span })
+                            }
+                        }
+                    } else if name.chars().next().map_or(false, |c| c.is_uppercase()) {
+                        Ok(karte_hir::Pattern::Constructor {
+                            name,
+                            args: vec![],
+                            span,
+                        })
+                    } else {
+                        Ok(karte_hir::Pattern::Variable { name, span })
+                    }
+                }
+                Token::Minus => {
+                    let minus_span = token.span;
+                    self.advance();
+                    if let Some(next_token) = self.peek() {
+                        match &next_token.token {
+                            Token::Number(value) => {
+                                let value = *value;
+                                let end_span = next_token.span;
+                                self.advance();
+                                // 处理 i64::MIN 的特殊情况：lexer 将 9223372036854775808 解析为 i64::MIN
+                                let neg_value = if value == i64::MIN { value } else { -value };
+                                let span = Span::new(minus_span.start, end_span.end);
+                                self.finish_int_or_range_pattern(neg_value, span)
+                            }
+                            Token::FloatLiteral(bits) => {
+                                let value = -f64::from_bits(*bits as u64);
+                                let end_span = next_token.span;
+                                self.advance();
+                                let span = Span::new(minus_span.start, end_span.end);
+                                Ok(karte_hir::Pattern::Float { value, span })
+                            }
+                            _ => Err(ParseError::UnexpectedToken {
+                                expected: "number or float after '-'".to_string(),
+                                found: next_token.token.clone(),
+                                span: next_token.span,
+                            }),
+                        }
+                    } else {
+                        Err(ParseError::UnexpectedEof {
+                            expected: "number or float after '-'".to_string(),
+                        })
+                    }
+                }
+                _ => Err(ParseError::UnexpectedToken {
                     expected: "模式".to_string(),
                     found: token.token.clone(),
                     span: token.span,
@@ -138,6 +226,75 @@ impl<'a> Parser<'a> {
         } else {
             Err(ParseError::UnexpectedEof {
                 expected: "模式".to_string(),
+            })
+        }
+    }
+
+    /// 解析元组模式 `(a, b)` / `(p,)` / `()` 或括号分组模式 `(p)`
+    fn parse_tuple_or_grouped_pattern(&mut self) -> Result<karte_hir::Pattern, ParseError> {
+        let start_span = self.peek().unwrap().span;
+        self.advance(); // consume '('
+
+        // 空元组 / 单元模式 `()`
+        if let Some(tok) = self.peek() {
+            if matches!(tok.token, Token::RightParen) {
+                let end_span = tok.span;
+                self.advance();
+                return Ok(karte_hir::Pattern::Tuple {
+                    elements: vec![],
+                    span: Span::new(start_span.start, end_span.end),
+                });
+            }
+        } else {
+            return Err(ParseError::UnexpectedEof {
+                expected: "pattern or ')'".to_string(),
+            });
+        }
+
+        let first = self.parse_pattern()?;
+
+        // 无逗号则为括号分组模式 `(p)`
+        if let Some(tok) = self.peek() {
+            if matches!(tok.token, Token::RightParen) {
+                self.advance();
+                return Ok(first);
+            }
+        }
+
+        // 有逗号则为元组模式 `(p1, p2, ...)` 或单元素元组 `(p1,)`
+        let mut elements = vec![first];
+        while let Some(tok) = self.peek() {
+            if matches!(tok.token, Token::Comma) {
+                self.advance(); // consume ','
+                if let Some(after) = self.peek() {
+                    if matches!(after.token, Token::RightParen) {
+                        break; // 允许尾随逗号
+                    }
+                }
+                elements.push(self.parse_pattern()?);
+            } else {
+                break;
+            }
+        }
+
+        if let Some(close_tok) = self.peek() {
+            if matches!(close_tok.token, Token::RightParen) {
+                let end_span = close_tok.span;
+                self.advance();
+                Ok(karte_hir::Pattern::Tuple {
+                    elements,
+                    span: Span::new(start_span.start, end_span.end),
+                })
+            } else {
+                Err(ParseError::UnexpectedToken {
+                    expected: "',' or ')'".to_string(),
+                    found: close_tok.token.clone(),
+                    span: close_tok.span,
+                })
+            }
+        } else {
+            Err(ParseError::UnexpectedEof {
+                expected: "')'".to_string(),
             })
         }
     }
@@ -168,6 +325,11 @@ impl<'a> Parser<'a> {
                                 while let Some(next) = self.peek() {
                                     if matches!(next.token, Token::Comma) {
                                         self.advance();
+                                        if let Some(after) = self.peek() {
+                                            if matches!(after.token, Token::RightParen) {
+                                                break;
+                                            }
+                                        }
                                         args.push(self.parse_pattern()?);
                                     } else {
                                         break;
@@ -251,6 +413,11 @@ impl<'a> Parser<'a> {
                 while let Some(next) = self.peek() {
                     if matches!(next.token, Token::Comma) {
                         self.advance();
+                        if let Some(after) = self.peek() {
+                            if matches!(after.token, Token::RightParen) {
+                                break;
+                            }
+                        }
                         args.push(self.parse_pattern()?);
                     } else {
                         break;
@@ -287,7 +454,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// 解析结构体解构模式（如 `Point { x, y }` 或 `Point { x: a, y: 0 }`）
+    /// 解析结构体解构模式（如 `Point { x, y }`、`Point { x: a, y: 0 }`、`Point { x, .. }`）
     pub(crate) fn parse_struct_pattern(
         &mut self,
         name: String,
@@ -311,6 +478,7 @@ impl<'a> Parser<'a> {
         }
 
         let mut fields = Vec::new();
+        let mut rest = false;
         loop {
             // 检查是否到达 }
             if let Some(token) = self.peek() {
@@ -321,8 +489,43 @@ impl<'a> Parser<'a> {
                     return Ok(karte_hir::Pattern::Struct {
                         name,
                         fields,
+                        rest,
                         span,
                     });
+                }
+                // 结构体剩余省略语法 `..`（如 `Point { x, .. }` 或 `Point { .. }`）
+                if matches!(token.token, Token::DoubleDot) {
+                    self.advance(); // consume '..'
+                    rest = true;
+                    // 允许 `..` 后可选的尾随逗号
+                    if let Some(after) = self.peek() {
+                        if matches!(after.token, Token::Comma) {
+                            self.advance();
+                        }
+                    }
+                    if let Some(close_tok) = self.peek() {
+                        if matches!(close_tok.token, Token::RightBrace) {
+                            let end_span = close_tok.span;
+                            self.advance();
+                            let span = Span::new(start_span.start, end_span.end);
+                            return Ok(karte_hir::Pattern::Struct {
+                                name,
+                                fields,
+                                rest,
+                                span,
+                            });
+                        } else {
+                            return Err(ParseError::UnexpectedToken {
+                                expected: "'}' after '..'".to_string(),
+                                found: close_tok.token.clone(),
+                                span: close_tok.span,
+                            });
+                        }
+                    } else {
+                        return Err(ParseError::UnexpectedEof {
+                            expected: "'}' after '..'".to_string(),
+                        });
+                    }
                 }
             } else {
                 return Err(ParseError::UnexpectedEof {
@@ -337,7 +540,7 @@ impl<'a> Parser<'a> {
                     let field_span = token.span;
                     self.advance();
 
-                    // 检查后面是否是 : （字段重命名或字面量模式）
+                    // 检查后面是否是 : （字段重命名或嵌套模式）
                     if let Some(next) = self.peek() {
                         if matches!(next.token, Token::Colon) {
                             self.advance(); // consume :
@@ -366,7 +569,7 @@ impl<'a> Parser<'a> {
                     }
                 } else {
                     return Err(ParseError::UnexpectedToken {
-                        expected: "field name".to_string(),
+                        expected: "field name or '..'".to_string(),
                         found: token.token.clone(),
                         span: token.span,
                     });
@@ -381,10 +584,8 @@ impl<'a> Parser<'a> {
             if let Some(token) = self.peek() {
                 if matches!(token.token, Token::Comma) {
                     self.advance(); // consume ,
-                    // 尾随逗号后可以是 }
                     continue;
                 }
-                // 不是逗号也没关系，可能是 }
             }
         }
     }

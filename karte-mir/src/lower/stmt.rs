@@ -93,8 +93,17 @@ pub(crate) fn lower_statement(
             let temp = ctx.new_temp();
             super::expr::lower_expression(ctx, expr, &temp)?;
         }
-        karte_hir::Statement::TypeDef { .. } => {
-            // 类型定义在编译期处理，MIR中无需体现
+        karte_hir::Statement::TypeDef { name, variants, .. } => {
+            // 记录变体名 -> 枚举类型名映射，确保 match 中限定/非限定构造器模式均能准确命中标签
+            for variant in variants {
+                let entry = ctx
+                    .variant_to_enums
+                    .entry(variant.name.clone())
+                    .or_default();
+                if !entry.iter().any(|e| e == name) {
+                    entry.push(name.clone());
+                }
+            }
         }
         karte_hir::Statement::StructDef { name, fields, .. } => {
             // 收集结构体定义信息，传递给MIR
@@ -122,21 +131,30 @@ pub(crate) fn lower_statement(
         }
         karte_hir::Statement::FunctionDef {
             name,
+            type_params,
             params,
             body,
             return_type,
             is_pub: _,
             span,
+            ..
         } => {
             // 如果有返回类型注解，直接使用结构化类型
             if let Some(return_type) = return_type {
                 ctx.register_function_return_type(name.clone(), return_type.clone());
             }
 
+            // 标记带显式泛型类型参数的函数供 MIR 单态化使用
+            if !type_params.is_empty() {
+                ctx.program.generic_functions.insert(name.clone());
+            }
+
             // 保存当前上下文状态
             let old_function_name = ctx.current_function_name.clone();
             let old_block = ctx.current_block;
             let old_scopes = ctx.clone_scopes();
+            let old_temp_types = std::mem::take(&mut ctx.temp_types);
+            let old_temp_value_map = std::mem::take(&mut ctx.temp_value_map);
 
             // 提取参数名和类型
             let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
@@ -146,6 +164,9 @@ pub(crate) fn lower_statement(
                 .collect();
 
             ctx.start_function(name.clone(), param_names, param_types);
+            if let Some(ret_ty) = return_type {
+                ctx.current_function_mut().return_type = Some(ret_ty.clone());
+            }
 
             // Lower 函数体
             match lower_expression_to_temp(ctx, body) {
@@ -178,6 +199,11 @@ pub(crate) fn lower_statement(
             ctx.current_function_name = old_function_name;
             ctx.current_block = old_block;
             ctx.restore_scopes(old_scopes);
+            ctx.temp_types = old_temp_types;
+            ctx.temp_value_map = old_temp_value_map;
+        }
+        karte_hir::Statement::EffectDef { .. } => {
+            // 效应声明在 HIR 类型检查阶段处理；Wave 3 接入完整运行时降级
         }
     }
     Ok(())

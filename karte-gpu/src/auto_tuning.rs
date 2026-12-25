@@ -89,15 +89,34 @@ impl AutoTuner {
             let mut new_prog = GirProgram::new();
             for kernel in &prog.kernels {
                 let mut new_kernel = kernel.clone();
-                // 更新 block_dim 以匹配 tile大小
-                let threads = tile.0 * tile.1; // tile_m * tile_n 个线程
+                // 更新 block_dim 以匹配 tile 大小（上限 1024 线程/块）
+                let threads = (tile.0 * tile.1).clamp(1, 1024);
                 new_kernel.block_dim = (threads, 1, 1);
-                // 更新 TileLoad/TileMatmul 中的 tile 大小
+
+                // 先扫描 TileMatmul 区分 A (m×k), B (k×n), C (m×n) 角色
+                let mut a_tiles = std::collections::HashSet::new();
+                let mut b_tiles = std::collections::HashSet::new();
+                for instr in &new_kernel.instructions {
+                    if let GirInstruction::TileMatmul { a, b, .. } = instr {
+                        a_tiles.insert(*a);
+                        b_tiles.insert(*b);
+                    }
+                }
+
+                // 更新 TileLoad/TileStore/TileZeros/TileMatmul 中的 tile 大小
                 for instr in &mut new_kernel.instructions {
                     match instr {
-                        GirInstruction::TileLoad { tile_rows, tile_cols, .. } => {
-                            *tile_rows = tile.0;
-                            *tile_cols = tile.1;
+                        GirInstruction::TileLoad { dst, tile_rows, tile_cols, .. } => {
+                            if a_tiles.contains(dst) {
+                                *tile_rows = tile.0;
+                                *tile_cols = tile.2;
+                            } else if b_tiles.contains(dst) {
+                                *tile_rows = tile.2;
+                                *tile_cols = tile.1;
+                            } else {
+                                *tile_rows = tile.0;
+                                *tile_cols = tile.1;
+                            }
                         }
                         GirInstruction::TileStore { tile_rows, tile_cols, .. } => {
                             *tile_rows = tile.0;
@@ -195,8 +214,14 @@ impl CompilePipeline {
 
         let mut results = Vec::new();
         for (tile_config, variant_prog) in &variants {
-            // 展开每个变体
-            let expanded = self.tile_expander.expand_program(variant_prog);
+            // 使用当前候选 TileConfig 展开每个变体
+            let cfg = crate::tile_expansion::TileConfig {
+                tile_rows: tile_config.0,
+                tile_cols: tile_config.1,
+                tile_k: tile_config.2,
+            };
+            let variant_expander = crate::tile_expansion::TileExpander::new(cfg);
+            let expanded = variant_expander.expand_program(variant_prog);
 
             // 基准测试
             let time = benchmark(&expanded);

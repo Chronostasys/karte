@@ -17,7 +17,8 @@
 //! ## 执行时机
 //! 必须在寄存器分配之前运行，确保生命周期分析的正确性。
 
-use super::{AnalysisManager, AnalysisPass, FunctionPass, PassResult};
+use super::instruction_info;
+use super::{AnalysisManager, FunctionPass, PassResult};
 use crate::pass::analysis::ControlFlowGraph;
 use crate::{Instruction, LabelId, LirFunction, Operand};
 use log::{debug, info};
@@ -67,8 +68,7 @@ impl BlockLayoutPass {
                 if let Some(label) = succ_node.label {
                     // 检查这个标签是否只被前驱块的跳转引用
                     let pred_node = cfg.get_node_by_id(pred_id);
-                    if let Some(pred_node) = pred_node {
-                        let (_, pred_end) = pred_node.instruction_range;
+                    if let Some(_pred_node) = pred_node {
                         // 计算有多少个跳转指令引用这个标签
                         let ref_count = self.count_label_references(function, label);
                         // 如果只有一个引用（就是前驱块的跳转），可以移除
@@ -88,7 +88,6 @@ impl BlockLayoutPass {
 
         // 6. 按新顺序提取指令，同时执行合并
         let mut new_instructions = Vec::new();
-        let mut label_remapping = HashMap::new();
         let mut processed_blocks = HashSet::new();
 
         for &block_id in &new_order {
@@ -155,11 +154,6 @@ impl BlockLayoutPass {
                         }
                     }
 
-                    // 记录Label映射（旧物理位置 -> 新物理位置）
-                    if let Instruction::Label { id, .. } = inst {
-                        label_remapping.insert(*id, new_instructions.len());
-                    }
-
                     new_instructions.push(inst.clone());
                 }
             }
@@ -202,7 +196,8 @@ impl BlockLayoutPass {
                 | Instruction::JumpLess { target, .. }
                 | Instruction::JumpLessEqual { target, .. }
                 | Instruction::JumpGreater { target, .. }
-                | Instruction::JumpGreaterEqual { target, .. } => {
+                | Instruction::JumpGreaterEqual { target, .. }
+                | Instruction::FloatBranch { target, .. } => {
                     labels.insert(*target);
                 }
                 // 函数调用
@@ -236,50 +231,9 @@ impl BlockLayoutPass {
         }
     }
 
-    /// 获取指令中所有的操作数
+    /// 获取指令中所有的操作数（委托至权威的 `instruction_info`）
     fn get_instruction_operands<'a>(&self, inst: &'a Instruction) -> Vec<&'a Operand> {
-        let mut operands = Vec::new();
-        match inst {
-            Instruction::Move { src, .. } => {
-                operands.push(src);
-            }
-            Instruction::Add { src1, src2, .. }
-            | Instruction::Sub { src1, src2, .. }
-            | Instruction::Mul { src1, src2, .. }
-            | Instruction::Div { src1, src2, .. }
-            | Instruction::Mod { src1, src2, .. }
-            | Instruction::Compare { src1, src2, .. }
-            | Instruction::CompareSet { src1, src2, .. } => {
-                operands.push(src1);
-                operands.push(src2);
-            }
-            Instruction::Store64 { src, .. } => {
-                operands.push(src);
-            }
-            Instruction::EffectPushHandler { tag, .. } => {
-                operands.push(tag);
-            }
-            Instruction::EffectPerform { tag, payload, .. } => {
-                operands.push(tag);
-                operands.push(payload);
-            }
-            Instruction::EffectResume { value, .. } => {
-                operands.push(value);
-            }
-            Instruction::Phi { incoming, .. } => {
-                for (_, op) in incoming {
-                    operands.push(op);
-                }
-            }
-            Instruction::Call { arg_operands, .. }
-            | Instruction::CallIndirect { arg_operands, .. } => {
-                for op in arg_operands {
-                    operands.push(op);
-                }
-            }
-            _ => {}
-        }
-        operands
+        instruction_info::instruction_operands(inst)
     }
 
     /// 计算一个标签被引用的次数（包括所有类型的引用）
@@ -306,7 +260,8 @@ impl BlockLayoutPass {
                     | Instruction::JumpLess { target, .. }
                     | Instruction::JumpLessEqual { target, .. }
                     | Instruction::JumpGreater { target, .. }
-                    | Instruction::JumpGreaterEqual { target, .. } => *target == label,
+                    | Instruction::JumpGreaterEqual { target, .. }
+                    | Instruction::FloatBranch { target, .. } => *target == label,
                     // 函数调用
                     Instruction::Call { target, .. } => *target == label,
                     // 效应处理器
@@ -651,6 +606,7 @@ impl FunctionPass for BlockLayoutPass {
 mod tests {
     use super::*;
     use crate::pass::analysis::ControlFlowAnalysis;
+    use crate::pass::AnalysisPass;
     use crate::{Operand, Register};
     use karte_diagnostics::Span;
 

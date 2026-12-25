@@ -1,0 +1,33 @@
+[[modules]]
+id = "vec3"
+path = "src/vec3.karte"
+
+[[modules]]
+id = "ray"
+path = "src/ray.karte"
+deps = ["vec3"]
+
+[[modules]]
+id = "effects"
+path = "src/effects.karte"
+deps = ["vec3"]
+
+[[modules]]
+id = "material"
+path = "src/material.karte"
+deps = ["vec3", "ray", "effects"]
+
+[[modules]]
+id = "hittable"
+path = "src/hittable.karte"
+deps = ["vec3", "ray"]
+
+[[modules]]
+id = "camera"
+path = "src/camera.karte"
+deps = ["vec3", "ray", "effects"]
+
+[[modules]]
+id = "main"
+path = "src/main.karte"
+deps = ["vec3", "ray", "effects", "material", "hittable", "camera"]

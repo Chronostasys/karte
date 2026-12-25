@@ -1,0 +1,72 @@
+module camera
+
+// Configurable Perspective Camera with Defocus Blur & Effect-Driven Anti-Aliasing
+
+import vec3::{Vec3, vec_add, vec_sub, vec_scale, vec_cross, vec_unit, vec_x, vec_y, tan_f64, degrees_to_radians}
+import ray::{Ray, make_ray}
+import effects::{random_in_unit_disk}
+
+effect Rng {
+    fn next_f64() -> f64
+}
+
+struct Camera {
+    origin: Vec3,
+    lower_left_corner: Vec3,
+    horizontal: Vec3,
+    vertical: Vec3,
+    u: Vec3,
+    v: Vec3,
+    lens_radius: f64,
+}
+
+fn camera_new(
+    lookfrom: Vec3,
+    lookat: Vec3,
+    vup: Vec3,
+    vfov: f64,
+    aspect_ratio: f64,
+    aperture: f64,
+    focus_dist: f64
+) -> Camera {
+    let theta: f64 = 0.0 + degrees_to_radians(vfov);
+    let h: f64 = 0.0 + tan_f64(theta * 0.5);
+    let viewport_height: f64 = 2.0 * h;
+    let viewport_width: f64 = aspect_ratio * viewport_height;
+
+    let w = vec_unit(vec_sub(lookfrom, lookat));
+    let u = vec_unit(vec_cross(vup, w));
+    let v = vec_cross(w, u);
+
+    let horizontal = vec_scale(u, focus_dist * viewport_width);
+    let vertical = vec_scale(v, focus_dist * viewport_height);
+    let half_h = vec_scale(horizontal, 0.5);
+    let half_v = vec_scale(vertical, 0.5);
+    let depth = vec_scale(w, focus_dist);
+    let lower_left_corner = vec_sub(vec_sub(vec_sub(lookfrom, half_h), half_v), depth);
+
+    Camera {
+        origin: lookfrom,
+        lower_left_corner: lower_left_corner,
+        horizontal: horizontal,
+        vertical: vertical,
+        u: u,
+        v: v,
+        lens_radius: aperture * 0.5,
+    }
+}
+
+fn camera_get_ray(cam: Camera, s: f64, t: f64) -> Ray with Rng {
+    let target = vec_add(
+        cam.lower_left_corner,
+        vec_add(vec_scale(cam.horizontal, s), vec_scale(cam.vertical, t))
+    );
+    if cam.lens_radius > 0.0 {
+        let rd = vec_scale(random_in_unit_disk(), cam.lens_radius);
+        let offset = vec_add(vec_scale(cam.u, vec_x(rd)), vec_scale(cam.v, vec_y(rd)));
+        let ray_origin = vec_add(cam.origin, offset);
+        make_ray(ray_origin, vec_sub(target, ray_origin))
+    } else {
+        make_ray(cam.origin, vec_sub(target, cam.origin))
+    }
+}

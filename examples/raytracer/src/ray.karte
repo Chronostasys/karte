@@ -1,0 +1,19 @@
+module ray
+
+import vec3::{Vec3, vec_add, vec_scale}
+
+struct Ray {
+    orig: Vec3,
+    dir: Vec3,
+}
+
+fn make_ray(orig: Vec3, dir: Vec3) -> Ray {
+    Ray { orig: orig, dir: dir }
+}
+
+fn ray_orig(r: Ray) -> Vec3 { r.orig }
+fn ray_dir(r: Ray) -> Vec3 { r.dir }
+
+fn ray_at(r: Ray, t: f64) -> Vec3 {
+    vec_add(r.orig, vec_scale(r.dir, t))
+}

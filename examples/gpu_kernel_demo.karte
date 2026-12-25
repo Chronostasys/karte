@@ -1,0 +1,29 @@
+// Zero-LLVM GPU Compute Kernels Showcase (`kernel fn`)
+//
+// Compile to NVIDIA PTX (sm_80 / sm_90):
+//   cargo run -p karte-cli -- gpu-compile --backend ptx --target sm_80 examples/gpu_kernel_demo.karte
+//
+// Compile to SPIR-V binary:
+//   cargo run -p karte-cli -- gpu-compile --backend spirv -o /tmp/gpu_kernel_demo.spv examples/gpu_kernel_demo.karte
+//
+// Every `kernel fn` is statically checked to be effect-free (`<>` empty effect row).
+
+kernel fn vec_add(a: [f32], b: [f32], out: [f32], n: number) -> () {
+    let idx = thread_global_id();
+    if idx < n {
+        out[idx] = a[idx] + b[idx];
+    } else {
+        ()
+    }
+}
+
+kernel fn scale_bias(x: [f32], out: [f32], alpha: f32, beta: f32, n: number) -> () {
+    let idx = thread_global_id();
+    if idx < n {
+        let v = x[idx];
+        out[idx] = v * alpha + beta;
+    } else {
+        ()
+    }
+}
+0

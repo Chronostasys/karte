@@ -1,8 +1,328 @@
 use karte_common::memory::OwnershipKind;
 use karte_diagnostics::Span;
+use std::collections::HashMap;
 use std::fmt;
 
+use crate::effects::EffectRow;
 use crate::types::Type;
+
+/// 稳定的 AST 表达式节点 ID（替代裸指针 `*const Expr` 作为类型表与分析表键）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExprId(pub u32);
+
+/// 节点 ID 别名
+pub type NodeId = ExprId;
+
+/// 确定性 `ExprId` 分配器
+#[derive(Debug, Clone, Default)]
+pub struct ExprIdAllocator {
+    next: u32,
+}
+
+impl ExprIdAllocator {
+    pub fn new() -> Self {
+        Self { next: 0 }
+    }
+
+    pub fn alloc(&mut self) -> ExprId {
+        let id = ExprId(self.next);
+        self.next += 1;
+        id
+    }
+
+    pub fn count(&self) -> usize {
+        self.next as usize
+    }
+}
+
+/// 确定性 AST 表达式 ID 索引表：按前序遍历为整棵 AST 的每个 `Expr` 分配稳定 `ExprId`
+#[derive(Debug, Clone, Default)]
+pub struct ExprIdIndex {
+    allocator: ExprIdAllocator,
+    ptr_to_id: HashMap<usize, ExprId>,
+    id_to_span: HashMap<ExprId, Span>,
+}
+
+impl ExprIdIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 对根表达式执行确定性前序遍历，建立完整 `ExprId` 索引
+    pub fn build(root: &Expr) -> Self {
+        let mut index = Self::new();
+        index.index_expr(root);
+        index
+    }
+
+    /// 查询表达式对应的 `ExprId`
+    pub fn id_of(&self, expr: &Expr) -> Option<ExprId> {
+        self.ptr_to_id.get(&(expr as *const Expr as usize)).copied()
+    }
+
+    /// 查询或分配表达式的 `ExprId`（用于独立 `infer_expr` 调用）
+    pub fn get_or_alloc(&mut self, expr: &Expr) -> ExprId {
+        let ptr = expr as *const Expr as usize;
+        if let Some(&id) = self.ptr_to_id.get(&ptr) {
+            id
+        } else {
+            let id = self.allocator.alloc();
+            self.ptr_to_id.insert(ptr, id);
+            self.id_to_span.insert(id, expr.span());
+            id
+        }
+    }
+
+    /// 获取指定 `ExprId` 对应的源码 `Span`
+    pub fn span_of(&self, id: ExprId) -> Option<Span> {
+        self.id_to_span.get(&id).copied()
+    }
+
+    /// 已索引表达式总数
+    pub fn len(&self) -> usize {
+        self.allocator.count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 按确定性前序递归索引表达式节点
+    pub fn index_expr(&mut self, expr: &Expr) -> ExprId {
+        let id = self.get_or_alloc(expr);
+        match expr {
+            Expr::Number { .. }
+            | Expr::Float { .. }
+            | Expr::StringLiteral { .. }
+            | Expr::Unit { .. }
+            | Expr::Identifier { .. }
+            | Expr::ModuleSymbolAccess { .. }
+            | Expr::Boolean { .. }
+            | Expr::Break { .. }
+            | Expr::Continue { .. }
+            | Expr::RuntimeGlobal { .. }
+            | Expr::GcRegOp { .. } => {}
+            Expr::BinaryOp { left, right, .. }
+            | Expr::Min { left, right, .. }
+            | Expr::Max { left, right, .. } => {
+                self.index_expr(left);
+                self.index_expr(right);
+            }
+            Expr::UnaryOp { operand, .. } => {
+                self.index_expr(operand);
+            }
+            Expr::Lambda { body, .. } => {
+                self.index_expr(body);
+            }
+            Expr::FunctionCall { function, args, .. } => {
+                self.index_expr(function);
+                for arg in args {
+                    self.index_expr(arg);
+                }
+            }
+            Expr::Statement { stmt, .. } => {
+                self.index_statement(stmt);
+            }
+            Expr::Block {
+                statements,
+                final_expr,
+                ..
+            } => {
+                for stmt in statements {
+                    self.index_statement(stmt);
+                }
+                if let Some(fe) = final_expr {
+                    self.index_expr(fe);
+                }
+            }
+            Expr::Constructor { args, .. }
+            | Expr::QualifiedConstructor { args, .. }
+            | Expr::EffectPerformNamed { args, .. } => {
+                for arg in args {
+                    self.index_expr(arg);
+                }
+            }
+            Expr::Match { expr, arms, .. } => {
+                self.index_expr(expr);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.index_expr(g);
+                    }
+                    self.index_expr(&arm.body);
+                }
+            }
+            Expr::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.index_expr(condition);
+                self.index_expr(then_branch);
+                if let Some(eb) = else_branch {
+                    self.index_expr(eb);
+                }
+            }
+            Expr::While {
+                condition, body, ..
+            } => {
+                self.index_expr(condition);
+                self.index_expr(body);
+            }
+            Expr::ForIn {
+                start, end, body, ..
+            } => {
+                self.index_expr(start);
+                self.index_expr(end);
+                self.index_expr(body);
+            }
+            Expr::ForArray { array, body, .. } => {
+                self.index_expr(array);
+                self.index_expr(body);
+            }
+            Expr::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.index_expr(v);
+                }
+            }
+            Expr::StructLiteral { fields, .. } => {
+                for f in fields {
+                    self.index_expr(&f.value);
+                }
+            }
+            Expr::FieldAccess { object, .. } | Expr::TupleAccess { object, .. } => {
+                self.index_expr(object);
+            }
+            Expr::ArrayLiteral { elements, .. } | Expr::TupleLiteral { elements, .. } => {
+                for elem in elements {
+                    self.index_expr(elem);
+                }
+            }
+            Expr::Index { array, index, .. } => {
+                self.index_expr(array);
+                self.index_expr(index);
+            }
+            Expr::ArrayLen { array, .. } => {
+                self.index_expr(array);
+            }
+            Expr::Abs { value, .. } | Expr::HeapAllocate { value, .. } => {
+                self.index_expr(value);
+            }
+            Expr::Clamp {
+                value,
+                min_val,
+                max_val,
+                ..
+            } => {
+                self.index_expr(value);
+                self.index_expr(min_val);
+                self.index_expr(max_val);
+            }
+            Expr::StrIndex { string, index, .. } | Expr::CharAt { string, index, .. } => {
+                self.index_expr(string);
+                self.index_expr(index);
+            }
+            Expr::Substring {
+                string,
+                start,
+                length,
+                ..
+            } => {
+                self.index_expr(string);
+                self.index_expr(start);
+                self.index_expr(length);
+            }
+            Expr::StrContains {
+                string, char_code, ..
+            } => {
+                self.index_expr(string);
+                self.index_expr(char_code);
+            }
+            Expr::SplitCount {
+                string, separator, ..
+            } => {
+                self.index_expr(string);
+                self.index_expr(separator);
+            }
+            Expr::Trim { string, .. } => {
+                self.index_expr(string);
+            }
+            Expr::CharToString { expr, .. }
+            | Expr::ToString { expr, .. }
+            | Expr::Reference { expr, .. }
+            | Expr::Dereference { expr, .. }
+            | Expr::TypeCast { expr, .. } => {
+                self.index_expr(expr);
+            }
+            Expr::HeapFree { pointer, .. }
+            | Expr::Retain { pointer, .. }
+            | Expr::Release { pointer, .. } => {
+                self.index_expr(pointer);
+            }
+            Expr::UnsafeLoad { addr, .. } => {
+                self.index_expr(addr);
+            }
+            Expr::UnsafeStore { addr, value, .. } => {
+                self.index_expr(addr);
+                self.index_expr(value);
+            }
+            Expr::Assignment { target, value, .. } => {
+                self.index_expr(target);
+                self.index_expr(value);
+            }
+            Expr::EffectPerform { tag, payload, .. } => {
+                self.index_expr(tag);
+                self.index_expr(payload);
+            }
+            Expr::EffectResume { value, .. } => {
+                self.index_expr(value);
+            }
+            Expr::EffectHandle {
+                tag, handler, body, ..
+            } => {
+                self.index_expr(tag);
+                self.index_expr(handler);
+                self.index_expr(body);
+            }
+            Expr::EffectHandleStructured {
+                body,
+                arms,
+                return_clause,
+                ..
+            } => {
+                self.index_expr(body);
+                for arm in arms {
+                    self.index_expr(&arm.body);
+                }
+                if let Some(rc) = return_clause {
+                    self.index_expr(&rc.body);
+                }
+            }
+        }
+        id
+    }
+
+    fn index_statement(&mut self, stmt: &Statement) {
+        match stmt {
+            Statement::Let { value, .. } => {
+                self.index_expr(value);
+            }
+            Statement::Expression { expr, .. } => {
+                self.index_expr(expr);
+            }
+            Statement::Assignment { target, value, .. } => {
+                self.index_expr(target);
+                self.index_expr(value);
+            }
+            Statement::FunctionDef { body, .. } => {
+                self.index_expr(body);
+            }
+            Statement::TypeDef { .. }
+            | Statement::StructDef { .. }
+            | Statement::EffectDef { .. } => {}
+        }
+    }
+}
 
 /// 格式化模式用于显示
 fn format_pattern(pattern: &Pattern) -> String {
@@ -37,8 +357,38 @@ fn format_pattern(pattern: &Pattern) -> String {
         }
         Pattern::Number { value, .. } => value.to_string(),
         Pattern::Boolean { value, .. } => value.to_string(),
-        Pattern::Struct { name, fields, .. } => {
-            let fields_str = fields
+        Pattern::String { value, .. } => format!("{:?}", value),
+        Pattern::Float { value, .. } => value.to_string(),
+        Pattern::Range {
+            start,
+            end,
+            inclusive,
+            ..
+        } => {
+            if *inclusive {
+                format!("{}..={}", start, end)
+            } else {
+                format!("{}..{}", start, end)
+            }
+        }
+        Pattern::Tuple { elements, .. } => {
+            let elems = elements
+                .iter()
+                .map(format_pattern)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({})", elems)
+        }
+        Pattern::Binding { name, pattern, .. } => {
+            format!("{} @ {}", name, format_pattern(pattern))
+        }
+        Pattern::Struct {
+            name,
+            fields,
+            rest,
+            ..
+        } => {
+            let mut parts: Vec<String> = fields
                 .iter()
                 .map(|f| {
                     let pat_str = format_pattern(&f.pattern);
@@ -48,9 +398,11 @@ fn format_pattern(pattern: &Pattern) -> String {
                         format!("{}: {}", f.field, pat_str)
                     }
                 })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{} {{ {} }}", name, fields_str)
+                .collect();
+            if *rest {
+                parts.push("..".to_string());
+            }
+            format!("{} {{ {} }}", name, parts.join(", "))
         }
     }
 }
@@ -61,6 +413,11 @@ pub enum Expr {
     // 基础值
     Number {
         value: i64,
+        span: Span,
+    },
+    /// 浮点数字面量（真实 f64，不再编码为 Expr::Number）
+    Float {
+        value: f64,
         span: Span,
     },
     /// 字符串字面量
@@ -380,10 +737,18 @@ pub enum Expr {
     },
 
     // ===== 代数效应 =====
-    /// perform 表达式：触发某个效应，传入载荷
+    /// perform 表达式（遗留整数标签语法）：触发某个效应，传入载荷
     EffectPerform {
         tag: Box<Expr>,
         payload: Box<Expr>,
+        span: Span,
+    },
+
+    /// 具名效应操作调用：`perform Ask.get_config()` / `perform Fail.raise("err")`
+    EffectPerformNamed {
+        effect_name: String,
+        op_name: String,
+        args: Vec<Expr>,
         span: Span,
     },
 
@@ -393,13 +758,20 @@ pub enum Expr {
         span: Span,
     },
 
-    /// handle 表达式：在 `body` 的动态作用域内安装处理器
-    /// 语法建议：handle tag(param) { handler } in body
+    /// handle 表达式（遗留语法）：`handle tag(param) { handler } in body`
     EffectHandle {
         tag: Box<Expr>,
         param: String,
         handler: Box<Expr>,
         body: Box<Expr>,
+        span: Span,
+    },
+
+    /// 结构化 handle 表达式：`handle body_expr { Ask.get_config() => resume("val"), return(v) => v }`
+    EffectHandleStructured {
+        body: Box<Expr>,
+        arms: Vec<EffectHandlerArm>,
+        return_clause: Option<Box<EffectReturnClause>>,
         span: Span,
     },
 
@@ -458,12 +830,53 @@ pub enum Statement {
     // 函数定义语句
     FunctionDef {
         name: String,
+        /// 显式泛型类型参数名称列表，如 `fn id<T>(x: T) -> T` 中为 `vec!["T"]`
+        type_params: Vec<String>,
         params: Vec<Parameter>,
         return_type: Option<Type>,
+        /// 可选效应行标注，如 `with Ask, Fail` 或 `with e`
+        effects: Option<EffectRow>,
+        /// 是否为 GPU `kernel fn`（必须保持纯效应行 `<>`）
+        is_kernel: bool,
         body: Expr,
         is_pub: bool,
         span: Span,
     },
+
+    /// 效应声明语句：`effect Ask { fn get_config() -> string }`
+    EffectDef {
+        name: String,
+        operations: Vec<EffectOperationDef>,
+        is_pub: bool,
+        span: Span,
+    },
+}
+
+/// 效应声明中的单个操作签名：`fn op_name(p1: T1, ...) -> Ret`
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectOperationDef {
+    pub name: String,
+    pub params: Vec<Parameter>,
+    pub return_type: Type,
+    pub span: Span,
+}
+
+/// 结构化 `handle` 中的操作分支：`Eff.op(p1, p2) => body`
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectHandlerArm {
+    pub effect_name: String,
+    pub op_name: String,
+    pub params: Vec<String>,
+    pub body: Expr,
+    pub span: Span,
+}
+
+/// 结构化 `handle` 中的可选返回子句：`return(v) => body`
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectReturnClause {
+    pub param: String,
+    pub body: Expr,
+    pub span: Span,
 }
 
 /// 模式匹配的分支
@@ -510,10 +923,40 @@ pub enum Pattern {
         args: Vec<Pattern>,
         span: Span,
     },
-    /// 结构体解构模式 (例如: Point { x, y }, Point { x: a, y: 0 })
+    /// 结构体解构模式 (例如: Point { x, y }, Point { x: a, y: 0 }, Point { x, .. })
     Struct {
         name: String,
         fields: Vec<StructFieldPattern>,
+        /// 是否使用了 `..` 省略剩余字段
+        rest: bool,
+        span: Span,
+    },
+    /// 元组模式 (例如: (a, b), (0, Some(x)), ())
+    Tuple {
+        elements: Vec<Pattern>,
+        span: Span,
+    },
+    /// 整数/字符范围模式 (例如: 1..=5, 0..10, 'a'..='z')
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+        span: Span,
+    },
+    /// 字符串字面量模式 (例如: "ok")
+    String {
+        value: String,
+        span: Span,
+    },
+    /// 浮点数字面量模式 (例如: 3.14, -0.5)
+    Float {
+        value: f64,
+        span: Span,
+    },
+    /// 绑定模式 (例如: x @ Some(v), n @ 1..=10)
+    Binding {
+        name: String,
+        pattern: Box<Pattern>,
         span: Span,
     },
 }
@@ -688,13 +1131,22 @@ impl fmt::Display for Statement {
             }
             Statement::FunctionDef {
                 name,
+                type_params,
                 params,
                 return_type,
+                effects,
+                is_kernel,
                 body,
                 is_pub,
                 ..
             } => {
                 let pub_str = if *is_pub { "pub " } else { "" };
+                let kernel_str = if *is_kernel { "kernel " } else { "" };
+                let tp_str = if type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", type_params.join(", "))
+                };
                 let params_str = params
                     .iter()
                     .map(|p| {
@@ -711,7 +1163,44 @@ impl fmt::Display for Statement {
                 } else {
                     "".to_string()
                 };
-                write!(f, "{}fn {}({}){} {}", pub_str, name, params_str, ret_str, body)
+                let eff_str = if let Some(eff) = effects {
+                    format!(" with {}", eff)
+                } else {
+                    String::new()
+                };
+                write!(
+                    f,
+                    "{}{}fn {}{}({}){}{} {}",
+                    pub_str, kernel_str, name, tp_str, params_str, ret_str, eff_str, body
+                )
+            }
+            Statement::EffectDef {
+                name,
+                operations,
+                is_pub,
+                ..
+            } => {
+                let pub_str = if *is_pub { "pub " } else { "" };
+                let ops_str = operations
+                    .iter()
+                    .map(|op| {
+                        let ps = op
+                            .params
+                            .iter()
+                            .map(|p| {
+                                if let Some(ty) = &p.type_annotation {
+                                    format!("{}: {}", p.name, ty)
+                                } else {
+                                    p.name.clone()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("fn {}({}) -> {}", op.name, ps, op.return_type)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                write!(f, "{}effect {} {{ {} }}", pub_str, name, ops_str)
             }
         }
     }
@@ -721,6 +1210,7 @@ impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Expr::Number { value, .. } => write!(f, "{}", value),
+            Expr::Float { value, .. } => write!(f, "{}", value),
             Expr::StringLiteral { value, .. } => write!(f, "\"{}\"", value),
             Expr::Unit { .. } => write!(f, "()"),
             Expr::Identifier { name, .. } => write!(f, "{}", name),
@@ -968,6 +1458,19 @@ impl fmt::Display for Expr {
             Expr::EffectPerform { tag, payload, .. } => {
                 write!(f, "perform {}({})", tag, payload)
             }
+            Expr::EffectPerformNamed {
+                effect_name,
+                op_name,
+                args,
+                ..
+            } => {
+                let args_str = args
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(f, "perform {}.{}({})", effect_name, op_name, args_str)
+            }
             Expr::EffectResume { value, .. } => {
                 write!(f, "resume({})", value)
             }
@@ -980,6 +1483,29 @@ impl fmt::Display for Expr {
             } => {
                 write!(f, "handle {}({}) {{ {} }} in {}", tag, param, handler, body)
             }
+            Expr::EffectHandleStructured {
+                body,
+                arms,
+                return_clause,
+                ..
+            } => {
+                let mut parts: Vec<String> = arms
+                    .iter()
+                    .map(|arm| {
+                        format!(
+                            "{}.{}({}) => {}",
+                            arm.effect_name,
+                            arm.op_name,
+                            arm.params.join(", "),
+                            arm.body
+                        )
+                    })
+                    .collect();
+                if let Some(rc) = return_clause {
+                    parts.push(format!("return({}) => {}", rc.param, rc.body));
+                }
+                write!(f, "handle {} {{ {} }}", body, parts.join(", "))
+            }
             Expr::TypeCast { expr, target_type, .. } => {
                 write!(f, "({} as {})", expr, target_type)
             }
@@ -991,6 +1517,7 @@ impl Expr {
     pub fn span(&self) -> Span {
         match self {
             Expr::Number { span, .. } => *span,
+            Expr::Float { span, .. } => *span,
             Expr::StringLiteral { span, .. } => *span,
             Expr::Unit { span, .. } => *span,
             Expr::Identifier { span, .. } => *span,
@@ -1043,8 +1570,10 @@ impl Expr {
             Expr::GcRegOp { span, .. } => *span,
             Expr::Assignment { span, .. } => *span,
             Expr::EffectPerform { span, .. } => *span,
+            Expr::EffectPerformNamed { span, .. } => *span,
             Expr::EffectResume { span, .. } => *span,
             Expr::EffectHandle { span, .. } => *span,
+            Expr::EffectHandleStructured { span, .. } => *span,
             Expr::TypeCast { span, .. } => *span,
         }
     }
@@ -1059,6 +1588,7 @@ impl Statement {
             Statement::StructDef { span, .. } => *span,
             Statement::Assignment { span, .. } => *span,
             Statement::FunctionDef { span, .. } => *span,
+            Statement::EffectDef { span, .. } => *span,
         }
     }
 }
@@ -1073,6 +1603,11 @@ impl Pattern {
             Pattern::Boolean { span, .. } => *span,
             Pattern::QualifiedConstructor { span, .. } => *span,
             Pattern::Struct { span, .. } => *span,
+            Pattern::Tuple { span, .. } => *span,
+            Pattern::Range { span, .. } => *span,
+            Pattern::String { span, .. } => *span,
+            Pattern::Float { span, .. } => *span,
+            Pattern::Binding { span, .. } => *span,
         }
     }
 }

@@ -1,51 +1,22 @@
-//! Kernel 启动器
-//!
-//! 负责 PTX 模块加载和 kernel 启动。
+//! High-level PTX kernel launcher with real CUDA Driver execution and CPU fallback.
 
-/// Kernel 启动配置
-#[derive(Debug, Clone, Copy)]
-pub struct LaunchConfig {
-    /// Grid 维度
-    pub grid: (usize, usize, usize),
-    /// Block 维度
-    pub block: (usize, usize, usize),
-    /// 共享内存大小（字节）
-    pub shared_mem: usize,
-}
+use std::ffi::c_void;
 
-impl LaunchConfig {
-    pub fn new(grid: usize, block: usize) -> Self {
-        Self {
-            grid: (grid, 1, 1),
-            block: (block, 1, 1),
-            shared_mem: 0,
-        }
-    }
+use crate::cuda_runtime::CudaRuntime;
+use crate::error::GpuError;
+use crate::ffi::CuStream;
+pub use crate::runtime::LaunchConfig;
 
-    pub fn new_2d(grid: (usize, usize), block: (usize, usize)) -> Self {
-        Self {
-            grid: (grid.0, grid.1, 1),
-            block: (block.0, block.1, 1),
-            shared_mem: 0,
-        }
-    }
-
-    pub fn with_shared_mem(mut self, bytes: usize) -> Self {
-        self.shared_mem = bytes;
-        self
-    }
-}
-
-/// Kernel 启动器
+/// Convenience launcher for a named PTX kernel.
 pub struct KernelLauncher {
-    /// PTX 源代码
+    /// PTX source text.
     pub ptx_source: String,
-    /// Kernel 名称
+    /// Kernel entry-point symbol name.
     pub kernel_name: String,
 }
 
 impl KernelLauncher {
-    /// 从 PTX 文本创建启动器
+    /// Create a launcher from PTX text and kernel entry-point name.
     pub fn from_ptx(ptx: &str, kernel_name: &str) -> Self {
         Self {
             ptx_source: ptx.to_string(),
@@ -53,18 +24,33 @@ impl KernelLauncher {
         }
     }
 
-    /// 启动 kernel（需要 GPU 环境）
-    pub fn launch(&self, _config: LaunchConfig, _args: &[u64]) -> Result<(), String> {
-        // 在实际实现中:
-        // 1. cuModuleLoadData(&module, ptx_source.as_ptr())
-        // 2. cuModuleGetFunction(&func, module, kernel_name)
-        // 3. cuLaunchKernel(func, grid, block, shared_mem, stream, args, extra)
-        // 4. cuCtxSynchronize()
-
-        Err("GPU 不可用 — 请使用 CPU 回退模式".to_string())
+    /// Load and launch the kernel on a `CudaRuntime` using a caller-provided `CUstream`
+    /// without forcing `cuCtxSynchronize()`.
+    pub fn launch_on_stream(
+        &self,
+        runtime: &CudaRuntime,
+        config: LaunchConfig,
+        stream: CuStream,
+        args: &[u64],
+    ) -> Result<(), GpuError> {
+        let module = runtime.load_ptx(self.ptx_source.as_bytes())?;
+        let func = module.get_function(&self.kernel_name)?;
+        let mut arg_values: Vec<u64> = args.to_vec();
+        let mut param_ptrs: Vec<*mut c_void> = arg_values
+            .iter_mut()
+            .map(|v| v as *mut u64 as *mut c_void)
+            .collect();
+        runtime.launch_on_stream(&func, config, stream, &mut param_ptrs)
     }
 
-    /// CPU 回退执行（模拟 kernel 执行）
+    /// Load and launch the kernel on the default CUDA device (returns a clear error if CUDA is unavailable).
+    pub fn launch(&self, config: LaunchConfig, args: &[u64]) -> Result<(), String> {
+        let runtime = CudaRuntime::new();
+        self.launch_on_stream(&runtime, config, std::ptr::null_mut(), args)
+            .map_err(Into::into)
+    }
+
+    /// CPU fallback execution helper for simulating 1D kernels in host-only environments.
     pub fn launch_cpu_fallback<F>(&self, config: LaunchConfig, mut executor: F)
     where
         F: FnMut(usize, usize), // (global_thread_id, block_id)

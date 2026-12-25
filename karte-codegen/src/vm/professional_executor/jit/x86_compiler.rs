@@ -9,12 +9,226 @@
 
 use super::code_buffer::{CodeBuilder, JumpType};
 use super::compiler_trait::*;
-use super::ffi::{RuntimeArg, RuntimeCall};
+use super::ffi::{RuntimeArg, RuntimeCall, RuntimeIntrinsic};
 use super::jit_utils;
 include!("dispatch_macro.rs");
 use karte_common::calling_convention::{CallingConvention, CC};
+use karte_lir::pass::instruction_info::{
+    clobbers_caller_saved_registers, defined_registers, is_conditional_jump, is_terminator,
+    used_registers,
+};
 use karte_lir::{ComparisonCondition, Instruction, LirFunction, LirProgram, Operand, Register};
 use std::collections::HashMap;
+
+/// x86_64 基本块级 XMM 影子寄存器缓存槽（System V ABI 全部 XMM0..XMM15 均为 caller-saved）
+#[derive(Debug, Clone, Copy)]
+struct XmmCacheSlot {
+    xmm: u8,
+    is_f32: bool,
+    dirty: bool,
+    last_use: u32,
+}
+
+const X86_XMM_POOL: [u8; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+
+#[derive(Debug)]
+struct X86XmmCache {
+    slots: [Option<XmmCacheSlot>; 16],
+    xmm_owner: [Option<u8>; 16],
+    clock: u32,
+}
+
+impl X86XmmCache {
+    fn new() -> Self {
+        Self {
+            slots: [None; 16],
+            xmm_owner: [None; 16],
+            clock: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots = [None; 16];
+        self.xmm_owner = [None; 16];
+        self.clock = 0;
+    }
+
+    fn tick(&mut self) -> u32 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn emit_movq_gpr_to_xmm(xmm: u8, gpr: u8, is_f32: bool, cb: &mut CodeBuilder) {
+        cb.emit_byte(0x66);
+        let rex = (if is_f32 { 0x40 } else { 0x48 })
+            | if xmm >= 8 { 0x04 } else { 0 }
+            | if gpr >= 8 { 0x01 } else { 0 };
+        if !is_f32 || gpr >= 8 || xmm >= 8 {
+            cb.emit_byte(rex);
+        }
+        cb.emit_bytes(&[0x0F, 0x6E, 0xC0 | ((xmm & 7) << 3) | (gpr & 7)]);
+    }
+
+    fn emit_movq_xmm_to_gpr(gpr: u8, xmm: u8, is_f32: bool, cb: &mut CodeBuilder) {
+        cb.emit_byte(0x66);
+        let rex = (if is_f32 { 0x40 } else { 0x48 })
+            | if xmm >= 8 { 0x04 } else { 0 }
+            | if gpr >= 8 { 0x01 } else { 0 };
+        if !is_f32 || gpr >= 8 || xmm >= 8 {
+            cb.emit_byte(rex);
+        }
+        cb.emit_bytes(&[0x0F, 0x7E, 0xC0 | ((xmm & 7) << 3) | (gpr & 7)]);
+    }
+
+    fn emit_movsd_xmm_to_xmm(dst_xmm: u8, src_xmm: u8, is_f32: bool, cb: &mut CodeBuilder) {
+        if dst_xmm == src_xmm {
+            return;
+        }
+        // MOVSD/MOVSS dst, src: F2/F3 [REX] 0F 10 /r
+        cb.emit_byte(if is_f32 { 0xF3 } else { 0xF2 });
+        if dst_xmm >= 8 || src_xmm >= 8 {
+            let rex = 0x40
+                | if dst_xmm >= 8 { 0x04 } else { 0 }
+                | if src_xmm >= 8 { 0x01 } else { 0 };
+            cb.emit_byte(rex);
+        }
+        cb.emit_bytes(&[0x0F, 0x10, 0xC0 | ((dst_xmm & 7) << 3) | (src_xmm & 7)]);
+    }
+
+    fn flush_gpr(&mut self, gpr: u8, cb: &mut CodeBuilder) {
+        if gpr >= 16 {
+            return;
+        }
+        if let Some(slot) = &mut self.slots[gpr as usize] {
+            if slot.dirty {
+                Self::emit_movq_xmm_to_gpr(gpr, slot.xmm, slot.is_f32, cb);
+                slot.dirty = false;
+            }
+        }
+    }
+
+    fn invalidate_gpr(&mut self, gpr: u8) {
+        if gpr >= 16 {
+            return;
+        }
+        if let Some(slot) = self.slots[gpr as usize].take() {
+            self.xmm_owner[slot.xmm as usize] = None;
+        }
+    }
+
+    fn flush_all(&mut self, cb: &mut CodeBuilder) {
+        for gpr in 0..16u8 {
+            self.flush_gpr(gpr, cb);
+        }
+    }
+
+    fn flush_and_clear_all(&mut self, cb: &mut CodeBuilder) {
+        self.flush_all(cb);
+        self.clear();
+    }
+
+    fn active_xmm_regs(&self) -> Vec<u8> {
+        let mut regs: Vec<u8> = self.slots.iter().flatten().map(|s| s.xmm).collect();
+        regs.sort_unstable();
+        regs.dedup();
+        regs
+    }
+
+    fn emit_flush_dirty_without_mutating(&self, cb: &mut CodeBuilder) {
+        for (gpr, slot) in self.slots.iter().enumerate() {
+            if let Some(s) = slot {
+                if s.dirty {
+                    Self::emit_movq_xmm_to_gpr(gpr as u8, s.xmm, s.is_f32, cb);
+                }
+            }
+        }
+    }
+
+    fn emit_save_active_xmms(xmms: &[u8], cb: &mut CodeBuilder) -> usize {
+        if xmms.is_empty() {
+            return 0;
+        }
+        let space = jit_utils::align_to(xmms.len() * 8, 16);
+        // SUB RSP, space (48 81 EC imm32)
+        cb.emit_bytes(&[0x48, 0x81, 0xEC]);
+        cb.emit_bytes(&(space as i32).to_le_bytes());
+        for (i, &xmm) in xmms.iter().enumerate() {
+            // MOVSD [RSP + i*8], xmm (F2 [REX.R] 0F 11 ModRM SIB disp32)
+            cb.emit_byte(0xF2);
+            if xmm >= 8 {
+                cb.emit_byte(0x44);
+            }
+            cb.emit_bytes(&[0x0F, 0x11, 0x84 | ((xmm & 7) << 3), 0x24]);
+            cb.emit_bytes(&((i * 8) as i32).to_le_bytes());
+        }
+        space
+    }
+
+    fn emit_restore_active_xmms(xmms: &[u8], space: usize, cb: &mut CodeBuilder) {
+        if xmms.is_empty() {
+            return;
+        }
+        for (i, &xmm) in xmms.iter().enumerate() {
+            // MOVSD xmm, [RSP + i*8] (F2 [REX.R] 0F 10 ModRM SIB disp32)
+            cb.emit_byte(0xF2);
+            if xmm >= 8 {
+                cb.emit_byte(0x44);
+            }
+            cb.emit_bytes(&[0x0F, 0x10, 0x84 | ((xmm & 7) << 3), 0x24]);
+            cb.emit_bytes(&((i * 8) as i32).to_le_bytes());
+        }
+        // ADD RSP, space (48 81 C4 imm32)
+        cb.emit_bytes(&[0x48, 0x81, 0xC4]);
+        cb.emit_bytes(&(space as i32).to_le_bytes());
+    }
+
+    fn alloc_xmm_for_gpr(
+        &mut self,
+        gpr: u8,
+        is_f32: bool,
+        dirty: bool,
+        pinned: &[u8],
+        cb: &mut CodeBuilder,
+    ) -> u8 {
+        let now = self.tick();
+        if let Some(slot) = &mut self.slots[gpr as usize] {
+            slot.is_f32 = is_f32;
+            slot.dirty = dirty;
+            slot.last_use = now;
+            return slot.xmm;
+        }
+        let chosen = X86_XMM_POOL
+            .iter()
+            .copied()
+            .find(|&x| self.xmm_owner[x as usize].is_none() && !pinned.contains(&x))
+            .unwrap_or_else(|| {
+                let victim_xmm = X86_XMM_POOL
+                    .iter()
+                    .copied()
+                    .filter(|x| !pinned.contains(x))
+                    .min_by_key(|&x| {
+                        self.xmm_owner[x as usize]
+                            .and_then(|g| self.slots[g as usize])
+                            .map(|s| s.last_use)
+                            .unwrap_or(0)
+                    })
+                    .expect("X86 XMM pool 至少 14 个寄存器");
+                if let Some(victim_gpr) = self.xmm_owner[victim_xmm as usize] {
+                    self.flush_gpr(victim_gpr, cb);
+                    self.invalidate_gpr(victim_gpr);
+                }
+                victim_xmm
+            });
+        self.xmm_owner[chosen as usize] = Some(gpr);
+        self.slots[gpr as usize] = Some(XmmCacheSlot {
+            xmm: chosen,
+            is_f32,
+            dirty,
+            last_use: now,
+        });
+        chosen
+    }
+}
 
 /// x86-64编译器
 #[derive(Debug)]
@@ -29,17 +243,35 @@ pub struct X86Compiler {
     /// LIR 指令（Sub vm_sp, N）分配帧空间，prologue 不分配，
     /// 但 epilogue 需要知道帧大小才能正确恢复 callee-saved
     stack_frame_size_for_epilogue: usize,
+    /// 当前函数名（用于生成唯一内联标签）
+    current_function_name: String,
+    /// 局部唯一标签计数器
+    unique_label_counter: usize,
+    /// 基本块级 XMM 浮点影子寄存器缓存
+    xmm_cache: X86XmmCache,
 }
 
 impl X86Compiler {
     /// 创建新的x86编译器
     pub fn new(debug_mode: bool) -> crate::Result<Self> {
         Ok(Self {
-            debug_mode: false, // 默认关闭调试模式，避免 I/O 瓶颈
+            debug_mode,
             current_function_used_regs: Vec::new(),
             current_stack_frame_size: 0,
             stack_frame_size_for_epilogue: 0,
+            current_function_name: String::new(),
+            unique_label_counter: 0,
+            xmm_cache: X86XmmCache::new(),
         })
+    }
+
+    fn next_label(&mut self, prefix: &str) -> String {
+        let label = format!(
+            "{}_{}_{}",
+            self.current_function_name, prefix, self.unique_label_counter
+        );
+        self.unique_label_counter += 1;
+        label
     }
 
     // 寄存器映射：x86_64 硬件特殊寄存器需要映射
@@ -103,16 +335,122 @@ impl X86Compiler {
             log::debug!("x86 编译指令: {:?}", instruction);
         }
 
-        // x86 特有的 Nop 和 IntCast 处理
+        // x86_64 硬件 SSE2 IEEE-754 浮点指令（直连基本块级 XMM 缓存）
         match instruction {
             Instruction::Nop { .. } => {
                 code_builder.emit_byte(0x90);
                 return Ok(());
             }
-            Instruction::IntCast { dst, src, src_bits, dst_bits, signed, .. } => {
-                return self.compile_intcast(dst, src, *src_bits, *dst_bits, *signed, code_builder);
+            Instruction::FloatAdd { dst, src1, src2, is_f32, .. } => {
+                return self.compile_float_binop(dst, src1, src2, *is_f32, 0x58, code_builder);
+            }
+            Instruction::FloatSub { dst, src1, src2, is_f32, .. } => {
+                return self.compile_float_binop(dst, src1, src2, *is_f32, 0x5C, code_builder);
+            }
+            Instruction::FloatMul { dst, src1, src2, is_f32, .. } => {
+                return self.compile_float_binop(dst, src1, src2, *is_f32, 0x59, code_builder);
+            }
+            Instruction::FloatDiv { dst, src1, src2, is_f32, .. } => {
+                return self.compile_float_binop(dst, src1, src2, *is_f32, 0x5E, code_builder);
+            }
+            Instruction::FloatNeg { dst, src, is_f32, .. } => {
+                return self.compile_float_neg(dst, src, *is_f32, code_builder);
+            }
+            Instruction::FloatSqrt { dst, src, is_f32, .. } => {
+                return self.compile_float_sqrt(dst, src, *is_f32, code_builder);
+            }
+            Instruction::FloatCompareSet { dst, condition, src1, src2, is_f32, .. } => {
+                return self.compile_float_compare_set(dst, condition, src1, src2, *is_f32, code_builder);
+            }
+            Instruction::FloatBranch { condition, negate, src1, src2, target, is_f32, .. } => {
+                return self.compile_float_branch(condition, *negate, src1, src2, target, *is_f32, code_builder);
+            }
+            Instruction::IntToFloat { dst, src, to_f32, .. } => {
+                return self.compile_int_to_float(dst, src, *to_f32, code_builder);
+            }
+            Instruction::FloatToInt { dst, src, from_f32, .. } => {
+                return self.compile_float_to_int(dst, src, *from_f32, code_builder);
+            }
+            Instruction::FloatCast { dst, src, from_f32, to_f32, .. } => {
+                return self.compile_float_cast(dst, src, *from_f32, *to_f32, code_builder);
+            }
+            // 原生内联 MemLoad64 (addr == 0 ? 0 : *(u64*)addr): 零 FFI 调用、零寄存器破坏
+            Instruction::MemLoad64 { dst, addr, .. } => {
+                let dst_reg = self.get_physical_register(dst)?;
+                let addr_reg = self.get_physical_register(addr)?;
+                self.xmm_cache.flush_gpr(addr_reg, code_builder);
+                self.xmm_cache.invalidate_gpr(dst_reg);
+                let done_label = self.next_label("mem_ld_done");
+                if dst_reg != addr_reg {
+                    self.emit_mov_reg_imm64(code_builder, dst_reg, 0);
+                }
+                // TEST addr, addr (48/4D 85 /r)
+                self.emit_rex_prefix(code_builder, true, addr_reg, 0, addr_reg);
+                code_builder.emit_byte(0x85);
+                self.emit_modrm(code_builder, 0b11, addr_reg, addr_reg);
+                code_builder.emit_jump(JumpType::ConditionalEqual, &done_label);
+                self.emit_mov_reg_mem(code_builder, dst_reg, addr_reg, 0);
+                code_builder.define_label(&done_label)?;
+                return Ok(());
+            }
+            // 原生内联 MemStore64 (if addr != 0 { *(u64*)addr = val }): 零 FFI 调用、零寄存器破坏
+            Instruction::MemStore64 { addr, value, .. } => {
+                let addr_reg = self.get_physical_register(addr)?;
+                let val_reg = self.get_physical_register(value)?;
+                self.xmm_cache.flush_gpr(addr_reg, code_builder);
+                self.xmm_cache.flush_gpr(val_reg, code_builder);
+                let done_label = self.next_label("mem_st_done");
+                self.emit_rex_prefix(code_builder, true, addr_reg, 0, addr_reg);
+                code_builder.emit_byte(0x85);
+                self.emit_modrm(code_builder, 0b11, addr_reg, addr_reg);
+                code_builder.emit_jump(JumpType::ConditionalEqual, &done_label);
+                self.emit_mov_mem_reg(code_builder, addr_reg, 0, val_reg);
+                code_builder.define_label(&done_label)?;
+                return Ok(());
+            }
+            // 内联 Immix bump-pointer 分配：快路径保留 XMM 缓存，冷慢路径按需保存/恢复 XMM
+            Instruction::Alloc { dst, size, alignment, allocation_type, .. } => {
+                return self.compile_alloc(dst, *size, *alignment, allocation_type, code_builder, None);
+            }
+            // 6 指令内联尾恢复 Evidence Stack 栈顶查找快路径：零 C FFI 调用、零 TLS 开销、保留 XMM 缓存
+            Instruction::ExternCall { name, args, result, .. }
+                if name == "karte_rt_evidence_lookup" =>
+            {
+                if let (Some(dst), [tag]) = (result.as_ref(), args.as_slice()) {
+                    return self.compile_evidence_lookup_fast_path(tag, dst, code_builder);
+                }
+                self.xmm_cache.flush_and_clear_all(code_builder);
+                return self.compile_extern_call(name, args, result.as_ref(), code_builder, None);
             }
             _ => {}
+        }
+
+        // 其余非浮点指令保持严格的 XMM 缓存一致性：
+        // - Label / 无条件跳转 / 返回 / 调用 / 运行时指令：刷回并清空整个 XMM 缓存
+        // - 条件分支（JumpEqual 等）：仅刷回 dirty 槽位到 GPR（MOVQ 不修改 RFLAGS），
+        //   保留 clean 缓存供 fallthrough 路径复用！
+        if matches!(instruction, Instruction::Label { .. })
+            || (is_terminator(instruction) && !is_conditional_jump(instruction))
+            || clobbers_caller_saved_registers(instruction)
+        {
+            self.xmm_cache.flush_and_clear_all(code_builder);
+        } else if is_conditional_jump(instruction) {
+            self.xmm_cache.flush_all(code_builder);
+        } else {
+            for r in used_registers(instruction) {
+                if let Ok(gpr) = self.get_physical_register(&r) {
+                    self.xmm_cache.flush_gpr(gpr, code_builder);
+                }
+            }
+            for r in defined_registers(instruction) {
+                if let Ok(gpr) = self.get_physical_register(&r) {
+                    self.xmm_cache.invalidate_gpr(gpr);
+                }
+            }
+        }
+
+        if let Instruction::IntCast { dst, src, src_bits, dst_bits, signed, .. } = instruction {
+            return self.compile_intcast(dst, src, *src_bits, *dst_bits, *signed, code_builder);
         }
 
         // 共享的指令 dispatch（通过宏生成，避免跨平台重复）
@@ -460,7 +798,16 @@ impl X86Compiler {
             }
             (Operand::Register { id }, Operand::Immediate { value }) => {
                 let reg = self.get_physical_register(id)?;
-                self.emit_cmp_reg_imm32(code_builder, reg, *value as i32);
+                if *value >= i32::MIN as i64 && *value <= i32::MAX as i64 {
+                    self.emit_cmp_reg_imm32(code_builder, reg, *value as i32);
+                } else {
+                    // 使用临时寄存器（避开 reg）装载 64 位立即数，PUSH/POP 不修改 EFLAGS
+                    let tmp: u8 = if reg == 0 { 1 } else { 0 };
+                    code_builder.emit_byte(0x50 + tmp); // PUSH tmp
+                    self.emit_mov_reg_imm64(code_builder, tmp, *value);
+                    self.emit_cmp_reg_reg(code_builder, reg, tmp);
+                    code_builder.emit_byte(0x58 + tmp); // POP tmp (preserves flags)
+                }
             }
             _ => {
                 return Err(format!(
@@ -567,13 +914,22 @@ impl X86Compiler {
             }
             (Operand::Register { id }, Operand::Immediate { value }) => {
                 let reg = self.get_physical_register(id)?;
-                if dst_conflicts_src1 {
-                    // src1 寄存器被 XOR 清零了，从临时位置加载原始值
+                let lhs_reg = if dst_conflicts_src1 {
+                    // src1 寄存器被 XOR 清零了，从临时位置加载原始值到 RAX
                     let tmp: u8 = 0; // RAX
                     self.emit_mov_reg_mem(code_builder, tmp, vm_sp, -8);
-                    self.emit_cmp_reg_imm32(code_builder, tmp, *value as i32);
+                    tmp
                 } else {
-                    self.emit_cmp_reg_imm32(code_builder, reg, *value as i32);
+                    reg
+                };
+                if *value >= i32::MIN as i64 && *value <= i32::MAX as i64 {
+                    self.emit_cmp_reg_imm32(code_builder, lhs_reg, *value as i32);
+                } else {
+                    let imm_tmp: u8 = if lhs_reg == 1 { 2 } else { 1 }; // RCX or RDX
+                    code_builder.emit_byte(0x50 + imm_tmp); // PUSH imm_tmp
+                    self.emit_mov_reg_imm64(code_builder, imm_tmp, *value);
+                    self.emit_cmp_reg_reg(code_builder, lhs_reg, imm_tmp);
+                    code_builder.emit_byte(0x58 + imm_tmp); // POP imm_tmp (preserves flags)
                 }
             }
             _ => {
@@ -713,6 +1069,17 @@ impl X86Compiler {
         code_builder: &mut CodeBuilder,
     ) -> crate::Result<()> {
         let dst_reg = self.get_physical_register(dst)?;
+
+        // Wave 10: 零分配 0-arg 枚举单例（tag in 0..256）
+        if let Some(tag_str) = name.strip_prefix("enum_singleton_") {
+            if let Ok(tag) = tag_str.parse::<i64>() {
+                if let Some(ptr) = karte_rt::zero_arg_singleton_ptr(tag) {
+                    self.emit_mov_reg_imm64(code_builder, dst_reg, ptr as i64);
+                    return Ok(());
+                }
+            }
+            return Err(format!("无效的 0-arg 枚举单例全局符号: {}", name).into());
+        }
 
         // vm_sp 是动态值（R10 寄存器），不是全局变量，需要特殊处理
         if name == "vm_sp" {
@@ -1434,6 +1801,338 @@ impl X86Compiler {
         Ok(())
     }
 
+    /// 生成 One-shot Fiber body 入口序言（由 `karte_rt_fiber_create` 按 System V C ABI 调用，RDI = arg）
+    fn emit_fiber_entry_prologue(&self, code_builder: &mut CodeBuilder) -> crate::Result<()> {
+        let vm_sp: u8 = 10; // R10
+        let vm_fp: u8 = 11; // R11
+
+        // 1. 保存 RBP 与 callee-saved 寄存器（保持 16 字节对齐）
+        self.emit_push(code_builder, 5); // push rbp
+        self.emit_mov_reg_reg(code_builder, 5, 4); // mov rbp, rsp
+        let callee_saved = self.get_callee_saved_registers();
+        for &reg in &callee_saved {
+            self.emit_push(code_builder, reg);
+        }
+        if callee_saved.len() % 2 != 0 {
+            self.emit_sub_reg_imm32(code_builder, 4, 8);
+        }
+
+        // 2. 在当前硬件 RSP 处建立 Fiber 专属虚拟栈（RDI 保持 arg0，匹配 Karte 参数 0 约定）
+        self.emit_mov_reg_reg(code_builder, vm_sp, 4); // R10 = RSP
+        self.emit_sub_reg_imm32(code_builder, vm_sp, 16);
+        self.emit_mov_reg_reg(code_builder, 0, 4); // RAX = original RSP
+        self.emit_mov_mem_reg(code_builder, vm_sp, 0, 0); // [vm_sp+0] = original RSP
+        self.emit_mov_mem_imm32(code_builder, vm_sp, 8, 0);
+
+        // 3. 硬件 RSP 下移 32KB，留出高 32KB 给 Fiber 虚拟栈
+        self.emit_sub_reg_imm32(code_builder, 4, 32768);
+
+        // 4. 匹配 main epilogue 的 16 字节返回槽占位，设置 vm_fp = vm_sp
+        self.emit_sub_reg_imm32(code_builder, vm_sp, 16);
+        self.emit_mov_mem_imm32(code_builder, vm_sp, 0, 0);
+        self.emit_mov_mem_imm32(code_builder, vm_sp, 8, 0);
+        self.emit_mov_reg_reg(code_builder, vm_fp, vm_sp);
+
+        Ok(())
+    }
+
+    // ==================== x86_64 硬件 SSE2 IEEE-754 浮点编译方法（基本块级 XMM 缓存） ====================
+
+    fn ensure_operand_in_xmm(
+        &mut self,
+        op: &Operand,
+        is_f32: bool,
+        scratch_xmm: u8,
+        pinned: &[u8],
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<u8> {
+        match op {
+            Operand::Register { id } => {
+                let gpr = self.get_physical_register(id)?;
+                if let Some(slot) = &mut self.xmm_cache.slots[gpr as usize] {
+                    if slot.is_f32 == is_f32 {
+                        let xmm = slot.xmm;
+                        let now = self.xmm_cache.tick();
+                        if let Some(s) = &mut self.xmm_cache.slots[gpr as usize] {
+                            s.last_use = now;
+                        }
+                        return Ok(xmm);
+                    }
+                    self.xmm_cache.flush_gpr(gpr, cb);
+                    self.xmm_cache.invalidate_gpr(gpr);
+                }
+                let xmm = self.xmm_cache.alloc_xmm_for_gpr(gpr, is_f32, false, pinned, cb);
+                X86XmmCache::emit_movq_gpr_to_xmm(xmm, gpr, is_f32, cb);
+                Ok(xmm)
+            }
+            Operand::Immediate { value } => {
+                // 使用 RAX(0) 暂存立即数，先确保 RAX 不在 dirty XMM 中
+                self.xmm_cache.flush_gpr(0, cb);
+                self.xmm_cache.invalidate_gpr(0);
+                self.emit_mov_reg_imm64(cb, 0, *value);
+                X86XmmCache::emit_movq_gpr_to_xmm(scratch_xmm, 0, is_f32, cb);
+                Ok(scratch_xmm)
+            }
+            _ => Err(format!("x86_64 浮点指令不支持的操作数: {:?}", op).into()),
+        }
+    }
+
+    fn emit_sse_op_xmm_xmm(opcode: u8, dst_xmm: u8, src_xmm: u8, is_f32: bool, cb: &mut CodeBuilder) {
+        cb.emit_byte(if is_f32 { 0xF3 } else { 0xF2 });
+        if dst_xmm >= 8 || src_xmm >= 8 {
+            let rex = 0x40
+                | if dst_xmm >= 8 { 0x04 } else { 0 }
+                | if src_xmm >= 8 { 0x01 } else { 0 };
+            cb.emit_byte(rex);
+        }
+        cb.emit_bytes(&[0x0F, opcode, 0xC0 | ((dst_xmm & 7) << 3) | (src_xmm & 7)]);
+    }
+
+    fn emit_ucomi_xmm_xmm(lhs_xmm: u8, rhs_xmm: u8, is_f32: bool, cb: &mut CodeBuilder) {
+        if !is_f32 {
+            cb.emit_byte(0x66);
+        }
+        if lhs_xmm >= 8 || rhs_xmm >= 8 {
+            let rex = 0x40
+                | if lhs_xmm >= 8 { 0x04 } else { 0 }
+                | if rhs_xmm >= 8 { 0x01 } else { 0 };
+            cb.emit_byte(rex);
+        }
+        cb.emit_bytes(&[0x0F, 0x2E, 0xC0 | ((lhs_xmm & 7) << 3) | (rhs_xmm & 7)]);
+    }
+
+    fn compile_float_binop(
+        &mut self,
+        dst: &Register,
+        src1: &Operand,
+        src2: &Operand,
+        is_f32: bool,
+        opcode: u8,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let x1 = self.ensure_operand_in_xmm(src1, is_f32, 14, &[], cb)?;
+        let x2 = self.ensure_operand_in_xmm(src2, is_f32, 15, &[x1], cb)?;
+        let dst_xmm = self.xmm_cache.alloc_xmm_for_gpr(dst_reg, is_f32, true, &[x1, x2], cb);
+        if dst_xmm == x2 && x1 != x2 {
+            X86XmmCache::emit_movsd_xmm_to_xmm(14, x1, is_f32, cb);
+            Self::emit_sse_op_xmm_xmm(opcode, 14, x2, is_f32, cb);
+            X86XmmCache::emit_movsd_xmm_to_xmm(dst_xmm, 14, is_f32, cb);
+        } else {
+            X86XmmCache::emit_movsd_xmm_to_xmm(dst_xmm, x1, is_f32, cb);
+            Self::emit_sse_op_xmm_xmm(opcode, dst_xmm, x2, is_f32, cb);
+        }
+        Ok(())
+    }
+
+    fn compile_float_neg(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        is_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let x_src = self.ensure_operand_in_xmm(src, is_f32, 15, &[], cb)?;
+        let dst_xmm = self.xmm_cache.alloc_xmm_for_gpr(dst_reg, is_f32, true, &[x_src], cb);
+        cb.emit_bytes(&[0x66, 0x45, 0x0F, 0x57, 0xF6]); // xorpd xmm14, xmm14
+        Self::emit_sse_op_xmm_xmm(0x5C, 14, x_src, is_f32, cb);
+        X86XmmCache::emit_movsd_xmm_to_xmm(dst_xmm, 14, is_f32, cb);
+        Ok(())
+    }
+
+    fn compile_float_sqrt(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        is_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let x_src = self.ensure_operand_in_xmm(src, is_f32, 14, &[], cb)?;
+        let dst_xmm = self.xmm_cache.alloc_xmm_for_gpr(dst_reg, is_f32, true, &[x_src], cb);
+        Self::emit_sse_op_xmm_xmm(0x51, dst_xmm, x_src, is_f32, cb);
+        Ok(())
+    }
+
+    fn compile_float_compare_set(
+        &mut self,
+        dst: &Register,
+        condition: &ComparisonCondition,
+        src1: &Operand,
+        src2: &Operand,
+        is_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let x1 = self.ensure_operand_in_xmm(src1, is_f32, 14, &[], cb)?;
+        let x2 = self.ensure_operand_in_xmm(src2, is_f32, 15, &[x1], cb)?;
+        self.xmm_cache.invalidate_gpr(dst_reg);
+        Self::emit_ucomi_xmm_xmm(x1, x2, is_f32, cb);
+        self.emit_mov_reg_imm64(cb, dst_reg, 0);
+        let emit_setcc = |cb: &mut CodeBuilder, cc: u8, reg: u8| {
+            if reg >= 4 {
+                cb.emit_byte(0x40 | if reg >= 8 { 0x01 } else { 0 });
+            }
+            cb.emit_bytes(&[0x0F, cc, 0xC0 | (reg & 7)]);
+        };
+        match condition {
+            ComparisonCondition::GreaterThan => emit_setcc(cb, 0x97, dst_reg),
+            ComparisonCondition::GreaterEqual => emit_setcc(cb, 0x93, dst_reg),
+            ComparisonCondition::LessThan => {
+                Self::emit_ucomi_xmm_xmm(x2, x1, is_f32, cb);
+                emit_setcc(cb, 0x97, dst_reg);
+            }
+            ComparisonCondition::LessEqual => {
+                Self::emit_ucomi_xmm_xmm(x2, x1, is_f32, cb);
+                emit_setcc(cb, 0x93, dst_reg);
+            }
+            ComparisonCondition::Equal => {
+                emit_setcc(cb, 0x94, dst_reg);
+                cb.emit_bytes(&[0x7B, 0x03]);
+                let rex = 0x48
+                    | if dst_reg >= 8 { 0x04 } else { 0 }
+                    | if dst_reg >= 8 { 0x01 } else { 0 };
+                cb.emit_bytes(&[rex, 0x31, 0xC0 | ((dst_reg & 7) << 3) | (dst_reg & 7)]);
+            }
+            ComparisonCondition::NotEqual => {
+                emit_setcc(cb, 0x95, dst_reg);
+                cb.emit_bytes(&[0x7B, 0x04]);
+                cb.emit_bytes(&[
+                    0x48 | if dst_reg >= 8 { 0x01 } else { 0 },
+                    0x83,
+                    0xC8 | (dst_reg & 7),
+                    0x01,
+                ]);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_float_branch(
+        &mut self,
+        condition: &ComparisonCondition,
+        negate: bool,
+        src1: &Operand,
+        src2: &Operand,
+        target: &karte_lir::LabelId,
+        is_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let label_name = format!("label_{}", target.0);
+        let x1 = self.ensure_operand_in_xmm(src1, is_f32, 14, &[], cb)?;
+        let x2 = self.ensure_operand_in_xmm(src2, is_f32, 15, &[x1], cb)?;
+        self.xmm_cache.flush_all(cb);
+        let swap = matches!(
+            condition,
+            ComparisonCondition::LessThan | ComparisonCondition::LessEqual
+        );
+        if swap {
+            Self::emit_ucomi_xmm_xmm(x2, x1, is_f32, cb);
+        } else {
+            Self::emit_ucomi_xmm_xmm(x1, x2, is_f32, cb);
+        }
+
+        match (condition, negate) {
+            (ComparisonCondition::GreaterThan, false)
+            | (ComparisonCondition::LessThan, false) => {
+                cb.emit_jump(JumpType::ConditionalUnsignedHigher, &label_name);
+            }
+            (ComparisonCondition::GreaterEqual, false)
+            | (ComparisonCondition::LessEqual, false) => {
+                cb.emit_jump(JumpType::ConditionalPlus, &label_name);
+            }
+            (ComparisonCondition::GreaterThan, true)
+            | (ComparisonCondition::LessThan, true) => {
+                cb.emit_jump(JumpType::ConditionalUnsignedLowerSame, &label_name);
+            }
+            (ComparisonCondition::GreaterEqual, true)
+            | (ComparisonCondition::LessEqual, true) => {
+                cb.emit_jump(JumpType::ConditionalMinus, &label_name);
+            }
+            (ComparisonCondition::Equal, false) | (ComparisonCondition::NotEqual, true) => {
+                cb.emit_bytes(&[0x7A, 0x06]);
+                cb.emit_jump(JumpType::ConditionalEqual, &label_name);
+            }
+            (ComparisonCondition::NotEqual, false) | (ComparisonCondition::Equal, true) => {
+                cb.emit_jump(JumpType::ConditionalNotEqual, &label_name);
+                cb.emit_bytes(&[0x7B, 0x05]);
+                cb.emit_jump(JumpType::Unconditional, &label_name);
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_int_to_float(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        to_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let gpr = match src {
+            Operand::Register { id } => {
+                let r = self.get_physical_register(id)?;
+                self.xmm_cache.flush_gpr(r, cb);
+                r
+            }
+            Operand::Immediate { value } => {
+                self.xmm_cache.flush_gpr(0, cb);
+                self.xmm_cache.invalidate_gpr(0);
+                self.emit_mov_reg_imm64(cb, 0, *value);
+                0
+            }
+            _ => return Err(format!("x86_64 IntToFloat 不支持的操作数: {:?}", src).into()),
+        };
+        let dst_xmm = self.xmm_cache.alloc_xmm_for_gpr(dst_reg, to_f32, true, &[], cb);
+        cb.emit_byte(if to_f32 { 0xF3 } else { 0xF2 });
+        let rex = 0x48
+            | if dst_xmm >= 8 { 0x04 } else { 0 }
+            | if gpr >= 8 { 0x01 } else { 0 };
+        cb.emit_byte(rex);
+        cb.emit_bytes(&[0x0F, 0x2A, 0xC0 | ((dst_xmm & 7) << 3) | (gpr & 7)]);
+        Ok(())
+    }
+
+    fn compile_float_to_int(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        from_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let x_src = self.ensure_operand_in_xmm(src, from_f32, 14, &[], cb)?;
+        self.xmm_cache.invalidate_gpr(dst_reg);
+        cb.emit_byte(if from_f32 { 0xF3 } else { 0xF2 });
+        let rex = 0x48
+            | if dst_reg >= 8 { 0x04 } else { 0 }
+            | if x_src >= 8 { 0x01 } else { 0 };
+        cb.emit_byte(rex);
+        cb.emit_bytes(&[0x0F, 0x2C, 0xC0 | ((dst_reg & 7) << 3) | (x_src & 7)]);
+        Ok(())
+    }
+
+    fn compile_float_cast(
+        &mut self,
+        dst: &Register,
+        src: &Operand,
+        from_f32: bool,
+        to_f32: bool,
+        cb: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let dst_reg = self.get_physical_register(dst)?;
+        let x_src = self.ensure_operand_in_xmm(src, from_f32, 14, &[], cb)?;
+        let dst_xmm = self.xmm_cache.alloc_xmm_for_gpr(dst_reg, to_f32, true, &[x_src], cb);
+        if from_f32 == to_f32 {
+            X86XmmCache::emit_movsd_xmm_to_xmm(dst_xmm, x_src, to_f32, cb);
+            return Ok(());
+        }
+        Self::emit_sse_op_xmm_xmm(0x5A, dst_xmm, x_src, from_f32, cb);
+        Ok(())
+    }
+
     /// 生成内部函数序言（用于虚拟机内部函数调用）
     fn emit_internal_function_prologue(&self, code_builder: &mut CodeBuilder) -> crate::Result<()> {
         // 内部函数使用虚拟栈，保存 callee-saved 到虚拟栈
@@ -1886,18 +2585,10 @@ impl X86Compiler {
         // 也保存当前函数使用的 callee-saved 寄存器
         // GC evacuation 会搬移堆对象，所有持有堆指针的寄存器都必须在虚拟栈上可见
         // 排除 R10(vm_sp) 和 R11(vm_fp) — 它们已在 caller_saved 中
-        let cc = CallingConvention::standard();
-        let callee_saved: Vec<u8> = self.current_function_used_regs
-            .iter()
-            .filter(|&&reg| {
-                cc.is_callee_saved(reg)
-                && reg != cc.stack_pointer   // 不保存 RSP
-                && reg != cc.frame_pointer   // 不保存 RBP
-                && reg != cc.stack_pointer   // 不重复保存 vm_sp(R10)
-                && reg != cc.frame_pointer   // 不重复保存 vm_fp(R11)
-                && !exclude.contains(&reg)   // 不在排除列表中
-            })
-            .cloned()
+        // 保存所有 VM callee-saved 通用寄存器（RBX=3, R12..R15），确保上层调用者持有的 GC 根指针可见
+        let callee_saved: Vec<u8> = [3u8, 12, 13, 14, 15]
+            .into_iter()
+            .filter(|reg| !exclude.contains(reg))
             .collect();
 
         // 合并寄存器列表（caller-saved 在前，callee-saved 在后）
@@ -1963,6 +2654,74 @@ impl X86Compiler {
         // 4. add vm_sp, stack_space（恢复虚拟栈位置）
         self.emit_add_reg_imm32(code_builder, vm_sp, stack_space as i32);
     }
+
+    /// 6 指令内联尾恢复 Evidence Stack 栈顶查找快路径 + C FFI 慢路径回退（x86-64）
+    fn compile_evidence_lookup_fast_path(
+        &mut self,
+        tag: &Register,
+        dst: &Register,
+        code_builder: &mut CodeBuilder,
+    ) -> crate::Result<()> {
+        let tag_reg = self.get_physical_register(tag)?;
+        let dst_reg = self.get_physical_register(dst)?;
+
+        self.xmm_cache.flush_gpr(tag_reg, code_builder);
+        self.xmm_cache.invalidate_gpr(dst_reg);
+
+        // 从 {RAX(0), RCX(1), RDX(2), RSI(6), RDI(7)} 选择两个与 dst_reg / tag_reg 均不冲突的临时寄存器
+        let mut scratches = [0u8, 1u8, 2u8, 6u8, 7u8]
+            .into_iter()
+            .filter(|&r| r != dst_reg && r != tag_reg);
+        let s1 = scratches.next().unwrap();
+        let s2 = scratches.next().unwrap();
+
+        let ev_ptr = karte_rt::evidence::evidence_stack_ptr() as i64;
+        let slow_label = self.next_label("ev_lookup_slow");
+        let done_label = self.next_label("ev_lookup_done");
+
+        self.emit_push(code_builder, s1);
+        self.emit_push(code_builder, s2);
+
+        // 1. s1 = &EVIDENCE_STACK; s2 = depth; if depth == 0 -> slow_label
+        self.emit_mov_reg_imm64(code_builder, s1, ev_ptr);
+        self.emit_mov_reg_mem(code_builder, s2, s1, 0);
+        // TEST s2, s2 (REX.W 85 /r)
+        self.emit_rex_prefix(code_builder, true, s2, 0, s2);
+        code_builder.emit_byte(0x85);
+        self.emit_modrm(code_builder, 0b11, s2, s2);
+        code_builder.emit_jump(JumpType::ConditionalEqual, &slow_label);
+
+        // 2. s1 = ev_ptr + (depth << 4) = &entries[depth - 1].closure_ptr
+        //    SHL s2, 4 (REX.W C1 /4 imm8)
+        self.emit_rex_prefix(code_builder, true, 0, 0, s2);
+        code_builder.emit_bytes(&[0xC1, 0xE0 | (s2 & 0x07), 4]);
+        self.emit_add_reg_reg(code_builder, s1, s2);
+
+        // 3. s2 = entries[depth - 1].tag = *(s1 - 8); if s2 != tag_reg -> slow_label
+        self.emit_mov_reg_mem(code_builder, s2, s1, -8);
+        self.emit_cmp_reg_reg(code_builder, s2, tag_reg);
+        code_builder.emit_jump(JumpType::ConditionalNotEqual, &slow_label);
+
+        // 4. 命中栈顶：dst_reg = *(s1 + 0)
+        self.emit_mov_reg_mem(code_builder, dst_reg, s1, 0);
+        self.emit_pop(code_builder, s2);
+        self.emit_pop(code_builder, s1);
+        code_builder.emit_jump(JumpType::Unconditional, &done_label);
+
+        // 冷慢路径：恢复临时寄存器，保存活跃 XMM 缓存后调用完整扫描函数
+        code_builder.define_label(&slow_label)?;
+        self.emit_pop(code_builder, s2);
+        self.emit_pop(code_builder, s1);
+        self.xmm_cache.emit_flush_dirty_without_mutating(code_builder);
+        let saved_xmms = self.xmm_cache.active_xmm_regs();
+        let xmm_space = X86XmmCache::emit_save_active_xmms(&saved_xmms, code_builder);
+        let call = RuntimeCall::extern_call(RuntimeIntrinsic::EvidenceLookup, &[*tag]);
+        self.emit_runtime_call(code_builder, call, Some(dst), None)?;
+        X86XmmCache::emit_restore_active_xmms(&saved_xmms, xmm_space, code_builder);
+
+        code_builder.define_label(&done_label)?;
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -1988,6 +2747,8 @@ impl JitCompiler for X86Compiler {
 
         // 缓存当前函数的 callee-saved 信息
         self.current_function_used_regs = function.get_used_regs().to_vec();
+        self.current_function_name = function.name.clone();
+        self.unique_label_counter = 0;
 
         // 计算栈帧大小
         // 注意：prologue 不分配帧空间——由 LIR 的 Sub vm_sp, N 指令分配
@@ -2008,14 +2769,15 @@ impl JitCompiler for X86Compiler {
         code_builder.define_label(&function_label)?;
 
         let is_main_function = self.is_entry_function(&function.name, program);
+        let is_fiber_entry = jit_utils::is_fiber_entry_function(&function.name);
+        let uses_c_abi_epilogue = is_main_function || is_fiber_entry;
 
-        // 只有 main 函数生成完整序言
+        // 只有 main 函数在标签之前生成完整序言
         if is_main_function {
             self.emit_main_function_prologue(&mut code_builder)?;
         }
 
-        // 内部函数不需要 main prologue，但需要保存 callee-saved
-        // 注意：旧测试可能没有 Label 作为第一个指令，这里做容错处理
+        // 内部函数和 Fiber 入口的第一个 Label 定义在序言之前（供标签地址直接调用）
         let has_first_label = matches!(function.instructions.first(), Some(Instruction::Label { .. }));
         if has_first_label {
             if let Some(Instruction::Label { id, .. }) = function.instructions.first() {
@@ -2023,16 +2785,19 @@ impl JitCompiler for X86Compiler {
             }
         }
 
-        // 内部函数生成简化序言
-        if !is_main_function {
+        if is_fiber_entry {
+            self.emit_fiber_entry_prologue(&mut code_builder)?;
+        } else if !is_main_function {
             self.emit_internal_function_prologue(&mut code_builder)?;
         }
 
         // 编译所有指令
+        self.xmm_cache.clear();
         let skip = if has_first_label { 1 } else { 0 };
         for instruction in function.instructions.iter().skip(skip) {
-            self.compile_instruction(instruction, &mut code_builder, program, is_main_function)?;
+            self.compile_instruction(instruction, &mut code_builder, program, uses_c_abi_epilogue)?;
         }
+        self.xmm_cache.flush_and_clear_all(&mut code_builder);
 
         // 构建 CompiledFunction（通过共享宏统一 finalize 逻辑）
         let compiled_function = finalize_compiled_function!(code_builder, function.name, "x86_64");
@@ -2067,7 +2832,9 @@ impl JitCompiler for X86Compiler {
     /// x86_64 平台的 runtime call 实现
     ///
     /// x86_64 使用系统栈中转（push/pop）来避免参数寄存器冲突，
-    /// 返回值在 restore 之后移动（因为 RAX 在 exclude 列表中）。
+    /// 返回值在 restore 之前从 RAX 移入 dst_reg（exclude 列表排除 dst_reg 而非 RAX），
+    /// 从而即使调用指令标记为非破坏性（如内联 Alloc/evidence_lookup 冷慢路径），
+    /// RAX 中活跃的调用者保存值也会被完整保存与恢复。
     fn emit_runtime_call(
         &mut self,
         code_builder: &mut CodeBuilder,
@@ -2076,7 +2843,8 @@ impl JitCompiler for X86Compiler {
         _ctx: Option<super::compiler_trait::RuntimeCallContext<'_>>,
     ) -> crate::Result<()> {
         let return_reg: u8 = 0; // RAX
-        let exclude: Vec<u8> = compute_exclude_return_reg(&call, result, return_reg);
+        let dst_phys = result.and_then(|r| self.get_physical_register(r).ok());
+        let exclude: Vec<u8> = compute_exclude_dst_reg(&call, result, dst_phys);
         let (saved_regs, stack_space) =
             self.save_call_clobbered_registers(code_builder, &exclude);
 
@@ -2146,6 +2914,38 @@ impl JitCompiler for X86Compiler {
             }
         }
 
+        // 在可能触发 GC 的运行时调用前，将最新 vm_sp (R10) 写入线程本地槽位（此时 RAX 空闲）
+        use super::ffi::RuntimeIntrinsic;
+        let is_gc_safepoint = matches!(
+            call.intrinsic,
+            RuntimeIntrinsic::AllocAligned
+                | RuntimeIntrinsic::AllocTyped
+                | RuntimeIntrinsic::Free
+                | RuntimeIntrinsic::GcSafepoint
+                | RuntimeIntrinsic::GcAlloc
+                | RuntimeIntrinsic::StringConcat
+                | RuntimeIntrinsic::StringCharAt
+                | RuntimeIntrinsic::StringSubstring
+                | RuntimeIntrinsic::Trim
+                | RuntimeIntrinsic::CharToString
+                | RuntimeIntrinsic::ToString
+                | RuntimeIntrinsic::FiberEnter
+                | RuntimeIntrinsic::FiberSuspend
+                | RuntimeIntrinsic::FiberResume
+                | RuntimeIntrinsic::SbNew
+                | RuntimeIntrinsic::SbPushStr
+                | RuntimeIntrinsic::SbPushChar
+                | RuntimeIntrinsic::SbPushInt
+                | RuntimeIntrinsic::SbFinish
+                | RuntimeIntrinsic::SysReadFile
+                | RuntimeIntrinsic::SysEnvGet
+        );
+        if is_gc_safepoint {
+            let vsp_slot = karte_gc::virtual_stack_top_slot_ptr() as i64;
+            self.emit_mov_reg_imm64(code_builder, 0, vsp_slot); // RAX = &CURRENT_VIRTUAL_STACK_TOP
+            self.emit_mov_mem_reg(code_builder, 0, 0, 10); // [RAX] = R10 (vm_sp)
+        }
+
         self.emit_call_absolute(code_builder, call.intrinsic.symbol_ptr() as u64);
 
         // 清理栈参数（如果有超过 6 个参数的）
@@ -2155,8 +2955,7 @@ impl JitCompiler for X86Compiler {
             self.emit_add_reg_imm32(code_builder, 4, (stack_arg_count * 8) as i32); // RSP=4
         }
 
-        self.restore_call_clobbered_registers(code_builder, &saved_regs, stack_space);
-
+        // 在 restore 之前将返回值从 RAX 移到 dst_reg，随后 restore 会恢复包括 RAX 在内的所有其他活跃寄存器
         if let (Some(dst), true) = (result, call.expects_result()) {
             let dst_reg = self.get_physical_register(dst)?;
             if dst_reg != return_reg {
@@ -2164,7 +2963,123 @@ impl JitCompiler for X86Compiler {
             }
         }
 
+        self.restore_call_clobbered_registers(code_builder, &saved_regs, stack_space);
+
         Ok(())
+    }
+
+    /// x86-64 Immix 内联 bump-pointer 快路径 + FFI 慢路径回退
+    fn compile_alloc(
+        &mut self,
+        dst: &Register,
+        size: usize,
+        _alignment: usize,
+        allocation_type: &karte_lir::AllocationType,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<super::compiler_trait::RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let obj_type: u8 = match allocation_type {
+            karte_lir::AllocationType::Heap => karte_gc::ObjectType::Conservative as u8,
+            karte_lir::AllocationType::HeapAtomic => karte_gc::ObjectType::Atomic as u8,
+            _ => {
+                return Err(format!(
+                    "Alloc instruction with unsupported allocation type: {:?}",
+                    allocation_type
+                )
+                .into());
+            }
+        };
+
+        let req_size = size.max(8);
+        let body_size = (req_size + 7) & !7;
+        let total_size = body_size + 8;
+        let dst_reg = self.get_physical_register(dst)?;
+
+        if total_size <= karte_gc::LINE_SIZE {
+            self.xmm_cache.invalidate_gpr(dst_reg);
+            // 从 {RAX(0), RCX(1), RDX(2)} 选择两个与 dst_reg 不冲突的临时寄存器
+            let mut scratches = [0u8, 1u8, 2u8].into_iter().filter(|&r| r != dst_reg);
+            let s1 = scratches.next().unwrap();
+            let s2 = scratches.next().unwrap();
+
+            let curr_block_slot = karte_gc::fast_alloc_curr_block_slot() as i64;
+            let slow_label = self.next_label("immix_slow");
+            let done_label = self.next_label("immix_done");
+
+            self.emit_push(code_builder, s1);
+            self.emit_push(code_builder, s2);
+
+            // 1. s1 = *(curr_block_slot); if null -> slow_label
+            self.emit_mov_reg_imm64(code_builder, s1, curr_block_slot);
+            self.emit_mov_reg_mem(code_builder, s1, s1, 0);
+            self.emit_cmp_reg_imm32(code_builder, s1, 0);
+            code_builder.emit_jump(JumpType::ConditionalEqual, &slow_label);
+
+            // 2. dst_reg = curr_block->cursor (offset 0), s2 = curr_block->hole_end (offset 8)
+            self.emit_mov_reg_mem(code_builder, dst_reg, s1, 0);
+            self.emit_mov_reg_mem(code_builder, s2, s1, 8);
+
+            // 3. 若 cursor + total_size >= hole_end -> slow_label
+            self.emit_sub_reg_imm32(code_builder, s2, total_size as i32);
+            self.emit_cmp_reg_reg(code_builder, dst_reg, s2);
+            code_builder.emit_jump(JumpType::ConditionalGreaterEqual, &slow_label);
+
+            // 4. 更新 curr_block->cursor = cursor + total_size
+            self.emit_mov_reg_reg(code_builder, s2, dst_reg);
+            self.emit_add_reg_imm32(code_builder, s2, total_size as i32);
+            self.emit_mov_mem_reg(code_builder, s1, 0, s2);
+
+            // 5. 写入 8 字节 ImmixObject 头部：((cursor as u32) << 32) | (total_size << 16) | (obj_type << 8)
+            self.emit_mov_reg_reg(code_builder, s2, dst_reg);
+            // SHL s2, 32 (REX.W + C1 /4 imm8)
+            self.emit_rex_prefix(code_builder, true, 0, 0, s2);
+            code_builder.emit_bytes(&[0xC1, 0xE0 | (s2 & 0x07), 32]);
+            let hdr_lo32 = ((total_size as i64) << 16) | ((obj_type as i64) << 8);
+            self.emit_mov_reg_imm64(code_builder, s1, hdr_lo32);
+            // OR s2, s1 (REX.W + 09 /r)
+            self.emit_rex_prefix(code_builder, true, s1, 0, s2);
+            code_builder.emit_byte(0x09);
+            self.emit_modrm(code_builder, 0b11, s1, s2);
+            self.emit_mov_mem_reg(code_builder, dst_reg, 0, s2);
+
+            // 6. 清零 payload 字
+            self.emit_mov_reg_imm64(code_builder, s2, 0);
+            for off in (8..total_size).step_by(8) {
+                self.emit_mov_mem_reg(code_builder, dst_reg, off as i32, s2);
+            }
+
+            // 7. 返回 body 指针 = cursor + 8，恢复临时寄存器
+            self.emit_add_reg_imm32(code_builder, dst_reg, 8);
+            self.emit_pop(code_builder, s2);
+            self.emit_pop(code_builder, s1);
+            code_builder.emit_jump(JumpType::Unconditional, &done_label);
+
+            // 慢路径：先恢复临时寄存器，再保存活跃 XMM 缓存并执行 FFI
+            code_builder.define_label(&slow_label)?;
+            self.emit_pop(code_builder, s2);
+            self.emit_pop(code_builder, s1);
+            self.xmm_cache.emit_flush_dirty_without_mutating(code_builder);
+            let saved_xmms = self.xmm_cache.active_xmm_regs();
+            let xmm_space = X86XmmCache::emit_save_active_xmms(&saved_xmms, code_builder);
+            self.emit_runtime_call(
+                code_builder,
+                RuntimeCall::alloc_typed(req_size, obj_type),
+                Some(dst),
+                ctx,
+            )?;
+            X86XmmCache::emit_restore_active_xmms(&saved_xmms, xmm_space, code_builder);
+
+            code_builder.define_label(&done_label)?;
+            Ok(())
+        } else {
+            self.xmm_cache.flush_and_clear_all(code_builder);
+            self.emit_runtime_call(
+                code_builder,
+                RuntimeCall::alloc_typed(req_size, obj_type),
+                Some(dst),
+                ctx,
+            )
+        }
     }
 
     fn compile_syscall6(

@@ -62,30 +62,70 @@ struct GlobalPatch {
 #[derive(Debug, Clone)]
 pub struct AArch64Runtime {
     pub code: Vec<u8>,
+    /// 可写数据段 (.data)，存放所有可变运行时全局变量 (严格 W^X，与可执行代码段分离)
+    pub data: Vec<u8>,
+    pub code_base: u64,
+    pub data_base: u64,
     pub functions: Vec<RuntimeFunction>,
     pub call_main_offset: usize,
     global_patches: Vec<GlobalPatch>,
-    globals_data_offset: usize,
 }
 
 impl AArch64Runtime {
     pub fn new() -> Self {
-        Self { code: Vec::new(), functions: Vec::new(), call_main_offset: 0, global_patches: Vec::new(), globals_data_offset: 0 }
+        Self::with_bases(
+            super::runtime_x86::DEFAULT_CODE_BASE,
+            super::runtime_x86::DEFAULT_DATA_BASE,
+        )
+    }
+
+    pub fn with_bases(code_base: u64, data_base: u64) -> Self {
+        Self {
+            code: Vec::new(),
+            data: vec![0u8; GLOBALS_SIZE],
+            code_base,
+            data_base,
+            functions: Vec::new(),
+            call_main_offset: 0,
+            global_patches: Vec::new(),
+        }
     }
 
     pub fn find_offset(&self, name: &str) -> Option<usize> {
         self.functions.iter().find(|f| f.name == name).map(|f| f.offset)
     }
 
+    /// 查找运行时全局变量在可写 `.data` 段中的虚拟地址
+    pub fn find_global_addr(&self, name: &str) -> Option<u64> {
+        let offset = match name {
+            "__bump_ptr" => G_BUMP_PTR,
+            "__heap_start" => G_HEAP_START,
+            "__heap_limit" => G_HEAP_LIMIT,
+            "__vstack_bottom" => G_VSTACK_BOTTOM,
+            "__vstack_top" => G_VSTACK_TOP,
+            "__alloc_count" => G_ALLOC_COUNT,
+            "__gc_threshold" => G_GC_THRESHOLD,
+            _ => return None,
+        };
+        Some(self.data_base + offset as u64)
+    }
+
     pub fn generate(mut self) -> Self {
         self.emit_start();
         self.emit_gc_alloc();
+        self.emit_gc_alloc_simple();
         self.emit_gc_collect();
         self.emit_gc_safepoint();
         self.emit_nop(runtime_names::GC_UPDATE_STACK_TOP);
         self.emit_nop(runtime_names::FREE);
         self.emit_nop(runtime_names::RETAIN);
         self.emit_nop(runtime_names::RELEASE);
+        self.emit_raw_syscall6();
+        self.emit_mem_load64();
+        self.emit_mem_store64();
+        self.emit_print_number();
+        self.emit_print_bool();
+        self.emit_panic();
         self.patch_globals();
         self.patch_internal_calls();
         self
@@ -297,26 +337,27 @@ impl AArch64Runtime {
     }
 
     fn patch_globals(&mut self) {
-        let globals_start = self.globals_data_offset;
         for patch in &self.global_patches {
-            let target = globals_start + patch.global_offset;
+            let target_vaddr = self.data_base + patch.global_offset as u64;
             let adrp_pos = patch.adrp_pos;
+            let pc_vaddr = self.code_base + adrp_pos as u64;
 
-            let pc_page = adrp_pos & !0xFFF;
-            let target_page = target & !0xFFF;
+            let pc_page = pc_vaddr & !0xFFF;
+            let target_page = target_vaddr & !0xFFF;
             let page_offset = target_page as i64 - pc_page as i64;
-            let immhi = ((page_offset as u64) >> 12) as u32;
-            let immlo = ((page_offset as u64) >> 2) as u32 & 0x3;
+            let immlo = ((page_offset >> 12) & 0x3) as u32;
+            let immhi = ((page_offset >> 14) & 0x7FFFF) as u32;
 
-            let adrp_word = u32::from_le_bytes(self.code[adrp_pos..adrp_pos + 4].try_into().unwrap());
+            let adrp_word =
+                u32::from_le_bytes(self.code[adrp_pos..adrp_pos + 4].try_into().unwrap());
             let rd = adrp_word & 0x1F;
-            // ADRP 编码: 1 | 10000 | immlo(2) | 000000 | immhi(19) | Rd(5)
-            // bit 31 = 1 表示 ADRP（页地址），0 表示 ADR（PC相对地址）
-            let new_adrp = (1u32 << 31) | (0b10000u32 << 24) | (immlo << 29) | ((immhi & 0x7FFFF) << 5) | rd;
+            // ARMv8-A ADRP: bit[31]=1, bit[30:29]=immlo, bit[28:24]=10000, bit[23:5]=immhi, bit[4:0]=Rd
+            let new_adrp =
+                (1u32 << 31) | (immlo << 29) | (0b10000u32 << 24) | (immhi << 5) | rd;
             self.code[adrp_pos..adrp_pos + 4].copy_from_slice(&new_adrp.to_le_bytes());
 
             let mem_pos = patch.mem_pos;
-            let page_inner = (target & 0xFFF) as u32;
+            let page_inner = (target_vaddr & 0xFFF) as u32;
             let mem_word = u32::from_le_bytes(self.code[mem_pos..mem_pos + 4].try_into().unwrap());
             let new_mem = (mem_word & !(0xFFFu32 << 10)) | (((page_inner / 8) & 0xFFF) << 10);
             self.code[mem_pos..mem_pos + 4].copy_from_slice(&new_mem.to_le_bytes());
@@ -381,8 +422,9 @@ impl AArch64Runtime {
         self.mov_imm64(X9, 4 * 1024 * 1024);
         self.add(X25, X24, X9); // X25 = heap_limit
 
-        // 全局变量初始化
-        self.store_global(X24, G_BUMP_PTR);
+        // 全局变量初始化 (bump_ptr 跳过 24 字节 inline header 并 16 字节对齐到 +32)
+        self.add_imm(X9, X24, 32);
+        self.store_global(X9, G_BUMP_PTR);
         self.store_global(X24, G_HEAP_START);
         self.store_global(X25, G_HEAP_LIMIT);
         self.store_global(X20, G_VSTACK_BOTTOM);
@@ -625,11 +667,6 @@ impl AArch64Runtime {
         self.mov_imm64(X8, 94);
         self.svc0();
 
-        // 全局数据区 (7 × 8 = 56 bytes)
-        while self.code.len() % 8 != 0 { self.nop(); }
-        self.globals_data_offset = self.code.len();
-        for _ in 0..7 { self.u64(0); }
-
         self.fn_end();
     }
 
@@ -694,5 +731,192 @@ impl AArch64Runtime {
         self.fn_start(runtime_names::GC_SAFEPOINT);
         self.ret();
         self.fn_end();
+    }
+
+    /// __karte_gc_alloc(size: u64) -> ptr
+    /// 设置 X1 = 8 对齐并尾调用 __karte_gc_alloc_aligned
+    fn emit_gc_alloc_simple(&mut self) {
+        self.fn_start(runtime_names::GC_ALLOC);
+        self.mov_imm64(X1, 8);
+        let target_off = self.find_offset(runtime_names::GC_ALLOC_ALIGNED).unwrap();
+        let cur_off = self.code.len();
+        self.b((target_off as i32) - (cur_off as i32));
+        self.fn_end();
+    }
+
+    /// __karte_raw_syscall6(sysno, a1, a2, a3, a4, a5, a6) -> i64
+    /// AAPCS64 入参: X0=sysno, X1=a1, X2=a2, X3=a3, X4=a4, X5=a5, X6=a6
+    /// Linux AArch64 syscall ABI: X8=sysno, X0..X5=a1..a6, svc #0, 返回值在 X0
+    fn emit_raw_syscall6(&mut self) {
+        self.fn_start(runtime_names::RAW_SYSCALL6);
+        self.mov_reg(X8, X0);
+        self.mov_reg(X0, X1);
+        self.mov_reg(X1, X2);
+        self.mov_reg(X2, X3);
+        self.mov_reg(X3, X4);
+        self.mov_reg(X4, X5);
+        self.mov_reg(X5, X6);
+        self.svc0();
+        self.ret();
+        self.fn_end();
+    }
+
+    /// __karte_mem_load64(addr: u64) -> u64
+    fn emit_mem_load64(&mut self) {
+        self.fn_start(runtime_names::MEM_LOAD64);
+        self.ldr_offset(X0, X0, 0);
+        self.ret();
+        self.fn_end();
+    }
+
+    /// __karte_mem_store64(addr: u64, value: u64) -> 0
+    fn emit_mem_store64(&mut self) {
+        self.fn_start(runtime_names::MEM_STORE64);
+        self.str_offset(X1, X0, 0);
+        self.mov_imm64(X0, 0);
+        self.ret();
+        self.fn_end();
+    }
+
+    /// __karte_panic() -> !
+    /// 向 stderr (fd=2) 输出 "panic\n" 并 exit_group(1)
+    fn emit_panic(&mut self) {
+        self.fn_start(runtime_names::PANIC);
+        self.sub_imm(SP_R, SP_R, 16);
+        for (idx, &ch) in b"panic\n".iter().enumerate() {
+            self.strb_imm(SP_R, idx as u32, ch);
+        }
+        self.mov_imm64(X0, 2); // fd = stderr
+        self.mov_reg(X1, SP_R);
+        self.mov_imm64(X2, 6);
+        self.mov_imm64(X8, 64); // sys_write
+        self.svc0();
+
+        self.add_imm(SP_R, SP_R, 16);
+        self.mov_imm64(X0, 1); // exit status = 1
+        self.mov_imm64(X8, 94); // sys_exit_group
+        self.svc0();
+        self.fn_end();
+    }
+
+    /// __karte_print_bool(value: i64) -> 0
+    /// value == 0 输出 "false\n"，否则输出 "true\n"
+    fn emit_print_bool(&mut self) {
+        self.fn_start(runtime_names::PRINT_BOOL);
+        self.sub_imm(SP_R, SP_R, 16);
+
+        self.ands_reg(XZR, X0, X0);
+        let false_br = self.code.len();
+        self.b_cond(COND_EQ, 0);
+
+        // true 分支: "true\n" (5 bytes)
+        for (idx, &ch) in b"true\n".iter().enumerate() {
+            self.strb_imm(SP_R, idx as u32, ch);
+        }
+        self.mov_imm64(X2, 5);
+        let write_br = self.code.len();
+        self.b(0);
+
+        // false 分支: "false\n" (6 bytes)
+        let false_label = self.code.len();
+        self.patch_b_cond(false_br, false_label);
+        for (idx, &ch) in b"false\n".iter().enumerate() {
+            self.strb_imm(SP_R, idx as u32, ch);
+        }
+        self.mov_imm64(X2, 6);
+
+        // sys_write(1, SP, X2)
+        let write_label = self.code.len();
+        self.patch_b(write_br, write_label);
+        self.mov_imm64(X0, 1); // fd = stdout
+        self.mov_reg(X1, SP_R);
+        self.mov_imm64(X8, 64); // sys_write
+        self.svc0();
+
+        self.add_imm(SP_R, SP_R, 16);
+        self.mov_imm64(X0, 0);
+        self.ret();
+        self.fn_end();
+    }
+
+    /// __karte_print_number(value: i64) -> 0
+    /// 将有符号 64 位整数格式化为十进制 + '\n' 输出到 stdout（支持 0、负数及 i64::MIN）
+    fn emit_print_number(&mut self) {
+        self.fn_start(runtime_names::PRINT_NUMBER);
+        // 48 字节栈帧: [SP+0..32) 格式化缓冲, [SP+32] 保存 X28, [SP+40] 保存 LR
+        self.sub_imm(SP_R, SP_R, 48);
+        self.str_offset(X28, SP_R, 32);
+        self.str_offset(LR, SP_R, 40);
+
+        // 从缓冲区末尾 SP+31 向前写入: 先写 '\n'
+        self.add_imm(X1, SP_R, 31); // X1 = 写指针
+        self.strb_imm(X1, 0, b'\n');
+        self.mov_imm64(X2, 1); // X2 = 字节计数
+
+        // X3 = 负号标志 (0/1)
+        self.mov_imm64(X3, 0);
+        self.cmp_imm(X0, 0);
+        let non_neg_br = self.code.len();
+        self.b_cond(COND_GE, 0);
+        self.mov_imm64(X3, 1);
+        // 无符号取反: 对 i64::MIN (0x8000...) 仍得 0x8000... (2^63), 配合 UDIV 精确无溢出!
+        self.sub_reg(X0, XZR, X0);
+        let non_neg_label = self.code.len();
+        self.patch_b_cond(non_neg_br, non_neg_label);
+
+        // X9 = 10
+        self.mov_imm64(X9, 10);
+
+        // do { quot = udiv(X0, 10); rem = X0 - quot * 10; *(--X1) = '0' + rem; X2++; X0 = quot; } while (X0 != 0)
+        let loop_start = self.code.len();
+        self.div_by_10(X4, X0, X5); // X4 = X0 / 10, X5 = X0 % 10
+        self.add_imm(X5, X5, b'0' as u32);
+        self.sub_imm(X1, X1, 1);
+        self.strb_reg(X5, X1, 0);
+        self.add_imm(X2, X2, 1);
+        self.mov_reg(X0, X4);
+        self.ands_reg(XZR, X0, X0);
+        let back_pos = self.code.len();
+        self.b_cond(COND_NE, (loop_start as i32) - (back_pos as i32));
+
+        // 如果是负数，在最前面写入 '-'
+        self.ands_reg(XZR, X3, X3);
+        let no_minus_br = self.code.len();
+        self.b_cond(COND_EQ, 0);
+        self.sub_imm(X1, X1, 1);
+        self.strb_imm(X1, 0, b'-');
+        self.add_imm(X2, X2, 1);
+        let no_minus_label = self.code.len();
+        self.patch_b_cond(no_minus_br, no_minus_label);
+
+        // sys_write(1, X1, X2)
+        self.mov_imm64(X0, 1);
+        self.mov_imm64(X8, 64);
+        self.svc0();
+
+        self.ldr_offset(X28, SP_R, 32);
+        self.ldr_offset(LR, SP_R, 40);
+        self.add_imm(SP_R, SP_R, 48);
+        self.mov_imm64(X0, 0);
+        self.ret();
+        self.fn_end();
+    }
+
+    fn patch_b_cond(&mut self, branch_pos: usize, target_pos: usize) {
+        let offset = target_pos as i32 - branch_pos as i32;
+        let instr =
+            u32::from_le_bytes(self.code[branch_pos..branch_pos + 4].try_into().unwrap());
+        let imm19 = ((offset / 4) as u32) & 0x7FFFF;
+        let new_instr = (instr & !(0x7FFFFu32 << 5)) | (imm19 << 5);
+        self.code[branch_pos..branch_pos + 4].copy_from_slice(&new_instr.to_le_bytes());
+    }
+
+    fn patch_b(&mut self, branch_pos: usize, target_pos: usize) {
+        let offset = target_pos as i32 - branch_pos as i32;
+        let instr =
+            u32::from_le_bytes(self.code[branch_pos..branch_pos + 4].try_into().unwrap());
+        let imm26 = ((offset / 4) as u32) & 0x03FFFFFF;
+        let new_instr = (instr & 0xFC000000) | imm26;
+        self.code[branch_pos..branch_pos + 4].copy_from_slice(&new_instr.to_le_bytes());
     }
 }

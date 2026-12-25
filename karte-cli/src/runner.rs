@@ -67,13 +67,29 @@ struct BuildOutputPaths {
     mir_path: Option<PathBuf>,
 }
 
-fn canonical_mir_program(program: &MirProgram) -> MirProgram {
+/// 针对单个模块编译单元进行符号规范化（避免跨模块合并时同名函数/闭包互相覆盖）
+fn canonicalize_unit_mir(
+    program: &MirProgram,
+    module_prefix: Option<&str>,
+) -> MirProgram {
     let mut canonical = program.clone();
     let mut symbol_map = program.function_symbols.clone();
     symbol_map.extend(program.external_function_symbols.clone());
 
+    if let Some(prefix) = module_prefix {
+        for name in program.functions.keys() {
+            if !symbol_map.contains_key(name)
+                && program.main_function.as_deref() != Some(name.as_str())
+                && name != "main"
+            {
+                symbol_map.insert(name.clone(), format!("{}::{}", prefix, name));
+            }
+        }
+    }
+
     if program.functions.is_empty() {
         canonical.function_symbols.clear();
+        canonical.external_function_symbols.clear();
         return canonical;
     }
 
@@ -99,7 +115,44 @@ fn canonical_mir_program(program: &MirProgram) -> MirProgram {
     }
 
     canonical.function_symbols.clear();
+    canonical.external_function_symbols.clear();
     canonical
+}
+
+fn canonical_mir_program(program: &MirProgram) -> MirProgram {
+    canonicalize_unit_mir(program, None)
+}
+
+/// 逐模块规范化后再合并整个项目的 MIR，保留所有 struct 类型、函数与入口点，避免同名碰撞
+fn merge_canonical_project_mir(project: &ProjectCompilationOutput) -> MirProgram {
+    let mut merged = MirProgram::new();
+    for module_id in &project.plan.sequence {
+        if let Some(units) = project.compiled_artifacts_by_module.get(module_id) {
+            for (unit_idx, unit) in units.iter().enumerate() {
+                let prefix = format!("{}__u{}", module_id, unit_idx);
+                let canon = canonicalize_unit_mir(&unit.mir_program, Some(&prefix));
+                for (name, func) in canon.functions {
+                    merged.functions.insert(name, func);
+                }
+                for (name, st) in canon.struct_types {
+                    merged.struct_types.insert(name, st);
+                }
+                for g in canon.generic_functions {
+                    merged.generic_functions.insert(g);
+                }
+                if module_id == &project.plan.entry && canon.main_function.is_some() {
+                    merged.main_function = canon.main_function;
+                }
+            }
+        }
+    }
+    if merged.main_function.is_none() {
+        if let Some(entry_artifacts) = &project.entry_artifacts {
+            let canon_entry = canonical_mir_program(&entry_artifacts.mir_program);
+            merged.main_function = canon_entry.main_function;
+        }
+    }
+    merged
 }
 
 fn canonicalize_function_values(
@@ -137,12 +190,6 @@ fn canonicalize_statement(statement: &mut Statement, symbols: &HashMap<String, S
         } => {
             canonicalize_value(target, symbols);
             canonicalize_value(operand, symbols);
-        }
-        Statement::TypeCast {
-            target, source, ..
-        } => {
-            canonicalize_value(target, symbols);
-            canonicalize_value(source, symbols);
         }
         Statement::TypeCast {
             target, source, ..
@@ -323,6 +370,36 @@ impl BuildProduct {
         match self {
             BuildProduct::Project(p) => &p.final_program,
             BuildProduct::Script(a) => &a.lir_program,
+        }
+    }
+
+    fn into_lir_program_with_inlining(
+        self,
+        optimization_level: OptimizationLevel,
+    ) -> Result<LirProgram, String> {
+        let should_inline = matches!(
+            optimization_level,
+            OptimizationLevel::Balanced | OptimizationLevel::Performance
+        );
+        if !should_inline {
+            return Ok(self.into_lir_program());
+        }
+        match self {
+            BuildProduct::Project(project) => {
+                if !project.compiled_artifacts_by_module.is_empty() {
+                    let mut merged_mir = merge_canonical_project_mir(&project);
+                    karte_mir::inline_mir_program(&mut merged_mir);
+                    karte_lir::lower::lower_mir_to_lir(&merged_mir)
+                        .map_err(|errs| format!("内联后 LIR 降级失败: {}", errs.join(", ")))
+                } else {
+                    Ok(project.final_program)
+                }
+            }
+            BuildProduct::Script(mut artifacts) => {
+                karte_mir::inline_mir_program(&mut artifacts.mir_program);
+                karte_lir::lower::lower_mir_to_lir(&artifacts.mir_program)
+                    .map_err(|errs| format!("内联后 LIR 降级失败: {}", errs.join(", ")))
+            }
         }
     }
 
@@ -681,7 +758,9 @@ pub fn process_file(
     )
     .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
 
-    let mut lir_program = build_product.into_lir_program();
+    let mut lir_program = build_product
+        .into_lir_program_with_inlining(optimization_level)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
     let before_stats = heap_stats.then_some(capture_heap_stats());
 
     if let Some(output_path) = output_file {
@@ -799,7 +878,9 @@ pub fn aot_compile(
                 false,
             ).map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
-            build_product.into_lir_program()
+            build_product
+                .into_lir_program_with_inlining(optimization_level)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
         } else {
             // 非项目文件：走单文件编译路径
             if mode == ParserMode::Project {
@@ -858,7 +939,152 @@ pub fn aot_compile(
     Ok(())
 }
 
-/// GPU 编译：将 kernel fn 编译为 PTX 文本
+/// 从 HIR AST 中收集所有 `FunctionDef` 的参数类型注解（补充 MIR 中的参数类型信息）
+fn collect_hir_fn_param_types(
+    expr: &karte_hir::Expr,
+    out: &mut HashMap<String, Vec<Option<karte_hir::Type>>>,
+) {
+    if let karte_hir::Expr::Block {
+        statements,
+        final_expr,
+        ..
+    } = expr
+    {
+        for stmt in statements {
+            if let karte_hir::Statement::FunctionDef {
+                name,
+                params,
+                body,
+                ..
+            } = stmt
+            {
+                let tys = params.iter().map(|p| p.type_annotation.clone()).collect();
+                out.insert(name.clone(), tys);
+                collect_hir_fn_param_types(body, out);
+            }
+        }
+        if let Some(fe) = final_expr {
+            collect_hir_fn_param_types(fe, out);
+        }
+    }
+}
+
+/// 端到端纯 Rust 编译管线：Karte 源码 -> Lexer -> Parser+TypeChecker -> MIR -> GIR -> verify -> optimize -> PTX / SPIR-V
+pub fn compile_karte_source_to_gpu(
+    source: &str,
+    mode: ParserMode,
+    target: karte_gpu::GpuTarget,
+    opts: &karte_gpu::GpuCompileOptions,
+) -> Result<(karte_gir::GirProgram, karte_gpu::GpuCompiledOutput), Box<dyn std::error::Error>> {
+    // 1. 词法分析
+    let (tokens, lex_diag) = karte_lexer::tokenize(source);
+    if lex_diag.has_errors() {
+        return Err(format!("词法错误: {:?}", lex_diag.diagnostics).into());
+    }
+
+    // 2. 语法分析 + 严格类型与效应检查（含 kernel fn 必须纯 <> 检查）
+    let (parse_opt, parse_diag) = karte_parser::parse_with_type_check(&tokens, mode, None);
+    if parse_diag.has_errors() {
+        return Err(format!("语法/类型检查错误: {:?}", parse_diag.diagnostics).into());
+    }
+    let parse_result = parse_opt.ok_or("解析失败：未产生 AST")?;
+
+    if parse_result.kernel_functions.is_empty() {
+        return Err("未找到 GPU kernel 函数（使用 'kernel fn' 语法声明）".into());
+    }
+
+    // 3. 收集 HIR 函数参数类型注解
+    let mut hir_param_types: HashMap<String, Vec<Option<karte_hir::Type>>> = HashMap::new();
+    collect_hir_fn_param_types(parse_result.expr(), &mut hir_param_types);
+
+    // 4. HIR -> MIR 直接降级（绕过 CPU LIR！注册 GPU 内建函数名）
+    let mir_options = karte_mir::lower::LoweringOptions {
+        known_functions: karte_gir::gpu_builtin_function_names(),
+        module_context: Some(parse_result.module_context.clone()),
+        expr_types: parse_result.expr_types.clone(),
+    };
+    let mir_program = karte_mir::lower::lower_expr_to_mir_with_options(parse_result.expr(), mir_options)
+        .map_err(|errs| format!("MIR 降级失败: {}", errs.join("; ")))?;
+
+    // 5. MIR -> GIR -> verify -> optimize -> PTX / SPIR-V
+    let result = karte_gpu::compile_mir_kernels(
+        &mir_program,
+        &parse_result.kernel_functions,
+        &hir_param_types,
+        target,
+        opts,
+    )
+    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    Ok(result)
+}
+
+/// GPU 编译：将 kernel fn 编译为指定目标（PTX 或 SPIR-V）
+pub fn gpu_compile_target(
+    input: &str,
+    output: Option<&str>,
+    optimization_level: OptimizationLevel,
+    mode: ParserMode,
+    verbose: u8,
+    target: karte_gpu::GpuTarget,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let source = if Path::new(input).exists() {
+        fs::read_to_string(input)?
+    } else {
+        input.to_string()
+    };
+
+    let opts = karte_gpu::GpuCompileOptions {
+        optimize: optimization_level != OptimizationLevel::Debug,
+        verify: true,
+        unroll_factor: 4,
+        block_size: None,
+        tile_config: None,
+    };
+
+    let (gir_program, compiled) = compile_karte_source_to_gpu(&source, mode, target, &opts)?;
+
+    if verbose > 0 {
+        eprintln!(
+            "GPU: 编译完成 {} 个 kernel (MIR -> GIR -> verify -> {:?})",
+            gir_program.kernels.len(),
+            target
+        );
+    }
+
+    match (compiled, output) {
+        (karte_gpu::GpuCompiledOutput::Ptx(ptx_text), Some(path)) => {
+            fs::write(path, &ptx_text)?;
+            println!(
+                "PTX 已写入 {} ({} 字节, {} kernel)",
+                path,
+                ptx_text.len(),
+                gir_program.kernels.len()
+            );
+        }
+        (karte_gpu::GpuCompiledOutput::Ptx(ptx_text), None) => {
+            print!("{}", ptx_text);
+        }
+        (karte_gpu::GpuCompiledOutput::Spirv(words), Some(path)) => {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            fs::write(path, &bytes)?;
+            println!(
+                "SPIR-V 已写入 {} ({} 字节, {} kernel)",
+                path,
+                bytes.len(),
+                gir_program.kernels.len()
+            );
+        }
+        (karte_gpu::GpuCompiledOutput::Spirv(words), None) => {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            io::stdout().write_all(&bytes)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// GPU 编译（向后兼容入口）：将 kernel fn 编译为 PTX 文本
 pub fn gpu_compile(
     input: &str,
     output: Option<&str>,
@@ -867,146 +1093,63 @@ pub fn gpu_compile(
     verbose: u8,
     sm_version: (u32, u32),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let source = if Path::new(input).exists() {
-        fs::read_to_string(input)?
+    gpu_compile_target(
+        input,
+        output,
+        optimization_level,
+        mode,
+        verbose,
+        karte_gpu::GpuTarget::Ptx {
+            sm_major: sm_version.0,
+            sm_minor: sm_version.1,
+        },
+    )
+}
+
+#[cfg(test)]
+mod gpu_cli_tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_compile_karte_source_to_ptx_and_spirv() {
+        let src = r#"
+kernel fn saxpy(a: f32, x: [f32], y: [f32], out: [f32], n: number) -> () {
+    let i = thread_global_id();
+    if i < n {
+        out[i] = a * x[i] + y[i];
     } else {
-        input.to_string()
-    };
-
-    // 1. 解析源码提取 kernel 函数名
-    let (tokens, _lex_diag) = karte_lexer::tokenize(&source);
-    let (parse_result, _) = karte_parser::parse_with_type_check(&tokens, mode, None);
-    let kernel_functions = parse_result
-        .as_ref()
-        .map(|r| r.kernel_functions.clone())
-        .unwrap_or_default();
-
-    if kernel_functions.is_empty() {
-        return Err("未找到 GPU kernel 函数（使用 'kernel fn' 语法声明）".into());
+        ()
     }
+}
+0
+"#;
+        let opts = karte_gpu::GpuCompileOptions::default();
 
-    if verbose > 0 {
-        eprintln!("GPU: 发现 {} 个 kernel: {:?}", kernel_functions.len(), kernel_functions);
+        let (gir_ptx, out_ptx) = compile_karte_source_to_gpu(
+            src,
+            ParserMode::Script,
+            karte_gpu::GpuTarget::Ptx { sm_major: 8, sm_minor: 0 },
+            &opts,
+        )
+        .expect("CLI PTX compile should succeed");
+        assert_eq!(gir_ptx.kernels.len(), 1);
+        let ptx = out_ptx.as_ptx().unwrap();
+        assert!(ptx.contains(".target sm_80\n"));
+        assert!(ptx.contains(".entry saxpy("));
+        assert!(ptx.contains(".param .f32 %param_0"));
+        assert!(ptx.contains("mul.f32"));
+        assert!(ptx.contains("add.f32"));
+
+        let (_, out_spv) = compile_karte_source_to_gpu(
+            src,
+            ParserMode::Script,
+            karte_gpu::GpuTarget::Spirv,
+            &opts,
+        )
+        .expect("CLI SPIR-V compile should succeed");
+        let words = out_spv.as_spirv().unwrap();
+        assert_eq!(words[0], 0x07230203);
     }
-
-    // 2. 编译源码到 LIR
-    let mut lir_program = compile_to_lir(&source, "gpu", optimization_level, verbose > 0, mode)?;
-
-    // 3. 提取 kernel 函数并降级为 GIR
-    let mut gir_program = karte_gir::GirProgram::new();
-
-    // 构建 LabelId → 函数名 映射（用于检测 GPU 内建函数调用）
-    let label_to_name: HashMap<usize, String> = {
-        let mut map = HashMap::new();
-        for (name, func) in &lir_program.functions {
-            // 每个函数的第一条 Label 指令包含该函数的 LabelId
-            for instr in &func.instructions {
-                if let karte_lir::ir::Instruction::Label { id, .. } = instr {
-                    map.insert(id.0, name.clone());
-                    break;
-                }
-            }
-        }
-        // GPU 内建函数也注册到映射中（它们可能不在 LirProgram 的 functions 中）
-        for builtin in &[
-            "thread_global_id", "thread_local_id", "block_id", "block_id_2d",
-            "block_dim", "grid_dim", "sync_threads",
-            "tile_load", "tile_store", "tile_zeros", "tile_matmul",
-            "shared", "warp_shuffle", "warp_reduce",
-        ] {
-            // 内建函数在 LIR 中可能有不同的 LabelId
-            // 这里用函数名模式匹配，label_to_name 中的正确映射会在 Call 处理时使用
-        }
-        map
-    };
-
-    for (func_name, func) in &lir_program.functions {
-        // 匹配 kernel 函数名（支持模块前缀，如 "main::vec_add"）
-        let is_kernel = kernel_functions.iter().any(|kn| {
-            func_name == kn || func_name.ends_with(&format!("::{}", kn))
-        });
-
-        if is_kernel {
-            if verbose > 0 {
-                eprintln!("GPU: 降级 kernel '{}' → GIR", func_name);
-            }
-
-            let gir_params: Vec<karte_gir::GirParam> = func.parameter_registers.iter()
-                .enumerate()
-                .map(|(i, _)| karte_gir::GirParam {
-                    name: format!("arg{}", i),
-                    dtype: karte_gir::GirDType::I64,
-                    is_ptr: true,
-                })
-                .collect();
-
-            let kernel_info = karte_gir::lower::KernelInfo {
-                name: func_name.clone(),
-                params: gir_params,
-                default_dtype: karte_gir::GirDType::F32,
-            };
-
-            let mut gir_func = karte_gir::lower_lir_to_gir(func, &kernel_info, &label_to_name);
-
-            // 执行 tile 展开 pass
-            let block_size = karte_gir::estimate_block_size(gir_func.next_reg, gir_func.shared_mem_size);
-            if verbose > 0 {
-                eprintln!("GPU: tile 展开 (block_size={})", block_size);
-            }
-            karte_gir::tile_expansion::TileExpander::new(block_size).expand(&mut gir_func);
-            gir_func.block_dim = (block_size, 1, 1);
-
-            // 优化 pass 1: 向量化加载
-            if verbose > 0 {
-                eprintln!("GPU: 向量化加载 (v4.f32)");
-            }
-            karte_gir::VectorizePass::new().optimize(&mut gir_func);
-
-            // 优化 pass 2: 循环展开
-            if verbose > 0 {
-                eprintln!("GPU: 循环展开 (factor=4)");
-            }
-            karte_gir::LoopUnroller::new(4).unroll(&mut gir_func);
-
-            // 优化 pass 3: 软件流水线
-            if verbose > 0 {
-                eprintln!("GPU: 软件流水线");
-            }
-            karte_gir::SoftwarePipelinePass::new().optimize(&mut gir_func);
-
-            // 优化 pass 4: 公共子表达式消除
-            karte_gir::CsePass::new().optimize(&mut gir_func);
-
-            // 优化 pass 5: 死代码消除
-            karte_gir::DcePass::new().optimize(&mut gir_func);
-
-            gir_program.add_kernel(gir_func);
-        }
-    }
-
-    if gir_program.kernels.is_empty() {
-        return Err(format!(
-            "kernel 函数 {:?} 在 LIR 中未找到（可能编译错误）", kernel_functions
-        ).into());
-    }
-
-    // 4. 编译 GIR → PTX
-    let (major, minor) = sm_version;
-    let mut ptx_compiler = karte_gpu::PtxCompiler::new().target(major, minor);
-    let ptx_text = ptx_compiler.compile(&gir_program);
-
-    // 5. 输出
-    match output {
-        Some(path) => {
-            fs::write(path, &ptx_text)?;
-            println!("PTX 已写入 {} ({} 字节, {} kernel)", path, ptx_text.len(), gir_program.kernels.len());
-        }
-        None => {
-            print!("{}", ptx_text);
-        }
-    }
-
-    Ok(())
 }
 
 

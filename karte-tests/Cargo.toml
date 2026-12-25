@@ -25,12 +25,12 @@ karte-escape-analysis = { path = "../karte-escape-analysis" }
 karte-gc = { path = "../karte-gc" }
 karte-aot = { path = "../karte-aot" }
 log.workspace = true
-env_logger = "0.11"
-
-# 测试相关依赖
-tokio = { version = "1.0", features = ["full"] }
-criterion = { version = "0.5", features = ["html_reports"] }
+env_logger.workspace = true
 libc = "0.2"
+
+[dev-dependencies]
+tokio.workspace = true
+criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]
 name = "parser_benchmarks"

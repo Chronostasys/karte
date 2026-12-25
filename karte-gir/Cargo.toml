@@ -5,8 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+karte-mir = { path = "../karte-mir" }
 karte-lir = { path = "../karte-lir" }
 karte-hir = { path = "../karte-hir" }
 karte-common = { path = "../karte-common" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+karte-diagnostics = { path = "../karte-diagnostics" }

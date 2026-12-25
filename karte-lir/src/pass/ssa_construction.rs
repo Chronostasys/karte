@@ -31,6 +31,8 @@ pub struct SsaConstructionResult {
     pub phi_nodes: HashMap<Register, Vec<PhiNode>>,
     /// 支配边界信息
     pub dominance_frontiers: HashMap<usize, HashSet<usize>>,
+    /// 完整支配信息（支配集合、直接支配者、支配树子节点、支配边界）
+    pub dominance_info: DominanceInfo,
 }
 
 /// 定义使用链
@@ -89,6 +91,176 @@ pub struct DominanceInfo {
     pub dom_tree_children: HashMap<usize, Vec<usize>>,
 }
 
+impl DominanceInfo {
+    /// 从 CFG 精确计算支配集合、直接支配者、支配树子节点与支配边界（Cooper-Harvey-Kennedy 算法）。
+    ///
+    /// 自动跳过从 `cfg.entry_block` 不可达的死块，保证复杂度近线性且对任意 CFG 稳健。
+    pub fn compute(cfg: &ControlFlowGraph) -> Self {
+        if cfg.nodes.is_empty() {
+            return Self::default();
+        }
+        let mut adj: HashMap<usize, (Vec<usize>, Vec<usize>)> =
+            HashMap::with_capacity(cfg.nodes.len());
+        for node in &cfg.nodes {
+            adj.insert(
+                node.block_id,
+                (node.predecessors.clone(), node.successors.clone()),
+            );
+        }
+        Self::compute_from_adjacency(cfg.entry_block, &adj)
+    }
+
+    /// 从通用邻接表 `(predecessors, successors)` 计算支配信息。
+    pub fn compute_from_adjacency(
+        entry_block: usize,
+        adj: &HashMap<usize, (Vec<usize>, Vec<usize>)>,
+    ) -> Self {
+        let mut info = Self::default();
+        if !adj.contains_key(&entry_block) {
+            return info;
+        }
+
+        // 1. 迭代式 DFS 计算从 entry_block 可达块的逆后序 (RPO)
+        let mut visited: HashSet<usize> = HashSet::with_capacity(adj.len());
+        let mut postorder: Vec<usize> = Vec::with_capacity(adj.len());
+        let mut stack: Vec<(usize, usize)> = vec![(entry_block, 0)];
+        visited.insert(entry_block);
+
+        while let Some((b, next_idx)) = stack.last_mut() {
+            let b_id = *b;
+            let succs = adj.get(&b_id).map(|(_, s)| s.as_slice()).unwrap_or(&[]);
+            if *next_idx < succs.len() {
+                let s = succs[*next_idx];
+                *next_idx += 1;
+                if adj.contains_key(&s) && visited.insert(s) {
+                    stack.push((s, 0));
+                }
+            } else {
+                postorder.push(b_id);
+                stack.pop();
+            }
+        }
+
+        postorder.reverse();
+        let rpo = postorder;
+        let mut rpo_idx: HashMap<usize, usize> = HashMap::with_capacity(rpo.len());
+        for (idx, &b) in rpo.iter().enumerate() {
+            rpo_idx.insert(b, idx);
+        }
+
+        // 2. Cooper-Harvey-Kennedy 迭代求直接支配者 idom
+        let mut idom: HashMap<usize, usize> = HashMap::with_capacity(rpo.len());
+        idom.insert(entry_block, entry_block);
+
+        let intersect = |mut b1: usize, mut b2: usize, idom: &HashMap<usize, usize>| -> usize {
+            while b1 != b2 {
+                while rpo_idx[&b1] > rpo_idx[&b2] {
+                    b1 = idom[&b1];
+                }
+                while rpo_idx[&b2] > rpo_idx[&b1] {
+                    b2 = idom[&b2];
+                }
+            }
+            b1
+        };
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &rpo[1..] {
+                let preds = adj.get(&b).map(|(p, _)| p.as_slice()).unwrap_or(&[]);
+                let mut new_idom: Option<usize> = None;
+                for &p in preds {
+                    if idom.contains_key(&p) {
+                        new_idom = Some(match new_idom {
+                            None => p,
+                            Some(cur) => intersect(p, cur, &idom),
+                        });
+                    }
+                }
+                if let Some(ni) = new_idom {
+                    if idom.get(&b).copied() != Some(ni) {
+                        idom.insert(b, ni);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 3. 填充 immediate_dominators（入口块无直接支配者）与 dom_tree_children
+        for &b in &rpo {
+            if b != entry_block {
+                if let Some(&parent) = idom.get(&b) {
+                    info.immediate_dominators.insert(b, parent);
+                    info.dom_tree_children.entry(parent).or_default().push(b);
+                }
+            }
+        }
+        for children in info.dom_tree_children.values_mut() {
+            children.sort_unstable();
+        }
+
+        // 4. 构造 dominators 集合
+        for &b in &rpo {
+            let mut doms = HashSet::new();
+            let mut cur = b;
+            loop {
+                doms.insert(cur);
+                if cur == entry_block {
+                    break;
+                }
+                match info.immediate_dominators.get(&cur) {
+                    Some(&p) if p != cur => cur = p,
+                    _ => break,
+                }
+            }
+            info.dominators.insert(b, doms);
+        }
+
+        // 5. 计算支配边界（仅考虑可达前驱）
+        for &b in &rpo {
+            info.dominance_frontiers.insert(b, HashSet::new());
+        }
+        for &b in &rpo {
+            let preds = adj.get(&b).map(|(p, _)| p.as_slice()).unwrap_or(&[]);
+            let reachable_preds: Vec<usize> = preds
+                .iter()
+                .copied()
+                .filter(|p| rpo_idx.contains_key(p))
+                .collect();
+            if reachable_preds.len() < 2 {
+                continue;
+            }
+            let b_idom = info.immediate_dominators.get(&b).copied();
+            for p in reachable_preds {
+                let mut runner = p;
+                while Some(runner) != b_idom {
+                    info.dominance_frontiers
+                        .entry(runner)
+                        .or_default()
+                        .insert(b);
+                    if runner == entry_block {
+                        break;
+                    }
+                    match info.immediate_dominators.get(&runner) {
+                        Some(&parent) if parent != runner => runner = parent,
+                        _ => break,
+                    }
+                }
+            }
+        }
+
+        info
+    }
+
+    /// 判断块 `a` 是否支配块 `b`（包含自反 `a == b`）
+    pub fn dominates(&self, a: usize, b: usize) -> bool {
+        self.dominators
+            .get(&b)
+            .map_or(false, |doms| doms.contains(&a))
+    }
+}
+
 /// SSA 构造 Pass
 ///
 /// 依赖已有的 CFG 分析结果，通过 block_id 而非数组索引来引用基本块，
@@ -108,80 +280,7 @@ impl SsaConstructionPass {
 
     /// 计算支配关系
     fn compute_dominance(&mut self, cfg: &ControlFlowGraph) -> crate::Result<()> {
-        self.dominance_info = DominanceInfo::default();
-
-        if cfg.nodes.is_empty() {
-            return Ok(());
-        }
-
-        // 收集所有 block_id
-        let all_block_ids: Vec<usize> = cfg.nodes.iter().map(|n| n.block_id).collect();
-        let entry_block_id = cfg.entry_block;
-
-        // 初始化支配集合
-        // 入口块只被自己支配
-        let mut entry_dom = HashSet::new();
-        entry_dom.insert(entry_block_id);
-        self.dominance_info
-            .dominators
-            .insert(entry_block_id, entry_dom);
-
-        // 其他块初始时被所有块支配
-        for &block_id in &all_block_ids {
-            if block_id != entry_block_id {
-                let all_set: HashSet<usize> = all_block_ids.iter().copied().collect();
-                self.dominance_info.dominators.insert(block_id, all_set);
-            }
-        }
-
-        // 迭代直到不动点
-        let mut changed = true;
-        while changed {
-            changed = false;
-
-            for node in &cfg.nodes {
-                if node.block_id == entry_block_id {
-                    continue;
-                }
-
-                let mut new_dom = HashSet::new();
-                new_dom.insert(node.block_id); // 每个块支配自己
-
-                // 计算所有前驱的交集（前驱存储的是 block_id）
-                if !node.predecessors.is_empty() {
-                    // 从第一个前驱开始
-                    if let Some(first_pred_dom) =
-                        self.dominance_info.dominators.get(&node.predecessors[0])
-                    {
-                        let mut intersection = first_pred_dom.clone();
-
-                        for &pred_id in &node.predecessors[1..] {
-                            if let Some(pred_dom) = self.dominance_info.dominators.get(&pred_id) {
-                                intersection =
-                                    intersection.intersection(pred_dom).copied().collect();
-                            }
-                        }
-                        new_dom.extend(intersection);
-                    }
-                }
-
-                if let Some(old_dom) = self.dominance_info.dominators.get(&node.block_id) {
-                    if &new_dom != old_dom {
-                        self.dominance_info
-                            .dominators
-                            .insert(node.block_id, new_dom);
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        // 计算直接支配者
-        self.compute_immediate_dominators(cfg)?;
-
-        // 计算支配边界
-        self.compute_dominance_frontiers(cfg)?;
-
+        self.dominance_info = DominanceInfo::compute(cfg);
         Ok(())
     }
 
@@ -897,6 +996,7 @@ impl FunctionPass for SsaConstructionPass {
             def_use_chains: HashMap::new(), // TODO: 实现定义使用链分析
             phi_nodes,
             dominance_frontiers: self.dominance_info.dominance_frontiers.clone(),
+            dominance_info: self.dominance_info.clone(),
         };
 
         // 存储分析结果

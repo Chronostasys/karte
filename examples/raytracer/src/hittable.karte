@@ -1,0 +1,125 @@
+module hittable
+
+// Sphere Geometry, HitRecord & World Scene Container
+
+import vec3::{Vec3, vec_sub, vec_div, vec_dot, vec_length_sq, vec_scale}
+import ray::{Ray, ray_orig, ray_dir, ray_at}
+
+struct HitRecord {
+    p: Vec3,
+    normal: Vec3,
+    mat_id: number,
+    t: f64,
+    front_face: bool,
+}
+
+struct Sphere {
+    center: Vec3,
+    radius: f64,
+    mat_id: number,
+}
+
+// Encapsulated dynamic scene list backed by a GC-traced header [buf, len, cap]
+struct World {
+    hdr: number,
+    _keep: Option<Sphere>,
+}
+
+fn hit_p(h: HitRecord) -> Vec3 { h.p }
+fn hit_normal(h: HitRecord) -> Vec3 { h.normal }
+fn hit_mat_id(h: HitRecord) -> number { h.mat_id }
+fn hit_t(h: HitRecord) -> f64 { h.t }
+fn hit_front_face(h: HitRecord) -> bool { h.front_face }
+
+fn world_new() -> World {
+    let cap = 32;
+    let hdr = gc_alloc(24);
+    let buf = gc_alloc(cap * 8);
+    mem_store64(hdr, buf);
+    mem_store64(hdr + 8, 0);
+    mem_store64(hdr + 16, cap);
+    World { hdr: hdr, _keep: None }
+}
+
+fn make_sphere(center: Vec3, radius: f64, mat_id: number) -> Sphere {
+    Sphere { center: center, radius: radius, mat_id: mat_id }
+}
+
+fn world_add_sphere(w: World, center: Vec3, radius: f64, mat_id: number) -> () {
+    let alen = mem_load64(w.hdr + 8);
+    let cap = mem_load64(w.hdr + 16);
+    if alen >= cap {
+        let new_cap = cap * 2;
+        let old_buf = mem_load64(w.hdr);
+        let new_buf = gc_alloc(new_cap * 8);
+        let mut i = 0;
+        while i < alen {
+            mem_store64(new_buf + i * 8, mem_load64(old_buf + i * 8));
+            i = i + 1;
+        }
+        mem_store64(w.hdr, new_buf);
+        mem_store64(w.hdr + 16, new_cap);
+    }
+    let sp = make_sphere(center, radius, mat_id);
+    let buf = mem_load64(w.hdr);
+    mem_store64(buf + alen * 8, unsafe_cast(sp));
+    mem_store64(w.hdr + 8, alen + 1);
+}
+
+fn world_len(w: World) -> number {
+    mem_load64(w.hdr + 8)
+}
+
+fn hit_sphere(sp: Sphere, orig: Vec3, dir: Vec3, a: f64, r: Ray, t_min: f64, t_max: f64) -> Option<HitRecord> {
+    let oc = vec_sub(orig, sp.center);
+    let half_b: f64 = 0.0 + vec_dot(oc, dir);
+    let oc_sq: f64 = 0.0 + vec_length_sq(oc);
+    let c: f64 = oc_sq - sp.radius * sp.radius;
+    let discriminant: f64 = half_b * half_b - a * c;
+    if discriminant < 0.0 {
+        return None;
+    }
+    let sqrtd: f64 = sqrt(discriminant);
+    let mut root: f64 = (0.0 - half_b - sqrtd) / a;
+    if root < t_min || root > t_max {
+        root = (0.0 - half_b + sqrtd) / a;
+        if root < t_min || root > t_max {
+            return None;
+        }
+    }
+    let p = ray_at(r, root);
+    let outward_normal = vec_div(vec_sub(p, sp.center), sp.radius);
+    let dp: f64 = 0.0 + vec_dot(dir, outward_normal);
+    let front_face = dp < 0.0;
+    let normal = if front_face { outward_normal } else { vec_scale(outward_normal, -1.0) };
+    Some(HitRecord {
+        p: p,
+        normal: normal,
+        mat_id: sp.mat_id,
+        t: root,
+        front_face: front_face,
+    })
+}
+
+fn hit_world(w: World, r: Ray, t_min: f64, t_max: f64) -> Option<HitRecord> {
+    let n = mem_load64(w.hdr + 8);
+    let buf = mem_load64(w.hdr);
+    let orig = ray_orig(r);
+    let dir = ray_dir(r);
+    let a: f64 = 0.0 + vec_length_sq(dir);
+    let mut closest_so_far = t_max;
+    let mut best: Option<HitRecord> = None;
+    let mut i = 0;
+    while i < n {
+        let sp: Sphere = unsafe_cast(mem_load64(buf + i * 8));
+        match hit_sphere(sp, orig, dir, a, r, t_min, closest_so_far) {
+            Some(rec) => {
+                closest_so_far = rec.t;
+                best = Some(rec);
+            },
+            None => (),
+        }
+        i = i + 1;
+    }
+    best
+}

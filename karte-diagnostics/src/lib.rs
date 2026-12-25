@@ -1,4 +1,3 @@
-use log::error;
 use miette::{
     self, Diagnostic as MietteDiagnostic, NamedSource, Result as MietteResult, SourceSpan,
 };
@@ -140,6 +139,18 @@ pub enum CompilerError {
     #[error("警告: {message}")]
     #[diagnostic(code(W001), severity(Warning))]
     Warning {
+        #[label("{message}")]
+        span: SourceSpan,
+        message: String,
+        #[source_code]
+        src: NamedSource,
+        #[help]
+        help: Option<String>,
+    },
+
+    #[error("信息: {message}")]
+    #[diagnostic(code(I001), severity(Advice))]
+    Info {
         #[label("{message}")]
         span: SourceSpan,
         message: String,
@@ -325,19 +336,17 @@ impl Diagnostic {
                     }
                 }
             }
-            DiagnosticLevel::Warning => {
-                CompilerError::Warning {
-                    span,
-                    message: self.message,
-                    src,
-                    help: Some("请检查警告内容并考虑修复".to_string()),
-                }
-            }
-            _ => CompilerError::ParseError {
+            DiagnosticLevel::Warning => CompilerError::Warning {
                 span,
-                message: format!("{}: {}", self.level, self.message),
+                message: self.message,
                 src,
-                help: Some("请检查代码语法是否正确".to_string()),
+                help: diag_help.or_else(|| Some("请检查警告内容并考虑修复".to_string())),
+            },
+            DiagnosticLevel::Info | DiagnosticLevel::Hint => CompilerError::Info {
+                span,
+                message: self.message,
+                src,
+                help: diag_help,
             },
         }
     }
@@ -416,13 +425,25 @@ impl DiagnosticBag {
         self.diagnostics.extend(other.diagnostics);
     }
 
-    /// 使用 miette 打印美观的错误信息
+    /// 将所有诊断信息格式化为 miette 风格文本（不附带 log::error! 时间戳/ERROR 前缀）
+    pub fn format_fancy(&self, source_code: &str, filename: &str) -> String {
+        let mut out = String::new();
+        for diagnostic in &self.diagnostics {
+            let err = diagnostic
+                .clone()
+                .into_compiler_error(source_code, filename);
+            out.push_str(&format!("{:?}\n", miette::Report::new(err)));
+        }
+        out
+    }
+
+    /// 使用 miette 直接输出到 stderr（警告不再带 `[... ERROR karte_diagnostics]` 前缀）
     pub fn print_fancy(&self, source_code: &str, filename: &str) -> MietteResult<()> {
         for diagnostic in &self.diagnostics {
             let error = diagnostic
                 .clone()
                 .into_compiler_error(source_code, filename);
-            error!("{:?}", miette::Report::new(error));
+            eprintln!("{:?}", miette::Report::new(error));
         }
         Ok(())
     }
@@ -508,5 +529,41 @@ pub fn infinite_type_error(
         help: Some(
             "This usually happens when a type variable refers to itself recursively".to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warning_fancy_format_has_no_error_prefix() {
+        let mut bag = DiagnosticBag::new();
+        let src = "let x = 1;\nx = x;\n";
+        bag.add_warning("变量 `x` 被赋值为自身", Span::new(11, 16));
+
+        let rendered = bag.format_fancy(src, "demo.karte");
+        assert!(
+            rendered.contains("W001") && rendered.contains("警告"),
+            "warning output should show W001 and 警告: {}",
+            rendered
+        );
+        assert!(
+            !rendered.contains("ERROR"),
+            "warning output must NEVER contain ERROR prefix: {}",
+            rendered
+        );
+    }
+
+    #[test]
+    fn info_diagnostic_does_not_format_as_parse_error() {
+        let mut bag = DiagnosticBag::new();
+        bag.add(Diagnostic::info("提示信息", Span::new(0, 3)));
+        let rendered = bag.format_fancy("let x = 1;", "demo.karte");
+        assert!(
+            rendered.contains("I001") && !rendered.contains("E002"),
+            "info diagnostic should format as I001, not E002: {}",
+            rendered
+        );
     }
 }

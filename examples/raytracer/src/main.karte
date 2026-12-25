@@ -1,0 +1,235 @@
+module main
+
+// Ray Tracing in One Weekend (Peter Shirley) in Pure Multi-Module Karte
+// Showcases:
+//   - Multi-module `karte.mod.toml` architecture depending on `std.io` & `std.string`
+//   - One-shot Algebraic Effects (`effect Rng`, `effect Progress`)
+//   - ADT `enum Material` with modern exhaustive `match` + guards
+//   - Higher-order `render_frame` abstraction accepting an effectful pixel closure
+//   - Hardware IEEE-754 `f64` vector math & gamma-2 tone mapping
+//   - Cross-platform `std.io::write_file` + O(N) `std.string::StringBuilder` PPM output
+
+import std.io::{write_file, eprintln, clock_ns}
+import std.string::{StringBuilder, string_builder_with_capacity, string_builder_push, string_builder_push_int, string_builder_push_char, string_builder_finish}
+
+import vec3::{Vec3, vec3, vec_zero, vec_x, vec_y, vec_z, vec_add, vec_mul, vec_scale, vec_unit, clamp_f64}
+import ray::{Ray, ray_dir}
+import effects::{prng_new, prng_next_f64, rand_f64, report_scanline}
+import material::{MaterialTable, mat_table_new, mat_add_lambertian, mat_add_metal, mat_add_dielectric, scatter, scatter_attenuation, scatter_ray}
+import hittable::{World, world_new, world_add_sphere, world_len, hit_world, hit_p, hit_normal, hit_mat_id, hit_front_face}
+import camera::{Camera, camera_new, camera_get_ray}
+
+effect Rng {
+    fn next_f64() -> f64
+}
+
+effect Progress {
+    fn scanline_done(done: number, total: number) -> ()
+}
+
+// Iterative path-tracing integrator (avoids deep recursion while staying 100% faithful)
+fn ray_color(initial_ray: Ray, world: World, mats: MaterialTable, max_depth: number) -> Vec3 with Rng {
+    let mut cur_ray = initial_ray;
+    let mut throughput = vec3(1.0, 1.0, 1.0);
+    let mut depth = 0;
+
+    while depth < max_depth {
+        match hit_world(world, cur_ray, 0.001, 1.0e12) {
+            Some(rec) => {
+                match scatter(mats, hit_mat_id(rec), cur_ray, hit_p(rec), hit_normal(rec), hit_front_face(rec)) {
+                    Some(sc) => {
+                        throughput = vec_mul(throughput, scatter_attenuation(sc));
+                        cur_ray = scatter_ray(sc);
+                    },
+                    None => {
+                        return vec_zero();
+                    },
+                }
+            },
+            None => {
+                let unit_dir = vec_unit(ray_dir(cur_ray));
+                let uy: f64 = 0.0 + vec_y(unit_dir);
+                let t: f64 = 0.5 * (uy + 1.0);
+                let sky = vec_add(
+                    vec_scale(vec3(1.0, 1.0, 1.0), 1.0 - t),
+                    vec_scale(vec3(0.36, 0.62, 1.0), t)
+                );
+                return vec_mul(throughput, sky);
+            },
+        }
+        depth = depth + 1;
+    }
+
+    vec_zero()
+}
+
+// Iconic "Ray Tracing in One Weekend" scene:
+//   - Large matte ground plane
+//   - 3 hero spheres: center crystal Glass, left warm Terracotta Matte, right polished Champagne Gold Metal
+//   - 24 curated colorful small spheres (Lambertian, Metal, and Glass) around the heroes
+fn populate_scene(world: World, mats: MaterialTable) -> () {
+    // Ground sphere
+    world_add_sphere(world, vec3(0.0, -1000.0, 0.0), 1000.0, mat_add_lambertian(mats, vec3(0.52, 0.52, 0.50)));
+
+    // 3 Hero Spheres
+    // Center: solid crystal-clear glass (clean inverted refraction + Fresnel rim)
+    let glass = mat_add_dielectric(mats, 1.5);
+    world_add_sphere(world, vec3(0.0, 1.0, 0.0), 1.0, glass);
+    // Left: rich matte terracotta
+    world_add_sphere(world, vec3(-3.6, 1.0, -0.2), 1.0, mat_add_lambertian(mats, vec3(0.52, 0.21, 0.13)));
+    // Right: polished warm gold mirror metal
+    world_add_sphere(world, vec3(3.6, 1.0, 0.2), 1.0, mat_add_metal(mats, vec3(0.84, 0.70, 0.48), 0.02));
+
+    // Foreground & midground colorful small spheres (curated, non-overlapping)
+    // Vibrant Lambertian spheres
+    world_add_sphere(world, vec3(1.95, 0.24, 1.95), 0.24, mat_add_lambertian(mats, vec3(0.86, 0.18, 0.22)));
+    world_add_sphere(world, vec3(0.85, 0.23, 2.45), 0.23, mat_add_lambertian(mats, vec3(0.14, 0.44, 0.88)));
+    world_add_sphere(world, vec3(3.05, 0.23, 2.15), 0.23, mat_add_lambertian(mats, vec3(0.16, 0.70, 0.34)));
+    world_add_sphere(world, vec3(-1.45, 0.26, 1.75), 0.26, mat_add_lambertian(mats, vec3(0.94, 0.74, 0.15)));
+    world_add_sphere(world, vec3(-2.45, 0.24, 2.25), 0.24, mat_add_lambertian(mats, vec3(0.64, 0.22, 0.80)));
+    world_add_sphere(world, vec3(4.95, 0.24, 1.75), 0.24, mat_add_lambertian(mats, vec3(0.12, 0.68, 0.70)));
+    world_add_sphere(world, vec3(5.85, 0.23, 0.65), 0.23, mat_add_lambertian(mats, vec3(0.90, 0.42, 0.16)));
+    world_add_sphere(world, vec3(-0.55, 0.22, 2.85), 0.22, mat_add_lambertian(mats, vec3(0.88, 0.24, 0.56)));
+    world_add_sphere(world, vec3(2.45, 0.23, -1.65), 0.23, mat_add_lambertian(mats, vec3(0.22, 0.56, 0.90)));
+    world_add_sphere(world, vec3(-2.05, 0.25, -1.55), 0.25, mat_add_lambertian(mats, vec3(0.84, 0.26, 0.22)));
+
+    // Polished & brushed Metal spheres
+    world_add_sphere(world, vec3(1.65, 0.25, 0.85), 0.25, mat_add_metal(mats, vec3(0.90, 0.90, 0.92), 0.03));
+    world_add_sphere(world, vec3(5.35, 0.26, -0.45), 0.26, mat_add_metal(mats, vec3(0.88, 0.56, 0.42), 0.10));
+    world_add_sphere(world, vec3(-1.75, 0.24, 0.60), 0.24, mat_add_metal(mats, vec3(0.74, 0.86, 0.94), 0.06));
+    world_add_sphere(world, vec3(3.55, 0.24, 2.85), 0.24, mat_add_metal(mats, vec3(0.92, 0.78, 0.42), 0.12));
+    world_add_sphere(world, vec3(-3.35, 0.23, 2.05), 0.23, mat_add_metal(mats, vec3(0.92, 0.62, 0.74), 0.08));
+
+    // Glass accent spheres
+    world_add_sphere(world, vec3(2.55, 0.25, 1.05), 0.25, glass);
+    world_add_sphere(world, vec3(0.05, 0.24, 2.05), 0.24, glass);
+    world_add_sphere(world, vec3(4.25, 0.24, 2.35), 0.24, glass);
+    world_add_sphere(world, vec3(-0.85, 0.23, -1.55), 0.23, glass);
+    world_add_sphere(world, vec3(1.35, 0.23, -1.25), 0.23, glass);
+}
+
+fn color_channel_u8(val: f64, inv_samples: f64) -> number {
+    // Gamma-2 correction via hardware sqrt(val * inv_samples)
+    let clamped_in: f64 = 0.0 + clamp_f64(val * inv_samples, 0.0, 0.9999);
+    let corrected: f64 = sqrt(clamped_in);
+    let clamped_out: f64 = 0.0 + clamp_f64(corrected, 0.0, 0.999);
+    (256.0 * clamped_out) as number
+}
+
+// Higher-order frame renderer: decouples scanline loop, gamma-2 PPM encoding,
+// and `Progress` reporting from the `pixel_fn` shading closure!
+fn render_frame(
+    width: number,
+    height: number,
+    samples_per_pixel: number,
+    pixel_fn: fn(number, number) -> Vec3 with Rng
+) -> string with Rng, Progress {
+    let sb = string_builder_with_capacity(width * height * 12 + 64);
+    string_builder_push(sb, "P3\n");
+    string_builder_push_int(sb, width);
+    string_builder_push_char(sb, 32);
+    string_builder_push_int(sb, height);
+    string_builder_push(sb, "\n255\n");
+
+    let inv_samples = 1.0 / (samples_per_pixel as f64);
+    let mut j = height - 1;
+    let mut done = 0;
+
+    while j >= 0 {
+        let mut i = 0;
+        while i < width {
+            let mut acc = vec_zero();
+            let mut s = 0;
+            while s < samples_per_pixel {
+                acc = vec_add(acc, pixel_fn(i, j));
+                s = s + 1;
+            }
+            let rx: f64 = 0.0 + vec_x(acc);
+            let gy: f64 = 0.0 + vec_y(acc);
+            let bz: f64 = 0.0 + vec_z(acc);
+            let r = color_channel_u8(rx, inv_samples);
+            let g = color_channel_u8(gy, inv_samples);
+            let b = color_channel_u8(bz, inv_samples);
+            string_builder_push_int(sb, r);
+            string_builder_push_char(sb, 32);
+            string_builder_push_int(sb, g);
+            string_builder_push_char(sb, 32);
+            string_builder_push_int(sb, b);
+            string_builder_push_char(sb, 10);
+            i = i + 1;
+        }
+        done = done + 1;
+        if done % 64 == 0 || done == height {
+            report_scanline(done, height);
+        }
+        j = j - 1;
+    }
+
+    string_builder_finish(sb)
+}
+
+fn main() -> number {
+    let width = 1024;
+    let height = 576;
+    let samples = 32;
+    let max_depth = 10;
+    let aspect = (width as f64) / (height as f64);
+
+    let world = world_new();
+    let mats = mat_table_new();
+    populate_scene(world, mats);
+    let cam = camera_new(
+        vec3(10.2, 2.35, 5.2),
+        vec3(0.2, 0.72, 0.25),
+        vec3(0.0, 1.0, 0.0),
+        22.5,
+        aspect,
+        0.0,
+        10.0
+    );
+
+    let w_f = (width - 1) as f64;
+    let h_f = (height - 1) as f64;
+    let prng_cell = prng_new(20251225193039);
+
+    let ws = to_string(width);
+    let hs = to_string(height);
+    let ss = to_string(samples);
+    let ns = to_string(world_len(world));
+    eprintln("Karte Ray Tracer: rendering " + ws + "x" + hs + " @ " + ss + " spp (" + ns + " spheres)...");
+    let t0 = clock_ns();
+
+    let ppm = handle (
+        handle render_frame(width, height, samples, |px: number, py: number| {
+            let rx: f64 = 0.0 + rand_f64();
+            let ry: f64 = 0.0 + rand_f64();
+            let u = ((px as f64) + rx) / w_f;
+            let v = ((py as f64) + ry) / h_f;
+            let r = camera_get_ray(cam, u, v);
+            ray_color(r, world, mats, max_depth)
+        }) {
+            Progress.scanline_done(done, total) => {
+                let ds = to_string(done);
+                let ts = to_string(total);
+                eprintln("  scanlines: " + ds + " / " + ts);
+                resume(())
+            }
+        }
+    ) {
+        Rng.next_f64() => resume(prng_next_f64(prng_cell))
+    };
+
+    let t1 = clock_ns();
+    let elapsed_ms = (t1 - t0) / 1000000;
+
+    let out_path = "examples/raytracer/render.ppm";
+    if !write_file(out_path, ppm) {
+        eprintln("ERROR: failed to write " + out_path);
+        return 1;
+    }
+
+    let ms_s = to_string(elapsed_ms);
+    let bytes_s = to_string(len(ppm));
+    print("Rendered " + out_path + " (" + bytes_s + " bytes) in " + ms_s + " ms\n");
+    0
+}

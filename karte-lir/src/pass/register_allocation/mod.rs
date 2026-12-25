@@ -4,45 +4,163 @@ pub mod types;
 
 // 重新导出主要类型，方便外部使用
 pub use lifetime_analysis::LifetimeAnalyzer;
-pub use linear_scan::LinearScanAllocator;
+pub use linear_scan::{LinearScanAllocator, LinearScanOptions};
 pub use types::*;
 
-use super::{AnalysisManager, FunctionPass, PassResult};
-use crate::{IndexInstructionTransformer, Instruction, LirFunction, Operand, Register};
-use karte_common::calling_convention::{CallingConvention, PhysicalRegister};
+use super::analysis::{
+    ControlFlowAnalysis, ControlFlowGraph, DefUseAnalysis, DefUseChains, LivenessAnalysis,
+    LivenessAnalysisPass,
+};
+use super::instruction_info;
+use super::{AnalysisManager, AnalysisPass, FunctionPass, PassResult};
+use crate::{
+    AllocationType, IndexInstructionTransformer, Instruction, LirFunction, Operand, Register,
+    StackSlotKind,
+};
+use karte_common::calling_convention::PhysicalRegister;
 use karte_diagnostics::Span;
-use log::{debug, info, trace};
+use log::{debug, info};
 use std::collections::{HashMap, HashSet};
 
-/// 🔧 遵循调用约定的简单栈式寄存器分配Pass
-///
-/// 调用约定：
-/// - r0: 返回值
-/// - 参数寄存器：具体数量由目标架构调用约定决定（x86_64=6, AArch64/RISC-V=8）
-/// - r5: 返回地址
-/// - r6: 栈指针（SP）
-/// - r7: 帧指针（FP）
-/// - r1: 额外约束，供 effect payload/resume 使用，寄存器分配阶段需保留
+/// 判断调用约定是否为 x86_64 System V ABI（只有 x86_64 的 `idiv` 会隐式破坏 RDX=2）
+#[inline]
+fn is_x86_64_cc(cc: &CallingConvention) -> bool {
+    cc.argument_registers == [7u8, 6, 2, 1, 8, 9]
+}
+
+/// x86_64 RDX 物理寄存器编号（仅在 `is_x86_64_cc` 为真时有效）
+const X86_64_RDX: PhysicalRegister = 2;
+
+/// 分配目标
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AllocationTarget {
+    /// 分配到物理寄存器
+    Register(u8),
+    /// 溢出到栈槽（1-based slot_id）
+    Spill(usize),
+}
+
+/// 扫描线活跃度跟踪器（O(N + V log V) 替代 O(N * V) 逐指令 HashSet 克隆）
+struct SweepLineLiveness {
+    /// 已按 `(pos, !is_start)` 排序的事件：`(pos, is_start, reg)`
+    events: Vec<(usize, bool, Register)>,
+    cursor: usize,
+    /// 当前活跃的虚拟寄存器集合
+    active_vregs: HashSet<Register>,
+    /// 每个物理寄存器当前被多少活跃虚拟寄存器占用（O(1) 冲突查询）
+    active_phys_counts: HashMap<PhysicalRegister, usize>,
+    /// 每个寄存器的最大活跃结束位置（O(1) 判断后续是否还会被使用）
+    max_end: HashMap<Register, usize>,
+}
+
+impl SweepLineLiveness {
+    fn new(
+        lifetimes: &[RegisterLifetime],
+        allocation_map: &HashMap<Register, AllocationTarget>,
+    ) -> Self {
+        let mut events: Vec<(usize, bool, Register)> = Vec::with_capacity(lifetimes.len() * 2);
+        let mut max_end: HashMap<Register, usize> = HashMap::with_capacity(lifetimes.len());
+
+        for lt in lifetimes {
+            max_end
+                .entry(lt.register)
+                .and_modify(|e| *e = (*e).max(lt.end))
+                .or_insert(lt.end);
+
+            if !lt.live_ranges.is_empty() {
+                for &(s, e) in &lt.live_ranges {
+                    events.push((s, true, lt.register));
+                    events.push((e.saturating_add(1), false, lt.register));
+                }
+            } else {
+                events.push((lt.start, true, lt.register));
+                events.push((lt.end.saturating_add(1), false, lt.register));
+            }
+        }
+
+        // 同一位置先处理 start，再处理 end（保留闭区间边界语义）
+        events.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+        let _ = allocation_map;
+        Self {
+            events,
+            cursor: 0,
+            active_vregs: HashSet::new(),
+            active_phys_counts: HashMap::new(),
+            max_end,
+        }
+    }
+
+    /// 推进扫描线到指定指令位置 `pos`（均摊 O(1)）
+    fn advance_to(
+        &mut self,
+        pos: usize,
+        allocation_map: &HashMap<Register, AllocationTarget>,
+    ) {
+        while self.cursor < self.events.len() && self.events[self.cursor].0 <= pos {
+            let (_, is_start, reg) = self.events[self.cursor];
+            self.cursor += 1;
+
+            if is_start {
+                if self.active_vregs.insert(reg) {
+                    if let Some(AllocationTarget::Register(phys)) = allocation_map.get(&reg) {
+                        *self.active_phys_counts.entry(*phys).or_insert(0) += 1;
+                    } else if let Register::Physical(phys) = reg {
+                        *self.active_phys_counts.entry(phys).or_insert(0) += 1;
+                    }
+                }
+            } else if self.active_vregs.remove(&reg) {
+                if let Some(AllocationTarget::Register(phys)) = allocation_map.get(&reg) {
+                    if let Some(c) = self.active_phys_counts.get_mut(phys) {
+                        *c = c.saturating_sub(1);
+                    }
+                } else if let Register::Physical(phys) = reg {
+                    if let Some(c) = self.active_phys_counts.get_mut(&phys) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_vreg_live(&self, reg: Register) -> bool {
+        self.active_vregs.contains(&reg)
+    }
+
+    #[inline]
+    fn is_phys_live(&self, phys: PhysicalRegister) -> bool {
+        self.active_phys_counts
+            .get(&phys)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    #[inline]
+    fn is_used_after(&self, reg: Register, instruction_index: usize) -> bool {
+        self.max_end
+            .get(&reg)
+            .copied()
+            .map(|end| end > instruction_index)
+            .unwrap_or(false)
+    }
+}
+
+/// 遵循调用约定的栈式/基础寄存器分配 Pass（同时为 `LinearScanRegisterAllocation` 提供溢出重写与栈槽管理基础设施）
 pub struct SimpleStackRegisterAllocation {
     /// 调用约定
     calling_convention: CallingConvention,
     /// 当前溢出的寄存器计数
     spill_counter: usize,
-    /// 溢出槽id -> 槽地址寄存器（通过 Alloc(Stack) 产生）
+    /// 溢出槽 id -> 槽地址寄存器（通过 `function.new_register()` + `StackSlotTable` 创建）
     spill_slot_addr_map: HashMap<usize, Register>,
     /// 临时物理寄存器 -> scratch 槽地址寄存器（用于保存/恢复临时寄存器）
-    scratch_slot_addr_map: HashMap<usize, Register>,
+    scratch_slot_addr_map: HashMap<PhysicalRegister, Register>,
     /// 本次分配中识别出的栈地址寄存器集合（用于重写阶段区分地址与数据）
-    stack_address_registers: std::collections::HashSet<Register>,
-}
-
-/// 分配目标
-#[derive(Debug, Clone, Copy)]
-enum AllocationTarget {
-    /// 分配到物理寄存器
-    Register(u8),
-    /// 溢出到栈槽
-    Spill(usize),
+    stack_address_registers: HashSet<Register>,
+    /// 溢出重加载阶段实际动用过的所有临时物理寄存器（必须计入 `function.used_regs` 以确保 callee-saved 正确保存）
+    used_scratch_regs: HashSet<PhysicalRegister>,
 }
 
 impl Default for SimpleStackRegisterAllocation {
@@ -58,13 +176,22 @@ impl SimpleStackRegisterAllocation {
             spill_counter: 0,
             spill_slot_addr_map: HashMap::new(),
             scratch_slot_addr_map: HashMap::new(),
-            stack_address_registers: std::collections::HashSet::new(),
+            stack_address_registers: HashSet::new(),
+            used_scratch_regs: HashSet::new(),
         }
     }
 
     /// 获取当前使用的调用约定
     pub fn calling_convention(&self) -> &CallingConvention {
         &self.calling_convention
+    }
+
+    fn reset_state(&mut self) {
+        self.spill_counter = 0;
+        self.spill_slot_addr_map.clear();
+        self.scratch_slot_addr_map.clear();
+        self.stack_address_registers.clear();
+        self.used_scratch_regs.clear();
     }
 }
 
@@ -82,59 +209,52 @@ impl FunctionPass for SimpleStackRegisterAllocation {
         function: &mut LirFunction,
         analyses: &mut AnalysisManager,
     ) -> PassResult {
-        // 从 AnalysisManager 获取目标架构的调用约定（支持 cross-compile）
         self.calling_convention = analyses.get_calling_convention();
-
         info!("🎯 开始遵循调用约定的寄存器分配：{}", function.name);
+        self.reset_state();
 
-        // 重置状态
-        self.spill_counter = 0;
-        self.spill_slot_addr_map.clear();
-        self.scratch_slot_addr_map.clear();
-        self.stack_address_registers.clear();
+        // 预处理：x86_64 下若含 Div/Mod，先把 RDX 传参（参数 index=2）在生命周期分析前移出
+        let rdx_moved_param = self.pre_move_x86_rdx_param_if_needed(function);
 
-        // 分析所有虚拟寄存器的使用情况
         let virtual_registers = self.collect_virtual_registers(function);
-        info!("🎯 发现虚拟寄存器: {:?}", virtual_registers);
+        let (lifetimes, register_types) = self.compute_dataflow_lifetimes(function);
 
-        // 🔧 新增：根据调用约定构建寄存器分配映射
-        let mut allocation_map =
-            self.build_calling_convention_allocation_map(function, &virtual_registers);
-
-        // 🔧 为溢出的寄存器分配唯一的槽ID (按确定性顺序)
-        let mut next_spill_slot = 1;
-        for reg in &virtual_registers {
-            if let Some(target) = allocation_map.get_mut(reg) {
-                if let AllocationTarget::Spill(slot) = target {
-                    if *slot == 0 {
-                        *slot = next_spill_slot;
-                        next_spill_slot += 1;
-                    }
+        self.stack_address_registers = register_types
+            .iter()
+            .filter_map(|(&reg, &ty)| {
+                if ty == RegisterType::StackAddress {
+                    Some(reg)
+                } else {
+                    None
                 }
-            }
-        }
+            })
+            .collect();
 
-        info!("🎯 调用约定寄存器分配映射: {:?}", allocation_map);
+        let allocation_map = self.build_calling_convention_allocation_map(
+            function,
+            &virtual_registers,
+            &lifetimes,
+            &register_types,
+            rdx_moved_param,
+        );
 
-        // 应用分配并处理溢出
-        let result = self.apply_allocation_with_spilling(function, &allocation_map);
+        let result =
+            self.apply_allocation_with_spilling(function, &allocation_map, &lifetimes);
 
-        // 分析实际使用的寄存器并构建分配结果
         match result {
             PassResult::Unchanged | PassResult::Changed => {
                 let used_registers = self.analyze_register_usage(function, &allocation_map);
                 function.set_used_regs(used_registers);
-                info!("🎯 使用的寄存器: {:?}", function.get_used_regs());
 
-                // 🔧 新增：构建 RegisterAllocationResult 并存储到 AnalysisManager
-                let allocation_result =
-                    self.build_allocation_result(&allocation_map, &virtual_registers);
+                let allocation_result = self.build_allocation_result(
+                    &allocation_map,
+                    &virtual_registers,
+                    &register_types,
+                );
                 analyses.store_result(
                     "register-allocation".to_string(),
                     Box::new(allocation_result),
                 );
-                info!("🎯 已将寄存器分配结果存储到 AnalysisManager");
-
                 result
             }
             PassResult::Failed(_) => result,
@@ -146,1312 +266,1084 @@ impl FunctionPass for SimpleStackRegisterAllocation {
     }
 
     fn invalidated_analyses(&self) -> Vec<&'static str> {
-        // 🔧 性能优化：寄存器分配不改变 CFG 结构，只改变 def-use
-        // 保留 cfg 可以避免后续 stack-frame-layout 需要的 lifetime-analysis 重建
-        vec!["def-use"]
+        vec!["def-use", "liveness", "lifetime-analysis"]
     }
 }
 
 impl SimpleStackRegisterAllocation {
-    /// 收集函数中所有使用的虚拟寄存器
+    /// 在生命周期分析**之前**处理 x86_64 `Div`/`Mod` 隐式破坏 RDX(r2) 的参数冲突。
+    ///
+    /// - 仅在 `is_x86_64_cc(&self.calling_convention)` 为真且函数含 `Div`/`Mod` 时生效；
+    ///   AArch64 (`X2`) 与 RISC-V (`a2`) 绝不触碰寄存器 2。
+    /// - 绝不在生命周期计算之后修改 `function.instructions`。
+    fn pre_move_x86_rdx_param_if_needed(&self, function: &mut LirFunction) -> Option<Register> {
+        if !is_x86_64_cc(&self.calling_convention) {
+            return None;
+        }
+        let has_div_mod = function
+            .instructions
+            .iter()
+            .any(|inst| matches!(inst, Instruction::Div { .. } | Instruction::Mod { .. }));
+        if !has_div_mod {
+            return None;
+        }
+
+        // 在 x86_64 System V ABI ([7, 6, 2, 1, 8, 9]) 中，参数索引 2 位于 RDX(2)
+        let rdx_param_idx = self
+            .calling_convention
+            .argument_registers
+            .iter()
+            .position(|&r| r == X86_64_RDX)?;
+        let param_reg = *function.parameter_registers.get(rdx_param_idx)?;
+        if !param_reg.is_virtual() {
+            return None;
+        }
+
+        // 在函数入口第一个 Label 之后插入 `mov param_reg, Physical(RDX)`，
+        // 使后续生命周期分析与线性扫描以精确的指令索引为 param_reg 分配安全的非 RDX 寄存器（或溢出）
+        let insert_pos = function
+            .instructions
+            .iter()
+            .position(|inst| matches!(inst, Instruction::Label { .. }))
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        function.instructions.insert(
+            insert_pos,
+            Instruction::Move {
+                dst: param_reg,
+                src: Operand::Register {
+                    id: Register::Physical(X86_64_RDX),
+                },
+                span: Span::dummy(),
+            },
+        );
+        info!(
+            "  ⚠️ x86_64 Div/Mod 预处理：在入口 pos={} 插入 {:?} <- RDX(r2) Move",
+            insert_pos, param_reg
+        );
+        Some(param_reg)
+    }
+
+    /// 计算 CFG + DefUse + Liveness 数据流精确生命周期（失败时自动回退至 `analyze_simple`）
+    fn compute_dataflow_lifetimes(
+        &self,
+        function: &LirFunction,
+    ) -> (Vec<RegisterLifetime>, HashMap<Register, RegisterType>) {
+        let analyzer = LifetimeAnalyzer::new(self.calling_convention.clone());
+        let empty_am = AnalysisManager::new();
+
+        let cfg_res = ControlFlowAnalysis::new().analyze_function(function, &empty_am);
+        let def_use_res = DefUseAnalysis::new().analyze_function(function, &empty_am);
+
+        if let (Ok(cfg_box), Ok(du_box)) = (cfg_res, def_use_res) {
+            let mut local_am = AnalysisManager::new();
+            local_am.store_calling_convention(self.calling_convention.clone());
+            local_am.store_result("cfg".to_string(), cfg_box);
+            local_am.store_result("def-use".to_string(), du_box);
+
+            if let Ok(live_box) =
+                LivenessAnalysisPass::new().analyze_function(function, &local_am)
+            {
+                let cfg = local_am.get_result::<ControlFlowGraph>("cfg").unwrap();
+                let def_use = local_am.get_result::<DefUseChains>("def-use").unwrap();
+                let liveness = live_box
+                    .as_any()
+                    .downcast_ref::<LivenessAnalysis>()
+                    .unwrap();
+                return analyzer.analyze_with_liveness(function, cfg, def_use, liveness);
+            }
+        }
+
+        analyzer.analyze_simple(function)
+    }
+
+    /// 收集函数中所有出现的虚拟寄存器（基于权威的 `instruction_info`）
     fn collect_virtual_registers(&self, function: &LirFunction) -> Vec<Register> {
         let mut registers = HashSet::new();
 
-        trace!("🔍 开始收集虚拟寄存器...");
-        for (i, instruction) in function.instructions.iter().enumerate() {
-            // 收集定义的寄存器
-            if let Some(def_reg) = instruction.get_def_register() {
-                trace!("  指令{}: 定义寄存器 {:?} - {:?}", i, def_reg, instruction);
-                registers.insert(def_reg);
-            }
-
-            // 收集使用的寄存器
-            for used_reg in instruction.get_used_registers() {
-                trace!("  指令{}: 使用寄存器 {:?} - {:?}", i, used_reg, instruction);
-                registers.insert(used_reg);
+        for &param in &function.parameter_registers {
+            if !self.calling_convention.is_special_register(param) {
+                registers.insert(param);
             }
         }
 
-        trace!("🔍 收集到的所有寄存器: {:?}", registers);
-
-        // 🔧 关键修复：确保确定性的寄存器顺序
-        let mut sorted_registers: Vec<Register> = registers
-            .into_iter()
-            .filter(|reg| {
-                let is_special = self.calling_convention.is_special_register(*reg);
-                if is_special {
-                    trace!("  过滤特殊寄存器: {:?}", reg);
+        for instruction in &function.instructions {
+            for def_reg in instruction_info::defined_registers(instruction) {
+                if !self.calling_convention.is_special_register(def_reg) {
+                    registers.insert(def_reg);
                 }
-                !is_special
-            })
-            .collect();
+            }
+            for used_reg in instruction_info::used_registers(instruction) {
+                if !self.calling_convention.is_special_register(used_reg) {
+                    registers.insert(used_reg);
+                }
+            }
+        }
 
-        // 按寄存器ID排序，确保每次运行结果一致
-        sorted_registers.sort_by_key(|reg| reg.id());
-
-        trace!("🎯 发现虚拟寄存器: {:?}", sorted_registers);
+        let mut sorted_registers: Vec<Register> = registers.into_iter().collect();
+        sorted_registers.sort_unstable_by_key(|reg| reg.id());
         sorted_registers
     }
 
-    /// 🔧 重构：基于生命周期分析的寄存器分配映射
-    ///
-    /// 思路非常简单，我们有一个已分配表和一个映射表，映射表记载虚拟寄存器到物理寄存器的映射，
-    /// 已分配表记载被用过的所有物理寄存器集合。首先我们会先特殊处理所有函数调用等需要使用固定物理寄存器
-    /// 的位置，把这些地方用到的虚拟寄存器映射提前写好，接着对于普通的虚拟寄存器：
-    ///
-    /// 1. 检查是否已经映射，若已经映射则跳过
-    /// 2. 检查是否有未使用过的物理寄存器，如果有则直接映射并记录映射关系
-    /// 3. 如果上面两条都失败，则对每一个物理寄存器，根据生命周期表检查是否寄存器是否已经可以被重用（即之前的分配已经超出了生命周期），若有则进行分配
-    /// 4. 上述逻辑全部失败则分配失败，需要生成栈溢出槽
-    fn build_calling_convention_allocation_map(
-        &mut self,
-        function: &mut LirFunction,
-        virtual_registers: &[Register],
-    ) -> HashMap<Register, AllocationTarget> {
-        info!("🎯 开始遵循调用约定的寄存器分配：{}", function.name);
-
-        // 🔧 关键修复：首先进行生命周期分析（使用目标架构的调用约定）
-        let lifetime_analyzer =
-            lifetime_analysis::LifetimeAnalyzer::new(self.calling_convention.clone());
-        let (lifetimes, register_types) = lifetime_analyzer.analyze_simple(function);
-
-        // 记录所有栈地址寄存器，供后续重写阶段使用
-        self.stack_address_registers = register_types
-            .iter()
-            .filter_map(|(reg, ty)| {
-                if *ty == RegisterType::StackAddress {
-                    Some(*reg)
-                } else {
-                    None
+    /// 单趟 O(N) 识别所有存在“非纯内存寻址用途”的寄存器集合（支持全部 8 种 Load/Store 宽度）
+    fn collect_non_address_used_regs(&self, function: &LirFunction) -> HashSet<Register> {
+        let mut non_addr = HashSet::new();
+        for instruction in &function.instructions {
+            match instruction {
+                Instruction::Load64 { dst, .. }
+                | Instruction::Load32 { dst, .. }
+                | Instruction::Load8 { dst, .. } => {
+                    non_addr.insert(*dst);
                 }
-            })
-            .collect();
-
-        // 构建生命周期映射，用于冲突检测
-        let mut lifetime_map = HashMap::new();
-        for lifetime in &lifetimes {
-            lifetime_map.insert(lifetime.register, (lifetime.start, lifetime.end));
-        }
-
-        // 🔧 收集 Div/Mod 指令位置：x86_64 的 idiv 隐式修改 RDX（寄存器2），
-        // 任何生命周期跨越 Div/Mod 的虚拟寄存器不能分配到 RDX。
-        let div_mod_positions: Vec<usize> = function.instructions.iter().enumerate()
-            .filter(|(_, inst)| matches!(inst, Instruction::Div { .. } | Instruction::Mod { .. }))
-            .map(|(i, _)| i)
-            .collect();
-
-        let mut allocation_map = HashMap::new();
-        let mut used_physical_regs = HashSet::new();
-
-        // 第一步：为函数参数寄存器分配固定的物理寄存器
-        info!("🔧 第一步：分配函数参数寄存器");
-        
-        // 使用 CallingConvention 集中定义的溢出寄存器列表
-        let overflow_regs = self.calling_convention.overflow_argument_registers();
-        let register_limit = self.calling_convention.register_passing_limit();
-
-        
-        for (i, &param_reg) in function.parameter_registers.iter().enumerate() {
-            if i < register_limit {
-                // 寄存器传递：argument_registers 或 overflow_argument_registers
-                let physical_reg = if i < self.calling_convention.argument_registers.len() {
-                    self.calling_convention.argument_registers[i]
-                } else {
-                    overflow_regs[i - self.calling_convention.argument_registers.len()]
-                };
-                allocation_map.insert(param_reg, AllocationTarget::Register(physical_reg));
-                used_physical_regs.insert(physical_reg);
-                info!("  参数寄存器 {:?} -> r{} ({})", param_reg, physical_reg,
-                    if i < self.calling_convention.argument_registers.len() { "arg" } else { "overflow" });
-            } else {
-                // 虚拟栈传递：分配到 Spill slot
-                // caller 端会将这些参数推入虚拟栈，callee 端的 prologue 会从虚拟栈
-                // 加载到对应的 spill slot
-                let spill_slot = allocation_map
-                    .values()
-                    .filter_map(|target| {
-                        if let AllocationTarget::Spill(slot) = target {
-                            Some(*slot)
-                        } else {
-                            None
-                        }
-                    })
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                allocation_map.insert(param_reg, AllocationTarget::Spill(spill_slot));
-                info!("  栈传递参数 {:?} -> 溢出槽{}", param_reg, spill_slot);
-            }
-        }
-
-        // 🔧 修复：x86_64 的 idiv 隐式修改 RDX（物理寄存器2）
-        // 如果参数被分配到 RDX 且函数中有 Div/Mod 指令，
-        // 需要将参数移到安全的寄存器，在函数开头插入一条 Move 指令
-        if !div_mod_positions.is_empty() {
-            const RDX: u8 = 2; // x86_64 RDX
-
-            // 检查是否有参数被分配到 RDX
-            let mut params_on_rdx: Vec<(Register, u8)> = Vec::new(); // (虚拟寄存器, 调用约定中的参数索引)
-            for (i, &param_reg) in function.parameter_registers.iter().enumerate() {
-                if i < register_limit {
-                    if let Some(AllocationTarget::Register(phys)) = allocation_map.get(&param_reg) {
-                        if *phys == RDX {
-                            params_on_rdx.push((param_reg, i as u8));
-                        }
+                Instruction::LoadPair { dst1, dst2, .. } => {
+                    non_addr.insert(*dst1);
+                    non_addr.insert(*dst2);
+                }
+                Instruction::Store64 { src, .. }
+                | Instruction::Store32 { src, .. }
+                | Instruction::Store8 { src, .. } => {
+                    for reg in instruction_info::operand_registers(src) {
+                        non_addr.insert(reg);
                     }
                 }
-            }
-
-            if !params_on_rdx.is_empty() {
-                // 为每个需要从 RDX 移出的参数找一个安全的物理寄存器
-                for (param_vreg, _arg_idx) in &params_on_rdx {
-                    // 寻找安全的物理寄存器（不在 used_physical_regs 中的）
-                    let safe_reg = self.calling_convention.get_allocatable_registers()
-                        .into_iter()
-                        .find(|&r| !used_physical_regs.contains(&r) && r != RDX);
-
-                    if let Some(safe_phys) = safe_reg {
-                        // 在函数开头插入 Move: safe_phys <- RDX
-                        // 找到第一个 Label 后面的位置
-                        let insert_pos = function.instructions.iter().position(|inst| {
-                            matches!(inst, Instruction::Label { .. })
-                        }).map(|p| p + 1).unwrap_or(0);
-
-                        let move_inst = Instruction::Move {
-                            dst: Register::Physical(safe_phys),
-                            src: Operand::Register { id: Register::Physical(RDX) },
-                            span: Span::dummy(),
-                        };
-                        function.instructions.insert(insert_pos, move_inst);
-
-                        // 更新分配映射：参数从 RDX 改为 safe_phys
-                        allocation_map.insert(*param_vreg, AllocationTarget::Register(safe_phys));
-                        used_physical_regs.insert(safe_phys);
-
-                        info!("  ⚠️ 参数 {:?} 从 RDX(r2) 移到 r{} (避免 Div/Mod 隐式修改)", param_vreg, safe_phys);
-                    } else {
-                        // 没有可用的安全寄存器，溢出到栈
-                        // 这种情况在参数数量少时不太可能发生
-                        info!("  ⚠️ 参数 {:?} 无法从 RDX 移出，无可用寄存器", param_vreg);
+                Instruction::StorePair { src1, src2, .. } => {
+                    non_addr.insert(*src1);
+                    non_addr.insert(*src2);
+                }
+                Instruction::Alloc { .. } => {
+                    // Alloc 定义栈槽地址本身，不是非地址用途
+                }
+                _ => {
+                    for reg in instruction_info::used_registers(instruction) {
+                        non_addr.insert(reg);
+                    }
+                    for reg in instruction_info::defined_registers(instruction) {
+                        non_addr.insert(reg);
                     }
                 }
             }
         }
+        non_addr
+    }
 
-        // 第二步：为返回值寄存器分配r0（如果函数有返回值）
-        info!("🔧 第二步：分配返回值寄存器");
-        if let Some(return_reg) = self.find_return_register(function) {
-            // 🔧 修复：如果返回值寄存器已经被分配（例如它是参数），则不要覆盖它
-            // Return指令的降级逻辑会处理从参数寄存器到r0的移动
-            if !allocation_map.contains_key(&return_reg) {
-                allocation_map.insert(
-                    return_reg,
-                    AllocationTarget::Register(self.calling_convention.return_register),
-                );
-                used_physical_regs.insert(self.calling_convention.return_register);
-                info!(
-                    "  返回值寄存器 {:?} -> r{}",
-                    return_reg, self.calling_convention.return_register
-                );
-            } else {
-                info!(
-                    "  返回值寄存器 {:?} 已经被分配 (可能是参数), 跳过强制分配到 r{}",
-                    return_reg, self.calling_convention.return_register
-                );
-            }
-        }
+    /// 收集 Call/CallIndirect 参数传递链上的虚拟寄存器（与 InstructionLoweringPass 配合，避免被复用覆盖）
+    fn collect_call_arg_operand_registers(&self, function: &LirFunction) -> HashSet<Register> {
+        let mut protected: HashSet<Register> = HashSet::new();
+        let mut worklist: Vec<Register> = Vec::new();
 
-        // 第三步：根据我们的cc给函数参数和返回值插入映射
-        info!("🔧 第三步：分配函数调用寄存器");
+        // 反向邻接表：dst -> Vec<src>（仅跟踪 Move 与 Load64），O(N) 一次构建，避免 O(N^2) 不动点扫描
+        let mut move_load_srcs: HashMap<Register, Vec<Register>> = HashMap::new();
+
         for inst in &function.instructions {
             match inst {
-                Instruction::Call { result, .. } | Instruction::CallIndirect { result, .. } => {
-                    // 🔧 修复：不再强制分配参数寄存器，由降级阶段生成Move指令
-                    // 这避免了同一个虚拟寄存器在不同调用中作为不同参数时的冲突
-
-                    // 返回值映射 cc的返回值
-                    if let Some(_reg) = result {
-                        // Don't force the call-result virtual register to be mapped to the
-                        // physical return register (r0). The lowering emits a Move that
-                        // moves from r0 into the virtual destination; if we map the
-                        // destination to r0 the Move becomes a no-op and earlier call
-                        // results can be overwritten by later calls. Instead, reserve
-                        // the return register as used at call sites so allocator won't
-                        // assign it to other live virtual registers across the call.
-                        used_physical_regs.insert(self.calling_convention.return_register);
-                    }
-                    if let Instruction::CallIndirect {
-                        function_register, ..
-                    } = inst
-                    {
-                        // CallIndirect 的函数寄存器使用 effect_resume_temp
-                        // 这与 lower_call_indirect 中的临时寄存器一致
-                        let temp_reg = self.calling_convention.effect_resume_temp;
-                        allocation_map.insert(*function_register, AllocationTarget::Register(temp_reg));
-                        used_physical_regs.insert(temp_reg);
-                    }
+                Instruction::Call {
+                    args, arg_operands, ..
                 }
-                Instruction::JumpRegister {
-                    target_register, ..
+                | Instruction::CallIndirect {
+                    args, arg_operands, ..
                 } => {
-                    let temp_reg = self.calling_convention.effect_resume_temp;
-                    used_physical_regs.insert(temp_reg);
-                    allocation_map.insert(*target_register, AllocationTarget::Register(temp_reg));
-                    // JumpRegister 也不应该强制参数寄存器
-                }
-                _ => {}
-            }
-        }
-
-        // 🔧 收集 Call/CallIndirect 中使用的所有虚拟寄存器及其 Move/Load64 源操作数
-        // 这些寄存器在 instruction_lowering_pass 中被直接使用。
-        // apply_allocation_with_spilling 可能插入临时 load/store，覆盖这些物理寄存器。
-        // 禁止其他虚拟寄存器复用这些寄存器的物理寄存器。
-        let mut call_arg_operand_registers: HashSet<Register> = HashSet::new();
-        
-        // 首先收集 args 和 arg_operands 中的虚拟寄存器
-        for inst in &function.instructions {
-            match inst {
-                Instruction::Call { args, arg_operands, .. } |
-                Instruction::CallIndirect { args, arg_operands, .. } => {
                     for op in arg_operands {
                         if let Operand::Register { id } = op {
-                            if id.is_virtual() {
-                                call_arg_operand_registers.insert(*id);
+                            if id.is_virtual() && protected.insert(*id) {
+                                worklist.push(*id);
                             }
                         }
                     }
                     for reg in args {
-                        if reg.is_virtual() {
-                            call_arg_operand_registers.insert(*reg);
+                        if reg.is_virtual() && protected.insert(*reg) {
+                            worklist.push(*reg);
                         }
+                    }
+                }
+                Instruction::Move { dst, src, .. } => {
+                    if dst.is_virtual() {
+                        if let Operand::Register { id } = src {
+                            if id.is_virtual() {
+                                move_load_srcs.entry(*dst).or_default().push(*id);
+                            }
+                        }
+                    }
+                }
+                Instruction::Load64 { dst, addr, .. } => {
+                    if dst.is_virtual() && addr.is_virtual() {
+                        move_load_srcs.entry(*dst).or_default().push(*addr);
                     }
                 }
                 _ => {}
             }
         }
-        
-        // 传递性收集：Move 和 Load64 的源操作数
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for inst in &function.instructions {
-                if let Instruction::Move { dst, src, .. } = inst {
-                    if let Register::Virtual(_) = dst {
-                        if call_arg_operand_registers.contains(dst) {
-                            if let Operand::Register { id } = src {
-                                if id.is_virtual() && !call_arg_operand_registers.contains(id) {
-                                    call_arg_operand_registers.insert(*id);
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Instruction::Load64 { dst, addr, .. } = inst {
-                    if let Register::Virtual(_) = dst {
-                        if call_arg_operand_registers.contains(dst) {
-                            if let Register::Virtual(_) = addr {
-                                if !call_arg_operand_registers.contains(addr) {
-                                    call_arg_operand_registers.insert(*addr);
-                                    changed = true;
-                                }
-                            }
-                        }
+
+        while let Some(reg) = worklist.pop() {
+            if let Some(srcs) = move_load_srcs.get(&reg) {
+                for &s in srcs {
+                    if protected.insert(s) {
+                        worklist.push(s);
                     }
                 }
             }
         }
 
-        // 第四步：基于生命周期分析为其他虚拟寄存器分配物理寄存器
-        info!("🔧 第四步：分配其他虚拟寄存器");
-
-        // 🔧 关键修复：按生命周期开始时间排序，确保确定性分配
-        let mut remaining_registers: Vec<Register> = virtual_registers
-            .iter()
-            .filter(|&reg| !allocation_map.contains_key(reg))
-            .copied()
-            .collect();
-
-        remaining_registers.sort_by(|&a, &b| {
-            let start_a = lifetime_map.get(&a).map(|(start, _)| *start).unwrap_or(0);
-            let start_b = lifetime_map.get(&b).map(|(start, _)| *start).unwrap_or(0);
-            start_a.cmp(&start_b).then_with(|| a.id().cmp(&b.id())) // 生命周期相同时按ID排序
-        });
-
-        // 🔧 调试：显示排序后的寄存器顺序
-        info!("🔧 按生命周期排序后的寄存器分配顺序:");
-        for &reg in &remaining_registers {
-            let (start, end) = lifetime_map.get(&reg).copied().unwrap_or((0, 0));
-            info!("  {:?}: 生命周期[{}, {}]", reg, start, end);
-        }
-
-        for virtual_reg in remaining_registers {
-            // 🔧 关键修复：检查寄存器类型，特殊处理
-            let reg_type = register_types
-                .get(&virtual_reg)
-                .copied()
-                .unwrap_or(RegisterType::Data);
-
-            info!(
-                "🔧 为虚拟寄存器 {:?} 分配物理寄存器，类型: {:?}",
-                virtual_reg, reg_type
-            );
-
-            // 🔧 新增：检查是否为纯地址用途的栈地址寄存器，跳过分配
-            if reg_type == RegisterType::StackAddress {
-                let has_non_address_usage = self.has_non_address_usage(virtual_reg, function);
-                if !has_non_address_usage {
-                    info!(
-                        "  跳过纯地址寄存器 {:?} 的分配，将由StackFrameLayout处理",
-                        virtual_reg
-                    );
-                    continue;
-                } else {
-                    info!(
-                        "  栈地址寄存器 {:?} 有非地址用途，进行正常分配",
-                        virtual_reg
-                    );
-                }
-            }
-
-            // 🔧 尝试为当前寄存器找到不冲突的物理寄存器
-            let mut assigned_physical_reg = None;
-
-            for &physical_reg in &self.calling_convention.get_allocatable_registers() {
-                // 🔧 x86_64: idiv 隐式修改 RDX（物理寄存器2），生命周期跨越 Div/Mod
-                // 指令的虚拟寄存器不能分配到 RDX，否则值会被覆盖
-                if physical_reg == 2 && !div_mod_positions.is_empty() {
-                    let (current_start, current_end) = lifetime_map.get(&virtual_reg).copied().unwrap_or((0, 0));
-                    if div_mod_positions.iter().any(|&pos| pos >= current_start && pos <= current_end) {
-                        info!("    ❌ 跳过物理寄存器 r2 (RDX): 生命周期跨越 Div/Mod 指令");
-                        continue;
-                    }
-                }
-
-                info!("  🔍 尝试物理寄存器 r{}", physical_reg);
-
-                if used_physical_regs.contains(&physical_reg) {
-                    info!(
-                        "    物理寄存器 r{} 已被使用，检查是否可以复用",
-                        physical_reg
-                    );
-                    // 检查是否可以复用：当前寄存器的生命周期是否与已分配的寄存器冲突
-                    let can_reuse = self.can_reuse_physical_register(
-                        virtual_reg,
-                        physical_reg,
-                        &allocation_map,
-                        &lifetime_map,
-                        &call_arg_operand_registers,
-                    );
-
-                    if can_reuse {
-                        assigned_physical_reg = Some(physical_reg);
-                        info!("    ✅ 可以复用物理寄存器 r{}", physical_reg);
-                        break;
-                    } else {
-                        info!("    ❌ 不能复用物理寄存器 r{}，生命周期冲突", physical_reg);
-                    }
-                } else {
-                    // 物理寄存器未被使用，直接分配
-                    assigned_physical_reg = Some(physical_reg);
-                    used_physical_regs.insert(physical_reg);
-                    info!("    ✅ 直接分配空闲物理寄存器 r{}", physical_reg);
-                    break;
-                }
-            }
-
-            if let Some(physical_reg) = assigned_physical_reg {
-                allocation_map.insert(virtual_reg, AllocationTarget::Register(physical_reg));
-                info!("  虚拟寄存器 {:?} -> r{}", virtual_reg, physical_reg);
-            } else {
-                // 没有可用的物理寄存器，需要溢出
-                let spill_slot = allocation_map
-                    .values()
-                    .filter_map(|target| {
-                        if let AllocationTarget::Spill(slot) = target {
-                            Some(*slot)
-                        } else {
-                            None
-                        }
-                    })
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                allocation_map.insert(virtual_reg, AllocationTarget::Spill(spill_slot));
-
-                // 🔧 特殊处理：检查是否超出范围或为特殊寄存器类型
-                match reg_type {
-                    RegisterType::StackAddress => {
-                        info!(
-                            "  虚拟寄存器 {:?} (栈地址寄存器) -> 溢出槽{}",
-                            virtual_reg, spill_slot
-                        );
-                    }
-                    _ => {
-                        info!(
-                            "  虚拟寄存器 {:?} (超出范围) -> 溢出槽{}",
-                            virtual_reg, spill_slot
-                        );
-                    }
-                }
-            }
-        }
-
-        info!("🎯 调用约定寄存器分配映射: {:?}", allocation_map);
-        allocation_map
+        protected
     }
 
-    /// 🔧 新方法：检查是否可以复用物理寄存器（基于生命周期分析）
-    fn can_reuse_physical_register(
-        &self,
-        virtual_reg: Register,
-        physical_reg: u8,
-        allocation_map: &HashMap<Register, AllocationTarget>,
-        lifetime_map: &HashMap<Register, (usize, usize)>,
-        call_arg_operand_registers: &HashSet<Register>,
-    ) -> bool {
-        let (current_start, current_end) =
-            lifetime_map.get(&virtual_reg).copied().unwrap_or((0, 0));
-
-        debug!(
-            "🔍 检查 {} 是否可以复用物理寄存器 r{}",
-            virtual_reg, physical_reg
-        );
-        debug!("  当前寄存器生命周期: [{}, {}]", current_start, current_end);
-
-        // 查找所有已分配到该物理寄存器的虚拟寄存器
-        // 🔧 修复：按确定性顺序遍历，确保结果一致
-        let mut sorted_entries: Vec<_> = allocation_map.iter().collect();
-        sorted_entries.sort_by_key(|(reg, _)| reg.id());
-        for (allocated_virtual_reg, target) in &sorted_entries {
-            if let AllocationTarget::Register(allocated_physical_reg) = target {
-                if *allocated_physical_reg == physical_reg {
-                    // 🔧 保护 Call/CallIndirect 相关的虚拟寄存器不被复用
-                    let is_current_protected = call_arg_operand_registers.contains(&virtual_reg);
-                    let is_allocated_protected = call_arg_operand_registers.contains(allocated_virtual_reg);
-                        
-                    if is_allocated_protected || is_current_protected {
-                        debug!(
-                            "  ❌ 物理寄存器 r{} 受保护（allocated={:?} protected={}, current={:?} protected={}）",
-                            physical_reg, allocated_virtual_reg, is_allocated_protected,
-                            virtual_reg, is_current_protected
-                        );
-                        return false;
-                    }
-
-                    let (allocated_start, allocated_end) = lifetime_map
-                        .get(allocated_virtual_reg)
-                        .copied()
-                        .unwrap_or((0, 0));
-
-                    debug!(
-                        "  已分配寄存器 {:?} 到 r{}, 生命周期: [{}, {}]",
-                        allocated_virtual_reg, physical_reg, allocated_start, allocated_end
-                    );
-
-                    // 🔧 关键修复：更严格的生命周期重叠检测
-                    // 两个区间重叠的条件：max(start1, start2) <= min(end1, end2)
-                    let overlap_start = current_start.max(allocated_start);
-                    let overlap_end = current_end.min(allocated_end);
-
-                    if overlap_start <= overlap_end {
-                        debug!(
-                            "  ❌ 生命周期重叠！重叠区间: [{}, {}]",
-                            overlap_start, overlap_end
-                        );
-                        return false; // 生命周期重叠，不能复用
-                    } else {
-                        debug!("  ✅ 生命周期不重叠，可以复用");
-                    }
-                }
-            }
-        }
-
-        debug!(
-            "  ✅ 物理寄存器 r{} 可以被 {:?} 复用",
-            physical_reg, virtual_reg
-        );
-        true // 没有冲突，可以复用
-    }
-
-    /// 🔧 新方法：查找函数的返回值寄存器
+    /// 查找函数的返回值虚拟寄存器
     fn find_return_register(&self, function: &LirFunction) -> Option<Register> {
-        // 查找return指令中使用的寄存器
         for instruction in &function.instructions {
             if let Instruction::Return {
                 value: Some(reg), ..
             } = instruction
             {
-                return Some(*reg);
+                if reg.is_virtual() {
+                    return Some(*reg);
+                }
             }
         }
         None
     }
 
-    /// 🔧 重构：基于生命周期分析的寄存器分配
+    /// SimpleStackRegisterAllocation 的基础分配映射（委托给 `LinearScanAllocator` 的确定性路径，避免重复维护两套有 bug 的分配器）
+    fn build_calling_convention_allocation_map(
+        &mut self,
+        function: &LirFunction,
+        virtual_registers: &[Register],
+        lifetimes: &[RegisterLifetime],
+        register_types: &HashMap<Register, RegisterType>,
+        rdx_moved_param: Option<Register>,
+    ) -> HashMap<Register, AllocationTarget> {
+        let mut options = self.build_linear_scan_options(
+            function,
+            lifetimes,
+            register_types,
+            rdx_moved_param,
+            false,
+        );
+        // SimpleStack 模式下仍使用 LinearScanAllocator，但使用默认无权重策略
+        options.spill_weights.clear();
+
+        let mut adjusted_lifetimes = lifetimes.to_vec();
+        if let Some(moved) = rdx_moved_param {
+            for lt in &mut adjusted_lifetimes {
+                if lt.register == moved {
+                    lt.is_function_parameter = false;
+                    lt.parameter_index = None;
+                    lt.register_type = RegisterType::Data;
+                }
+            }
+        }
+
+        let mut allocator = LinearScanAllocator::new(self.calling_convention.clone());
+        let ra_res =
+            allocator.allocate_with_options(adjusted_lifetimes, register_types.clone(), options);
+        let mut allocation_map = HashMap::with_capacity(virtual_registers.len());
+        for (&reg, &phys) in &ra_res.register_mapping {
+            if reg.is_virtual() {
+                allocation_map.insert(reg, AllocationTarget::Register(phys));
+            }
+        }
+        for (&reg, slot) in &ra_res.spilled_registers {
+            if reg.is_virtual() {
+                allocation_map.insert(reg, AllocationTarget::Spill(slot.slot_id));
+            }
+        }
+        allocation_map
+    }
+
+    /// 构建 `LinearScanOptions`：包含 ABI 固定约束、x86_64 RDX 禁令、纯栈地址跳过、
+    /// Move 复制合并提示、以及基于 CFG 回边的循环深度加权溢出成本。
+    fn build_linear_scan_options(
+        &self,
+        function: &LirFunction,
+        lifetimes: &[RegisterLifetime],
+        register_types: &HashMap<Register, RegisterType>,
+        rdx_moved_param: Option<Register>,
+        enable_loop_weights_and_coalescing: bool,
+    ) -> LinearScanOptions {
+        let mut options = LinearScanOptions {
+            first_spill_slot_id: 1,
+            ..Default::default()
+        };
+
+        // 1. 函数参数预分配（寄存器传递 vs 虚拟栈传递）
+        let overflow_regs = self.calling_convention.overflow_argument_registers();
+        let register_limit = self.calling_convention.register_passing_limit();
+        let mut next_fixed_spill = 1usize;
+
+        for (i, &param_reg) in function.parameter_registers.iter().enumerate() {
+            if Some(param_reg) == rdx_moved_param {
+                // 已在入口通过 Move 从 RDX 移出：禁止再分配回 RDX(2)
+                options
+                    .forbidden_regs
+                    .entry(param_reg)
+                    .or_default()
+                    .insert(X86_64_RDX);
+                continue;
+            }
+            if i < register_limit {
+                let physical_reg = if i < self.calling_convention.argument_registers.len() {
+                    self.calling_convention.argument_registers[i]
+                } else {
+                    overflow_regs[i - self.calling_convention.argument_registers.len()]
+                };
+                options.fixed_regs.insert(param_reg, physical_reg);
+            } else {
+                options.fixed_spills.insert(param_reg, next_fixed_spill);
+                next_fixed_spill += 1;
+            }
+        }
+
+        // 2. CallIndirect.function_register & JumpRegister.target_register 固定约束
+        let mut clobber_positions: Vec<usize> = Vec::new();
+        let mut div_mod_positions: Vec<usize> = Vec::new();
+        let is_x86 = is_x86_64_cc(&self.calling_convention);
+
+        for (idx, inst) in function.instructions.iter().enumerate() {
+            if instruction_info::clobbers_caller_saved_registers(inst) {
+                clobber_positions.push(idx);
+            }
+            if is_x86 && matches!(inst, Instruction::Div { .. } | Instruction::Mod { .. }) {
+                div_mod_positions.push(idx);
+            }
+            match inst {
+                Instruction::CallIndirect {
+                    function_register, ..
+                } => {
+                    if function_register.is_virtual()
+                        && !options.fixed_regs.contains_key(function_register)
+                        && !options.fixed_spills.contains_key(function_register)
+                    {
+                        options.fixed_regs.insert(
+                            *function_register,
+                            self.calling_convention.effect_resume_temp,
+                        );
+                    }
+                }
+                Instruction::JumpRegister {
+                    target_register, ..
+                } => {
+                    if target_register.is_virtual()
+                        && !options.fixed_regs.contains_key(target_register)
+                        && !options.fixed_spills.contains_key(target_register)
+                    {
+                        options.fixed_regs.insert(
+                            *target_register,
+                            self.calling_convention.effect_resume_temp,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. 返回值寄存器软偏好（仅当未跨调用/运行时 clobber 时优先分配 return_register）
+        if let Some(return_reg) = self.find_return_register(function) {
+            if !options.fixed_regs.contains_key(&return_reg)
+                && !options.fixed_spills.contains_key(&return_reg)
+            {
+                let crosses_clobber = lifetimes
+                    .iter()
+                    .find(|lt| lt.register == return_reg)
+                    .map(|lt| {
+                        clobber_positions
+                            .iter()
+                            .any(|&pos| pos >= lt.start && pos <= lt.end)
+                    })
+                    .unwrap_or(true);
+                if !crosses_clobber {
+                    options
+                        .preferred_regs
+                        .insert(return_reg, self.calling_convention.return_register);
+                }
+            }
+        }
+
+        // 4. x86_64 专用：跨越 Div/Mod 的虚拟寄存器禁止分配到 RDX(2)
+        if is_x86 && !div_mod_positions.is_empty() {
+            for lt in lifetimes {
+                if !lt.register.is_virtual() {
+                    continue;
+                }
+                // 二分查找第一个 >= lt.start 的 Div/Mod 位置，O(log D)
+                let idx = div_mod_positions.partition_point(|&p| p < lt.start);
+                let mut crosses = false;
+                for &pos in &div_mod_positions[idx..] {
+                    if pos > lt.end {
+                        break;
+                    }
+                    if lt.is_live_at(pos) {
+                        crosses = true;
+                        break;
+                    }
+                }
+                if crosses {
+                    options
+                        .forbidden_regs
+                        .entry(lt.register)
+                        .or_default()
+                        .insert(X86_64_RDX);
+                }
+            }
+        }
+
+        // 5. 标记严格跨越函数调用/运行时 clobber 的虚拟寄存器（引导分配器优先分配 callee-saved，避免循环内反复保存/恢复）
+        //    注：由于 LivenessAnalysis 与 LifetimeAnalyzer 已通过 instruction_info::used_registers 精确包含
+        //    Call/CallIndirect 的所有 arg_operands，不再使用会永久锁死物理寄存器的 legacy `protected_no_reuse`。
+        if !clobber_positions.is_empty() {
+            for lt in lifetimes {
+                if !lt.register.is_virtual() {
+                    continue;
+                }
+                // 仅当某 clobber 严格位于 (lt.start, lt.end) 内部且 lt 在该点活跃时才视为跨调用
+                let idx = clobber_positions.partition_point(|&p| p <= lt.start);
+                for &pos in &clobber_positions[idx..] {
+                    if pos >= lt.end {
+                        break;
+                    }
+                    if lt.is_live_at(pos) {
+                        options.crosses_call.insert(lt.register);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 6. 纯地址用途的 StackAddress 跳过寄存器分配（直接由 StackFrameLayout 下沉为 [FP+off]）
+        let non_addr_used = self.collect_non_address_used_regs(function);
+        for (&reg, &ty) in register_types {
+            if ty == RegisterType::StackAddress && !non_addr_used.contains(&reg) {
+                options.skip_registers.insert(reg);
+            }
+        }
+
+        // 7. 循环深度加权溢出成本 & Move 复制合并提示
+        if enable_loop_weights_and_coalescing {
+            let n = function.instructions.len();
+            // 扫描回边并用差分数组 O(N) 计算每条指令的循环嵌套深度
+            let mut label_pos: HashMap<usize, usize> = HashMap::new();
+            for (i, inst) in function.instructions.iter().enumerate() {
+                if let Instruction::Label { id, .. } = inst {
+                    label_pos.insert(id.0, i);
+                }
+            }
+            let mut depth_diff = vec![0i32; n + 1];
+            for (i, inst) in function.instructions.iter().enumerate() {
+                if let Some(target) = instruction_info::jump_target(inst) {
+                    if let Some(&tpos) = label_pos.get(&target.0) {
+                        if tpos <= i {
+                            depth_diff[tpos] += 1;
+                            if i + 1 < depth_diff.len() {
+                                depth_diff[i + 1] -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut instr_weight = vec![1.0f64; n];
+            let mut cur_depth = 0i32;
+            for i in 0..n {
+                cur_depth += depth_diff[i];
+                let d = cur_depth.clamp(0, 6);
+                instr_weight[i] = 10.0f64.powi(d);
+            }
+
+            // 单趟 O(N) 累加每个虚拟寄存器的循环加权引用成本并收集 Move 合并提示
+            for (i, inst) in function.instructions.iter().enumerate() {
+                let w = instr_weight[i];
+                for reg in instruction_info::defined_registers(inst) {
+                    if reg.is_virtual() {
+                        *options.spill_weights.entry(reg).or_insert(0.0) += w;
+                    }
+                }
+                for reg in instruction_info::used_registers(inst) {
+                    if reg.is_virtual() {
+                        *options.spill_weights.entry(reg).or_insert(0.0) += w;
+                    }
+                }
+                if let Instruction::Move {
+                    dst,
+                    src: Operand::Register { id: src_reg },
+                    ..
+                } = inst
+                {
+                    if dst.is_virtual() && src_reg.is_virtual() && dst != src_reg {
+                        options.move_hints.entry(*dst).or_default().push(*src_reg);
+                        options.move_hints.entry(*src_reg).or_default().push(*dst);
+                    }
+                }
+            }
+        }
+
+        options
+    }
+
+    /// O(N + V log V) 应用寄存器分配结果与溢出重加载重写
     fn apply_allocation_with_spilling(
         &mut self,
         function: &mut LirFunction,
         allocation_map: &HashMap<Register, AllocationTarget>,
+        lifetimes: &[RegisterLifetime],
     ) -> PassResult {
-        info!("🔧 开始基于生命周期分析的寄存器分配");
+        info!("🔧 开始基于精确扫描线的寄存器重写与溢出插入");
 
-        // 🎯 第一步：使用生命周期分析器获取精确的寄存器活跃度信息
-        let lifetime_analyzer =
-            lifetime_analysis::LifetimeAnalyzer::new(self.calling_convention.clone());
-        let (lifetimes, _register_types) = lifetime_analyzer.analyze_simple(function);
+        self.spill_slot_addr_map.clear();
+        self.scratch_slot_addr_map.clear();
+        self.used_scratch_regs.clear();
 
-        info!("📊 生命周期分析结果:");
-        for lifetime in &lifetimes {
-            info!(
-                "  {:?}: [{}, {}] uses={:?}",
-                lifetime.register, lifetime.start, lifetime.end, lifetime.uses
-            );
-        }
-
-        // 🎯 第二步：构建活跃度映射
-        let liveness_map = self.build_liveness_map(&lifetimes);
-
-        // 🎯 第三步：智能寄存器替换（避免破坏活跃寄存器）
-        let mut transformer = IndexInstructionTransformer::new();
-        let mut pending_replacements: HashMap<usize, Vec<(Register, Register)>> = HashMap::new();
-
-        // 保持原策略：不为spill槽显式插入Alloc，统一由SP做临时保存区域
+        let alloc_insert_pos = if matches!(function.instructions.first(), Some(Instruction::Label { .. }))
         {
-            self.spill_slot_addr_map.clear();
-            self.scratch_slot_addr_map.clear();
-        }
+            1
+        } else {
+            0
+        };
 
-        // 🔧 关键修复：按指令顺序智能处理寄存器替换
-        for (i, instruction) in function.instructions.iter().enumerate() {
+        let mut sweep = SweepLineLiveness::new(lifetimes, allocation_map);
+        let mut transformer = IndexInstructionTransformer::new();
+        let mut pending_replacements: Vec<(usize, Vec<(Register, Register)>)> = Vec::new();
+
+        // 单趟 O(N) 扫描指令并生成溢出加载/存储与临时寄存器保存/恢复
+        let num_insts = function.instructions.len();
+        for i in 0..num_insts {
+            sweep.advance_to(i, allocation_map);
+            let instruction = function.instructions[i].clone();
             self.handle_instruction_with_liveness(
                 &mut transformer,
                 &mut pending_replacements,
                 i,
-                instruction,
+                &instruction,
                 function,
                 allocation_map,
-                &liveness_map,
+                &sweep,
+                alloc_insert_pos,
             );
         }
 
-        // 🔧 应用指令级寄存器替换（针对溢出寄存器）
-        // 🔧 修复：按指令索引排序，确保确定性
-        let mut sorted_pending: Vec<_> = pending_replacements.into_iter().collect();
-        sorted_pending.sort_by_key(|(idx, _)| *idx);
-        for (index, replacements) in sorted_pending {
+        // 确保每个被分配到溢出槽的虚拟寄存器（包含栈传参和 Call arg_operands 中跳过的寄存器）
+        // 都在 function.stack_slots 中拥有对应的 StackSlotKind::Spill(slot_id) 与 Alloc(Stack)，
+        // 以便 StackFrameLayoutPass 为 InstructionLoweringPass 写入完整的 spill_slot_offsets。
+        let mut all_spill_slots: Vec<usize> = allocation_map
+            .values()
+            .filter_map(|target| match target {
+                AllocationTarget::Spill(slot_id) => Some(*slot_id),
+                AllocationTarget::Register(_) => None,
+            })
+            .collect();
+        all_spill_slots.sort_unstable();
+        all_spill_slots.dedup();
+        for slot_id in all_spill_slots {
+            self.ensure_spill_slot_addr(function, &mut transformer, slot_id, alloc_insert_pos);
+        }
+
+        // 应用溢出操作数的局部寄存器替换
+        for (index, mut replacements) in pending_replacements {
             if let Some(instruction) = function.instructions.get_mut(index) {
-                // 🔧 修复：按寄存器 ID 排序替换列表，确保确定性
-                let mut sorted_replacements = replacements;
-                sorted_replacements.sort_by_key(|(old, _)| old.id());
-                for (old_reg, new_reg) in sorted_replacements {
+                replacements.sort_unstable_by_key(|(old, _)| old.id());
+                for (old_reg, new_reg) in replacements {
                     instruction.replace_register(old_reg, new_reg);
                 }
             }
         }
 
-        // 应用变换
+        // 单趟 O(N + T) 应用所有插入/替换变换
         transformer.apply_to_function(function);
 
-        // 重写寄存器（仅处理非溢出寄存器）
+        // 单趟 O(N) 重写所有非溢出虚拟寄存器为物理寄存器
         self.rewrite_registers(function, allocation_map);
-        info!("✅ 基于生命周期的寄存器分配完成");
+
+        info!("✅ 寄存器分配与溢出重写完成");
         PassResult::Changed
     }
 
-    /// 重写指令中的虚拟寄存器为物理寄存器
+    /// 单趟 O(N) 重写指令中的非溢出虚拟寄存器为物理寄存器
     fn rewrite_registers(
         &self,
         function: &mut LirFunction,
         allocation_map: &HashMap<Register, AllocationTarget>,
     ) {
-        // 🔧 性能优化：预先计算所有寄存器替换映射，避免重复计算
-        let replacements = self.build_register_replacements(allocation_map, function);
+        let non_addr_used = self.collect_non_address_used_regs(function);
+        let mut replacements: HashMap<Register, Register> =
+            HashMap::with_capacity(allocation_map.len());
 
-        trace!("🔧 预计算的寄存器替换映射: {:?}", replacements);
+        for (&virtual_reg, &target) in allocation_map {
+            if self.stack_address_registers.contains(&virtual_reg)
+                && !non_addr_used.contains(&virtual_reg)
+            {
+                continue;
+            }
+            if let AllocationTarget::Register(physical_reg) = target {
+                replacements.insert(virtual_reg, Register::Physical(physical_reg));
+            }
+        }
+
+        if replacements.is_empty() {
+            return;
+        }
 
         for instruction in &mut function.instructions {
-            self.apply_register_replacements(instruction, &replacements);
-        }
-    }
+            // O(1) 仅查看当前指令实际包含的寄存器，彻底避免 O(N * V) 扫描
+            let mut local_regs = instruction_info::defined_registers(instruction);
+            local_regs.extend(instruction_info::used_registers(instruction));
+            local_regs.sort_unstable_by_key(|r| r.id());
+            local_regs.dedup();
 
-    /// 🔧 新方法：检查栈地址寄存器是否有非地址用途
-    fn has_non_address_usage(&self, register: Register, function: &LirFunction) -> bool {
-        for instruction in &function.instructions {
-            match instruction {
-                Instruction::Load64 { addr, dst, .. }
-                | Instruction::Load32 { addr, dst, .. }
-                | Instruction::Load8 { addr, dst, .. } => {
-                    if *addr == register {
-                        continue;
-                    }
-                    if *dst == register {
-                        return true;
-                    }
-                    let used_regs = instruction.get_used_registers();
-                    if used_regs.contains(&register) {
-                        return true;
-                    }
-                }
-                Instruction::LoadGlobal { dst, .. } => {
-                    if *dst == register {
-                        return true;
-                    }
-                }
-                Instruction::Store64 { addr, src, .. }
-                | Instruction::Store32 { addr, src, .. }
-                | Instruction::Store8 { addr, src, .. } => {
-                    if *addr == register {
-                        continue;
-                    }
-                    if let Operand::Register { id } = src {
-                        if *id == register {
-                            return true;
-                        }
-                    }
-                }
-                Instruction::Alloc { dst, .. } => {
-                    // 作为alloc的目标，这是地址定义，不是非地址用途
-                    if *dst == register {
-                        continue;
-                    }
-                }
-                _ => {
-                    // 其他指令中使用或定义该寄存器，视为非地址用途
-                    let used = instruction.get_used_registers().contains(&register);
-                    let defined = instruction.get_def_register() == Some(register);
-                    if used || defined {
-                        return true;
-                    }
+            for reg in local_regs {
+                if let Some(&new_reg) = replacements.get(&reg) {
+                    instruction.replace_register(reg, new_reg);
                 }
             }
         }
-        false
     }
 
-    /// 🔧 新方法：预先构建寄存器替换映射
-    fn build_register_replacements(
-        &self,
-        allocation_map: &HashMap<Register, AllocationTarget>,
-        function: &LirFunction,
-    ) -> HashMap<Register, Register> {
-        let mut replacements = HashMap::new();
-
-        // 🔧 修复：按确定性顺序遍历 allocation_map
-        let mut sorted_alloc: Vec<_> = allocation_map.iter().collect();
-        sorted_alloc.sort_by_key(|(reg, _)| reg.id());
-
-        // 🔧 关键修复：分析寄存器用途，只跳过纯地址用途的寄存器
-        for (virtual_reg, target) in sorted_alloc {
-            // 检查栈地址寄存器是否有非地址用途
-            if self.stack_address_registers.contains(virtual_reg) {
-                let has_non_address_usage = self.has_non_address_usage(*virtual_reg, function);
-                if !has_non_address_usage {
-                    info!(
-                        "  跳过纯地址寄存器 {:?} 的替换，将由StackFrameLayout处理",
-                        virtual_reg
-                    );
-                    continue;
-                } else {
-                    info!(
-                        "  栈地址寄存器 {:?} 有非地址用途，进行正常分配",
-                        virtual_reg
-                    );
-                }
-            }
-
-            match target {
-                AllocationTarget::Register(physical_reg) => {
-                    // 分配到物理寄存器的虚拟寄存器
-                    let new_reg = Register::Physical(*physical_reg);
-                    replacements.insert(*virtual_reg, new_reg);
-                    info!("  替换映射: {:?} -> r{}", virtual_reg, physical_reg);
-                }
-                AllocationTarget::Spill(_) => {
-                    // 🔧 修复：溢出寄存器的替换现在由 handle_instruction_with_liveness 局部处理
-                    // 不再生成全局替换映射，避免不同指令间的临时寄存器冲突
-                }
-            }
-        }
-
-        replacements
-    }
-
-    /// 🔧 新方法：应用预计算的寄存器替换映射到单条指令
-    fn apply_register_replacements(
-        &self,
-        instruction: &mut Instruction,
-        replacements: &HashMap<Register, Register>,
-    ) {
-        // 🔧 修复：按确定性顺序遍历替换映射，避免 HashMap 遍历顺序不确定
-        // 导致的链式替换错误（如 Virtual(A)→Physical(B) 和 Virtual(B)→Physical(C)）
-        let mut sorted_replacements: Vec<(&Register, &Register)> = replacements.iter().collect();
-        sorted_replacements.sort_by_key(|(old, _)| old.id());
-
-        // 🔧 调试：打印指令替换前的状态
-        trace!("🔧 替换前指令: {}", instruction);
-
-        // 🔧 性能优化：只对指令中实际存在的虚拟寄存器进行替换
-        for (old_reg, new_reg) in &sorted_replacements {
-            if self.instruction_contains_register(instruction, **old_reg) {
-                info!("  🔄 替换寄存器 {} -> {}", old_reg, new_reg);
-                instruction.replace_register(**old_reg, **new_reg);
-            }
-        }
-
-        // 🔧 调试：打印指令替换后的状态
-        trace!("🔧 替换后指令: {}", instruction);
-    }
-
-    /// 🔧 新方法：检查指令是否包含指定的寄存器
-    fn instruction_contains_register(&self, instruction: &Instruction, reg: Register) -> bool {
-        // 检查目标寄存器
-        if let Some(def_reg) = instruction.get_def_register() {
-            if def_reg == reg {
-                return true;
-            }
-        }
-
-        // 检查使用的寄存器
-        let used_registers = instruction.get_used_registers();
-        used_registers.contains(&reg)
-    }
-
-    /// 🔧 新方法：构建活跃度映射
-    /// 🔧 性能优化：事件驱动活跃度映射构建
-    /// 复杂度 O(R log R + I)，替代原来的 O(I × R) 暴力算法
-    fn build_liveness_map(
-        &self,
-        lifetimes: &[types::RegisterLifetime],
-    ) -> HashMap<usize, HashSet<Register>> {
-        let mut liveness_map = HashMap::new();
-
-        let max_instruction = lifetimes.iter().map(|lt| lt.end).max().unwrap_or(0);
-
-        // 事件驱动算法：(position, is_start, register)
-        let mut events: Vec<(usize, bool, Register)> = Vec::with_capacity(lifetimes.len() * 2);
-        for lt in lifetimes {
-            events.push((lt.start, true, lt.register));
-            events.push((lt.end + 1, false, lt.register));
-        }
-        // 排序：同一位置先处理 start，再处理 end
-        events.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| b.1.cmp(&a.1))
-        });
-
-        let mut current_live = HashSet::new();
-        let mut event_idx = 0;
-        for i in 0..=max_instruction {
-            while event_idx < events.len() && events[event_idx].0 <= i {
-                let (_, is_start, reg) = events[event_idx];
-                if is_start {
-                    current_live.insert(reg);
-                } else {
-                    current_live.remove(&reg);
-                }
-                event_idx += 1;
-            }
-            liveness_map.insert(i, current_live.clone());
-        }
-
-        trace!(
-            "活跃度映射构建完成，共 {} 个指令位置",
-            liveness_map.len()
-        );
-        liveness_map
-    }
-
-    /// 🔧 新方法：基于活跃度信息智能处理指令
+    /// 基于扫描线活跃度处理单条指令中的溢出操作数（支持多定义 `LoadPair` 与 7 输入 `Syscall6`）
+    #[allow(clippy::too_many_arguments)]
     fn handle_instruction_with_liveness(
         &mut self,
         transformer: &mut IndexInstructionTransformer,
-        pending_replacements: &mut HashMap<usize, Vec<(Register, Register)>>,
+        pending_replacements: &mut Vec<(usize, Vec<(Register, Register)>)>,
         instruction_index: usize,
         instruction: &Instruction,
-        _function: &LirFunction,
+        function: &mut LirFunction,
         allocation_map: &HashMap<Register, AllocationTarget>,
-        liveness_map: &HashMap<usize, HashSet<Register>>,
+        sweep: &SweepLineLiveness,
+        alloc_insert_pos: usize,
     ) {
-        info!("🔧 处理指令 {}: {:?}", instruction_index, instruction);
+        let used_registers = instruction_info::used_registers(instruction);
+        let def_registers = instruction_info::defined_registers(instruction);
 
-        // 获取当前指令位置的活跃寄存器
-        let live_registers = liveness_map
-            .get(&instruction_index)
-            .cloned()
-            .unwrap_or_default();
-        info!("  活跃寄存器: {:?}", live_registers);
+        // Call/CallIndirect 的 args 与溢出的 arg_operands 由 InstructionLoweringPass 直接从 spill_slot_offsets 处理
+        let (args_registers, arg_operand_registers): (HashSet<Register>, HashSet<Register>) =
+            match instruction {
+                Instruction::Call {
+                    args, arg_operands, ..
+                }
+                | Instruction::CallIndirect {
+                    args, arg_operands, ..
+                } => {
+                    let args_set: HashSet<Register> = args.iter().copied().collect();
+                    let arg_op_set: HashSet<Register> = arg_operands
+                        .iter()
+                        .filter_map(|op| match op {
+                            Operand::Register { id } if id.is_virtual() => Some(*id),
+                            _ => None,
+                        })
+                        .collect();
+                    (args_set, arg_op_set)
+                }
+                _ => (HashSet::new(), HashSet::new()),
+            };
 
-        // 获取指令使用和定义的寄存器
-        let used_registers = instruction.get_used_registers();
-        let def_register = instruction.get_def_register();
+        let mut spilled_uses: Vec<Register> = Vec::new();
+        let mut spilled_defs: Vec<Register> = Vec::new();
+        let mut current_replacements: Vec<(Register, Register)> = Vec::new();
+        let mut unavailable_registers: HashSet<PhysicalRegister> = HashSet::new();
 
-        let def_physical_reg = def_register.and_then(|reg| {
-            if let Some(AllocationTarget::Register(reg)) = allocation_map.get(&reg) {
-                Some(*reg)
-            } else {
-                None
+        // 1. 分离溢出的输入操作数与非溢出输入占用的物理寄存器
+        let mut seen_used: HashSet<Register> = HashSet::new();
+        for &reg in &used_registers {
+            if !seen_used.insert(reg) {
+                continue;
             }
-        });
-
-        // 🔧 关键修复：收集需要加载的溢出寄存器和它们的临时寄存器
-        let mut spill_loads = Vec::new();
-        let mut temp_registers_to_save: Vec<PhysicalRegister> = Vec::new();
-        let mut current_replacements = Vec::new();
-
-        // 1. 收集所有涉及溢出的虚拟寄存器
-        // 排除 Call/CallIndirect 的 args 寄存器：它们是目标寄存器
-        // （由 InstructionLoweringPass 写入参数寄存器），不是源操作数。
-        // 同时排除 arg_operands 中的溢出寄存器：它们由 InstructionLoweringPass
-        // 直接从 spill slot 加载到参数传递的栈上，不需要临时寄存器中转。
-        // 这样可以大幅降低临时寄存器压力，避免多参数调用时 panic。
-        let (args_registers, arg_operand_registers): (HashSet<Register>, HashSet<Register>) = match &_function.instructions[instruction_index] {
-            crate::ir::Instruction::Call { args, arg_operands, .. } => {
-                let args_set: HashSet<Register> = args.iter().copied().collect();
-                let arg_op_set: HashSet<Register> = arg_operands.iter()
-                    .filter_map(|op| {
-                        if let Operand::Register { id } = op {
-                            if id.is_virtual() {
-                                Some(*id)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                (args_set, arg_op_set)
-            }
-            crate::ir::Instruction::CallIndirect { args, arg_operands, .. } => {
-                let args_set: HashSet<Register> = args.iter().copied().collect();
-                let arg_op_set: HashSet<Register> = arg_operands.iter()
-                    .filter_map(|op| {
-                        if let Operand::Register { id } = op {
-                            if id.is_virtual() {
-                                Some(*id)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                (args_set, arg_op_set)
-            }
-            _ => (HashSet::new(), HashSet::new()),
-        };
-        let mut spilled_operands = HashSet::new();
-        for &reg in used_registers.iter().chain(def_register.iter()) {
             if args_registers.contains(&reg) {
-                continue; // args 是目标寄存器，不需要从溢出槽加载
-            }
-            // 🔧 新增：跳过 arg_operands 中的溢出寄存器
-            // 这些寄存器由 InstructionLoweringPass 直接从 spill slot 处理，
-            // 不需要在这里分配临时寄存器
-            if arg_operand_registers.contains(&reg) {
                 if let Some(AllocationTarget::Spill(_)) = allocation_map.get(&reg) {
-                    continue; // 溢出的 arg_operand 寄存器由 InstructionLoweringPass 处理
-                }
-            }
-            if let Some(AllocationTarget::Spill(_)) = allocation_map.get(&reg) {
-                spilled_operands.insert(reg);
-            }
-        }
-
-        // 1.5 收集当前指令中非溢出输入操作数占用的物理寄存器
-        // 🔧 修复：排除 arg_operand_registers 中已溢出的寄存器，
-        // 因为它们不会被加载到临时物理寄存器
-        let mut unavailable_registers = HashSet::new();
-        for &reg in used_registers.iter() {
-            // 跳过溢出的 arg_operand 寄存器，它们不占用物理寄存器
-            if arg_operand_registers.contains(&reg) {
-                if let Some(AllocationTarget::Spill(_)) = allocation_map.get(&reg) {
-                    continue;
-                }
-            }
-            if let Some(AllocationTarget::Register(phys_reg)) = allocation_map.get(&reg) {
-                unavailable_registers.insert(*phys_reg);
-            } else if let Register::Physical(phys_reg) = reg {
-                unavailable_registers.insert(phys_reg);
-            }
-        }
-
-        // 2. 为当前指令的所有溢出操作数分配互不冲突的临时寄存器
-        let temp_assignments =
-            self.allocate_temp_registers_for_inst(&spilled_operands, &unavailable_registers);
-
-        // 3. 处理输入操作数（Used）
-        // 跳过 Call/CallIndirect 的 args 寄存器和溢出的 arg_operand 寄存器
-        for &used_reg in used_registers.iter() {
-            // args 是目标寄存器，不需要从溢出槽加载
-            if args_registers.contains(&used_reg) {
-                // 为溢出的 args 分配一个占位物理寄存器
-                // InstructionLoweringPass 不使用 args，所以任何寄存器都可以
-                if let Some(AllocationTarget::Spill(_slot_id)) = allocation_map.get(&used_reg) {
-                    current_replacements.push((used_reg, Register::Physical(0)));
+                    current_replacements.push((reg, Register::Physical(0)));
                 }
                 continue;
             }
-            // 🔧 新增：跳过溢出的 arg_operand 寄存器
-            // 它们由 InstructionLoweringPass 直接从 spill slot 加载
-            if arg_operand_registers.contains(&used_reg) {
-                if let Some(AllocationTarget::Spill(_slot_id)) = allocation_map.get(&used_reg) {
-                    // 不做替换，保持虚拟状态，InstructionLoweringPass 会处理
+            if arg_operand_registers.contains(&reg) {
+                if let Some(AllocationTarget::Spill(_)) = allocation_map.get(&reg) {
+                    // 保留虚拟寄存器给 InstructionLoweringPass 从 spill_slot_offsets 加载
                     continue;
                 }
             }
+            match allocation_map.get(&reg) {
+                Some(AllocationTarget::Spill(_)) => {
+                    spilled_uses.push(reg);
+                }
+                Some(AllocationTarget::Register(phys)) => {
+                    unavailable_registers.insert(*phys);
+                }
+                None => {
+                    if let Register::Physical(phys) = reg {
+                        unavailable_registers.insert(phys);
+                    }
+                }
+            }
+        }
+
+        // 2. 收集溢出的输出操作数（支持 LoadPair 双定义）与非溢出输出占用的物理寄存器
+        let mut def_physical_regs: HashSet<PhysicalRegister> = HashSet::new();
+        let mut seen_def: HashSet<Register> = HashSet::new();
+        for &reg in &def_registers {
+            if !seen_def.insert(reg) {
+                continue;
+            }
+            match allocation_map.get(&reg) {
+                Some(AllocationTarget::Spill(_)) => {
+                    spilled_defs.push(reg);
+                }
+                Some(AllocationTarget::Register(phys)) => {
+                    def_physical_regs.insert(*phys);
+                }
+                None => {
+                    if let Register::Physical(phys) = reg {
+                        def_physical_regs.insert(phys);
+                    }
+                }
+            }
+        }
+
+        if spilled_uses.is_empty() && spilled_defs.is_empty() {
+            if !current_replacements.is_empty() {
+                pending_replacements.push((instruction_index, current_replacements));
+            }
+            return;
+        }
+
+        spilled_uses.sort_unstable_by_key(|r| r.id());
+        spilled_defs.sort_unstable_by_key(|r| r.id());
+
+        // 3. 安全分配互不冲突的临时物理寄存器（绝不覆写任何非溢出输入，允许溢出 dst 复用溢出 input 的临时寄存器）
+        let temp_assignments = self.allocate_temp_registers_for_inst(
+            &spilled_uses,
+            &spilled_defs,
+            &unavailable_registers,
+            &def_physical_regs,
+            sweep,
+        );
+
+        let mut spill_loads: Vec<(Register, usize, PhysicalRegister)> = Vec::new();
+        let mut def_spills: Vec<(Register, usize, PhysicalRegister)> = Vec::new();
+        let mut temp_registers_to_save: Vec<PhysicalRegister> = Vec::new();
+
+        // 4. 安排输入重载
+        for &used_reg in &spilled_uses {
             if let Some(AllocationTarget::Spill(slot_id)) = allocation_map.get(&used_reg) {
-                if live_registers.contains(&used_reg) {
-                    let temp_physical_reg = *temp_assignments.get(&used_reg).unwrap();
-                    spill_loads.push((used_reg, *slot_id, temp_physical_reg));
+                let temp_phys = *temp_assignments.get(&used_reg).unwrap();
+                self.used_scratch_regs.insert(temp_phys);
+                spill_loads.push((used_reg, *slot_id, temp_phys));
+                current_replacements.push((used_reg, Register::Physical(temp_phys)));
 
-                    // 记录替换：虚拟寄存器 -> 临时物理寄存器
-                    current_replacements.push((used_reg, Register::Physical(temp_physical_reg)));
-
-                    // 检查临时寄存器是否冲突
-                    let temp_conflicts_now = self.is_temp_register_live_at(
-                        temp_physical_reg,
-                        allocation_map,
-                        liveness_map,
-                        instruction_index,
-                    );
-                    if temp_conflicts_now && def_physical_reg != Some(temp_physical_reg) {
-                        if !temp_registers_to_save.contains(&temp_physical_reg) {
-                            temp_registers_to_save.push(temp_physical_reg);
-                        }
-                    }
+                if sweep.is_phys_live(temp_phys)
+                    && !def_physical_regs.contains(&temp_phys)
+                    && !temp_registers_to_save.contains(&temp_phys)
+                {
+                    temp_registers_to_save.push(temp_phys);
                 }
             }
         }
 
-        // 4. 处理输出操作数（Def）
-        let mut def_spill_info = None;
-        if let Some(def_reg) = def_register {
+        // 5. 安排输出写回（同时支持 def == use 同一寄存器的自增类指令与 LoadPair 双输出）
+        for &def_reg in &spilled_defs {
             if let Some(AllocationTarget::Spill(slot_id)) = allocation_map.get(&def_reg) {
-                if live_registers.contains(&def_reg) {
-                    let temp_physical_reg = *temp_assignments.get(&def_reg).unwrap();
+                let temp_phys = *temp_assignments.get(&def_reg).unwrap();
+                self.used_scratch_regs.insert(temp_phys);
+                if !current_replacements.iter().any(|(r, _)| *r == def_reg) {
+                    current_replacements.push((def_reg, Register::Physical(temp_phys)));
+                }
 
-                    // 记录替换
-                    current_replacements.push((def_reg, Register::Physical(temp_physical_reg)));
+                if sweep.is_phys_live(temp_phys) && !temp_registers_to_save.contains(&temp_phys) {
+                    temp_registers_to_save.push(temp_phys);
+                }
 
-                    let temp_conflicts_now = self.is_temp_register_live_at(
-                        temp_physical_reg,
-                        allocation_map,
-                        liveness_map,
-                        instruction_index,
-                    );
-                    if temp_conflicts_now {
-                        if !temp_registers_to_save.contains(&temp_physical_reg) {
-                            temp_registers_to_save.push(temp_physical_reg);
-                        }
-                    }
-
-                    let will_be_used_later =
-                        self.check_if_used_later(def_reg, instruction_index, liveness_map);
-                    if will_be_used_later {
-                        def_spill_info = Some((def_reg, *slot_id, temp_physical_reg));
+                if sweep.is_used_after(def_reg, instruction_index) || !sweep.is_vreg_live(def_reg) {
+                    // 若后续会被使用则必须写回溢出槽
+                    if sweep.is_used_after(def_reg, instruction_index) {
+                        def_spills.push((def_reg, *slot_id, temp_phys));
                     }
                 }
             }
         }
 
-        // 记录当前指令的替换操作
         if !current_replacements.is_empty() {
-            pending_replacements.insert(instruction_index, current_replacements);
+            pending_replacements.push((instruction_index, current_replacements));
         }
 
-        // 🔧 第一步：保存会被覆盖的临时寄存器到固定帧的scratch槽
+        // 6. 指令前：保存活跃临时寄存器 -> 从溢出槽加载输入
         for &temp_reg in &temp_registers_to_save {
-            info!("  💾 保存临时寄存器 r{} 到固定帧", temp_reg);
-            let scratch_addr = self.ensure_scratch_slot_addr(transformer, temp_reg);
-            let save_temp = Instruction::Store64 {
-                addr: scratch_addr,
-                offset: 0,
-                src: Operand::Register {
-                    id: Register::Physical(temp_reg),
+            let scratch_addr =
+                self.ensure_scratch_slot_addr(function, transformer, temp_reg, alloc_insert_pos);
+            transformer.insert(
+                instruction_index,
+                Instruction::Store64 {
+                    addr: scratch_addr,
+                    offset: 0,
+                    src: Operand::Register {
+                        id: Register::Physical(temp_reg),
+                    },
+                    span: Span::dummy(),
                 },
-                span: Span::dummy(),
-            };
-            transformer.insert(instruction_index, save_temp);
-        }
-
-        // 🔧 第二步：加载溢出寄存器到临时寄存器（使用固定帧的spill槽）
-        for (used_reg, slot_id, temp_physical_reg) in &spill_loads {
-            info!(
-                "  📥 加载溢出寄存器 {:?} 从槽 {} 到临时寄存器 r{}",
-                used_reg, slot_id, temp_physical_reg
             );
-            let spill_addr = self.ensure_spill_slot_addr(transformer, *slot_id);
-            let load_instruction = Instruction::Load64 {
-                dst: Register::Physical(*temp_physical_reg),
-                addr: spill_addr,
-                offset: 0,
-                span: Span::dummy(),
-            };
-            transformer.insert(instruction_index, load_instruction);
         }
 
-        // 🔧 第三步：处理定义寄存器的存储（逻辑移到后面）
-
-        // 🔧 第四步：在指令后插入存储和恢复指令
-        let after_offset = 1; // 从指令后一位开始
-
-        // 存储定义寄存器（使用固定帧的spill槽）
-        if let Some((def_reg, slot_id, temp_physical_reg)) = def_spill_info {
-            info!("  📤 存储溢出寄存器 {:?} 到槽 {}", def_reg, slot_id);
-            let spill_addr = self.ensure_spill_slot_addr(transformer, slot_id);
-            let store_instruction = Instruction::Store64 {
-                addr: spill_addr,
-                offset: 0,
-                src: Operand::Register {
-                    id: Register::Physical(temp_physical_reg),
+        for (_used_reg, slot_id, temp_phys) in &spill_loads {
+            let spill_addr =
+                self.ensure_spill_slot_addr(function, transformer, *slot_id, alloc_insert_pos);
+            transformer.insert(
+                instruction_index,
+                Instruction::Load64 {
+                    dst: Register::Physical(*temp_phys),
+                    addr: spill_addr,
+                    offset: 0,
+                    span: Span::dummy(),
                 },
-                span: Span::dummy(),
-            };
-            transformer.insert(instruction_index + after_offset, store_instruction);
+            );
         }
 
-        // 🔧 第五步：恢复之前保存的临时寄存器（LIFO顺序，从固定帧scratch槽恢复）
+        // 7. 指令后：写回溢出输出 -> 按 LIFO 逆序恢复临时寄存器
+        let after_idx = instruction_index + 1;
+        for (_def_reg, slot_id, temp_phys) in &def_spills {
+            let spill_addr =
+                self.ensure_spill_slot_addr(function, transformer, *slot_id, alloc_insert_pos);
+            transformer.insert(
+                after_idx,
+                Instruction::Store64 {
+                    addr: spill_addr,
+                    offset: 0,
+                    src: Operand::Register {
+                        id: Register::Physical(*temp_phys),
+                    },
+                    span: Span::dummy(),
+                },
+            );
+        }
+
         for &temp_reg in temp_registers_to_save.iter().rev() {
-            info!("  🔄 恢复临时寄存器 r{} 从固定帧", temp_reg);
-            let scratch_addr = self.ensure_scratch_slot_addr(transformer, temp_reg);
-            let restore_temp = Instruction::Load64 {
-                dst: Register::Physical(temp_reg),
-                addr: scratch_addr,
-                offset: 0,
-                span: Span::dummy(),
-            };
-            transformer.insert(instruction_index + after_offset, restore_temp);
+            let scratch_addr =
+                self.ensure_scratch_slot_addr(function, transformer, temp_reg, alloc_insert_pos);
+            transformer.insert(
+                after_idx,
+                Instruction::Load64 {
+                    dst: Register::Physical(temp_reg),
+                    addr: scratch_addr,
+                    offset: 0,
+                    span: Span::dummy(),
+                },
+            );
         }
     }
 
-    /// 🔧 新方法：为当前指令的溢出操作数分配互不冲突的临时寄存器
+    /// 为当前指令的溢出输入与输出安全分配互不冲突的临时物理寄存器
+    ///
+    /// 策略：
+    /// 1. 候选池来自全部 `calling_convention.get_allocatable_registers()` 减去 `unavailable_registers`
+    ///    （绝不回退到正在被非溢出输入占用的物理寄存器，彻底杜绝静默覆盖输入）。
+    /// 2. 优先挑选当前指令位置不活跃（dead）的寄存器，避免多余的 scratch 保存/恢复。
+    /// 3. 先为每个 `spilled_use` 分配互异的临时寄存器；再为尚未分配的 `spilled_def` 分配：
+    ///    优先取未使用的空闲临时寄存器，若压力极高（例如 8 操作数全部溢出的 `Syscall6`）
+    ///    则安全复用某个 `spilled_use` 的临时寄存器（指令执行先读输入再写输出）。
     fn allocate_temp_registers_for_inst(
         &self,
-        spilled_operands: &HashSet<Register>,
+        spilled_uses: &[Register],
+        spilled_defs: &[Register],
         unavailable_registers: &HashSet<PhysicalRegister>,
+        def_physical_regs: &HashSet<PhysicalRegister>,
+        sweep: &SweepLineLiveness,
     ) -> HashMap<Register, PhysicalRegister> {
-        let mut assignments = HashMap::new();
-        let scratch_regs = &self.calling_convention.temp_registers;
+        let mut assignments: HashMap<Register, PhysicalRegister> = HashMap::new();
 
-        if scratch_regs.is_empty() {
-            // 极端情况：没有任何临时寄存器可用
-            // 不能静默分配到寄存器0，多个操作数共享同一寄存器会导致数据损坏
-            assert!(
-                spilled_operands.is_empty(),
-                "当前架构没有临时寄存器，但指令有 {} 个溢出操作数需要加载到临时寄存器",
-                spilled_operands.len()
-            );
-            return assignments;
-        }
-
-        // 过滤掉不可用的寄存器
-        let available_scratch_regs: Vec<PhysicalRegister> = scratch_regs
-            .iter()
+        // 从全量可分配寄存器构建候选池，排除所有非溢出输入占用的物理寄存器
+        let mut candidates: Vec<PhysicalRegister> = self
+            .calling_convention
+            .get_allocatable_registers()
+            .into_iter()
             .filter(|r| !unavailable_registers.contains(r))
-            .copied()
             .collect();
 
-        // 如果没有可用的临时寄存器，回退到使用所有临时寄存器（可能会导致错误，但总比panic好）
-        // 这种情况应该非常罕见，意味着指令使用了所有临时寄存器作为非溢出输入
-        let use_regs = if available_scratch_regs.is_empty() {
-            scratch_regs
-        } else {
-            &available_scratch_regs
-        };
+        // 优先使用 dead 寄存器（无需保存/恢复），其次使用 live 寄存器
+        candidates.sort_by_key(|&r| (sweep.is_phys_live(r), def_physical_regs.contains(&r), r));
 
-        // 排序溢出操作数以确保确定性
-        let mut sorted_operands: Vec<Register> = spilled_operands.iter().copied().collect();
-        sorted_operands.sort_by_key(|r| r.id());
-
-        // 安全检查：溢出操作数数量不能超过可用临时寄存器数量
-        // 如果超出，模运算会导致不同操作数分配到同一临时寄存器，
-        // 在指令执行前加载时后者覆盖前者，造成静默数据损坏。
-        // 当前的指令重写机制要求所有溢出操作数的值同时在寄存器中存活，
-        // 因此无法通过栈中转来解决——此处选择 fail-fast 以暴露问题。
         assert!(
-            sorted_operands.len() <= use_regs.len(),
-            "溢出操作数数量（{}）超过可用临时寄存器数量（{}），\
-             无法为每个溢出操作数分配独立的临时寄存器。\
-             请检查寄存器分配器的压力是否过大，或增加临时寄存器池。",
-            sorted_operands.len(),
-            use_regs.len()
+            spilled_uses.len() <= candidates.len(),
+            "溢出输入操作数数量（{}）超过可用安全临时寄存器数量（{}），无法无冲突加载",
+            spilled_uses.len(),
+            candidates.len()
         );
 
-        // 轮询分配（通过上面的断言保证不会发生模运算重叠）
-        for (i, &reg) in sorted_operands.iter().enumerate() {
-            let temp_reg = use_regs[i];
-            assignments.insert(reg, temp_reg);
+        let mut used_for_inputs: Vec<PhysicalRegister> = Vec::with_capacity(spilled_uses.len());
+        for (i, &reg) in spilled_uses.iter().enumerate() {
+            let phys = candidates[i];
+            assignments.insert(reg, phys);
+            used_for_inputs.push(phys);
+        }
+
+        // 为输出寄存器分配：先跳过已被 spilled_uses 覆盖的（同一寄存器同时是 use 和 def 时直接复用）
+        let mut used_for_defs: HashSet<PhysicalRegister> = HashSet::new();
+        for &reg in spilled_defs {
+            if let Some(&existing) = assignments.get(&reg) {
+                used_for_defs.insert(existing);
+            }
+        }
+
+        let mut next_fresh = spilled_uses.len();
+        let mut reuse_cursor = 0usize;
+        for &reg in spilled_defs {
+            if assignments.contains_key(&reg) {
+                continue;
+            }
+            // 1) 优先找尚未被输入和输出使用的候选寄存器
+            let mut chosen = None;
+            while next_fresh < candidates.len() {
+                let phys = candidates[next_fresh];
+                next_fresh += 1;
+                if !used_for_defs.contains(&phys) && !def_physical_regs.contains(&phys) {
+                    chosen = Some(phys);
+                    break;
+                }
+            }
+            // 2) 若候选耗尽，复用某个 spilled_use 的临时寄存器（指令先读输入后写输出）
+            if chosen.is_none() {
+                while reuse_cursor < used_for_inputs.len() {
+                    let phys = used_for_inputs[reuse_cursor];
+                    reuse_cursor += 1;
+                    if !used_for_defs.contains(&phys) && !def_physical_regs.contains(&phys) {
+                        chosen = Some(phys);
+                        break;
+                    }
+                }
+            }
+            // 3) 极端兜底：允许非重叠的任意可分配寄存器（会经由 temp_registers_to_save 自动保存/恢复）
+            if chosen.is_none() {
+                chosen = self
+                    .calling_convention
+                    .get_allocatable_registers()
+                    .into_iter()
+                    .find(|r| !used_for_defs.contains(r) && !def_physical_regs.contains(r));
+            }
+            let phys = chosen.expect("无可用物理寄存器承载溢出输出操作数");
+            used_for_defs.insert(phys);
+            assignments.insert(reg, phys);
         }
 
         assignments
     }
 
-    /// 🔧 新方法：判断给定临时物理寄存器在当前指令位置是否与活跃虚拟寄存器冲突
-    fn is_temp_register_live_at(
-        &self,
-        temp_reg: PhysicalRegister,
-        allocation_map: &HashMap<Register, AllocationTarget>,
-        liveness_map: &HashMap<usize, HashSet<Register>>,
-        instruction_index: usize,
-    ) -> bool {
-        let live_now = liveness_map
-            .get(&instruction_index)
-            .cloned()
-            .unwrap_or_default();
-
-        // 查找映射到该物理寄存器的所有虚拟寄存器中，是否有当前活跃的
-        allocation_map.iter().any(|(vreg, target)| match target {
-            AllocationTarget::Register(phys) if *phys == temp_reg => live_now.contains(vreg),
-            _ => false,
-        })
-    }
-
-    /// 🔧 新方法：为溢出槽分配确定性的临时寄存器
-    #[allow(dead_code)]
-    fn get_temp_register_for_spill(&self, slot_id: usize) -> u8 {
-        // 使用调用约定中声明的安全临时寄存器列表，并保持确定性映射
-        let scratch_regs = &self.calling_convention.temp_registers;
-        if scratch_regs.is_empty() {
-            // 理论上不应发生，但在极端配置下回退到 r0
-            return 0;
-        }
-        // slot_id 通常从 1 开始，减 1 后取模
-        let idx = (slot_id.saturating_sub(1)) % scratch_regs.len();
-        scratch_regs[idx]
-    }
-
-    /// 🔧 新方法：检查寄存器是否在后续指令中被使用
-    fn check_if_used_later(
-        &self,
-        register: Register,
-        current_index: usize,
-        liveness_map: &HashMap<usize, HashSet<Register>>,
-    ) -> bool {
-        // 检查从当前指令之后的位置是否还有活跃的使用
-        for (index, live_registers) in liveness_map {
-            if *index > current_index && live_registers.contains(&register) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// 为某个spill槽确保存在一个固定帧的alloc地址寄存器，并返回该寄存器
+    /// 为 spill 槽分配无碰撞的新虚拟地址寄存器，并登记到 `function.stack_slots`（彻底消除 `1_000_000` 魔数）
     fn ensure_spill_slot_addr(
         &mut self,
+        function: &mut LirFunction,
         transformer: &mut IndexInstructionTransformer,
         slot_id: usize,
+        insert_pos: usize,
     ) -> Register {
-        if let Some(reg) = self.spill_slot_addr_map.get(&slot_id) {
-            return *reg;
+        if let Some(&reg) = self.spill_slot_addr_map.get(&slot_id) {
+            return reg;
         }
-        // 新建一个地址寄存器，通过Alloc(Stack)获得
-        let addr_reg = Register::Virtual(1_000_000usize + slot_id); // 生成稳定ID，避免重复
-        let alloc_inst = Instruction::Alloc {
-            dst: addr_reg,
-            size: 8,
-            alignment: 8,
-            allocation_type: crate::AllocationType::Stack,
-            span: Span::dummy(),
-        };
-        // 将alloc插到函数开始处（在当前指令之前也可行，但为了整洁放到起始位置）
-        transformer.insert(0, alloc_inst);
-        // 记录映射，避免重复插入
+        let addr_reg = function.new_register();
+        function
+            .stack_slots
+            .register(addr_reg, StackSlotKind::Spill(slot_id), 8, 8);
+        transformer.insert(
+            insert_pos,
+            Instruction::Alloc {
+                dst: addr_reg,
+                size: 8,
+                alignment: 8,
+                allocation_type: AllocationType::Stack,
+                span: Span::dummy(),
+            },
+        );
         self.spill_slot_addr_map.insert(slot_id, addr_reg);
         addr_reg
     }
 
-    /// 为某个临时物理寄存器确保存在一个固定帧的scratch槽地址寄存器，并返回该寄存器
+    /// 为临时物理寄存器分配无碰撞的 scratch 槽地址寄存器，并登记到 `function.stack_slots`（彻底消除 `2_000_000` 魔数）
     fn ensure_scratch_slot_addr(
         &mut self,
+        function: &mut LirFunction,
         transformer: &mut IndexInstructionTransformer,
         temp_reg: PhysicalRegister,
+        insert_pos: usize,
     ) -> Register {
-        let key = temp_reg as usize;
-        if let Some(reg) = self.scratch_slot_addr_map.get(&key) {
-            return *reg;
+        if let Some(&reg) = self.scratch_slot_addr_map.get(&temp_reg) {
+            return reg;
         }
-        let addr_reg = Register::Virtual(2_000_000usize + key);
-        let alloc_inst = Instruction::Alloc {
-            dst: addr_reg,
-            size: 8,
-            alignment: 8,
-            allocation_type: crate::AllocationType::Stack,
-            span: Span::dummy(),
-        };
-        transformer.insert(0, alloc_inst);
-        self.scratch_slot_addr_map.insert(key, addr_reg);
+        let addr_reg = function.new_register();
+        function
+            .stack_slots
+            .register(addr_reg, StackSlotKind::Scratch(temp_reg), 8, 8);
+        transformer.insert(
+            insert_pos,
+            Instruction::Alloc {
+                dst: addr_reg,
+                size: 8,
+                alignment: 8,
+                allocation_type: AllocationType::Stack,
+                span: Span::dummy(),
+            },
+        );
+        self.scratch_slot_addr_map.insert(temp_reg, addr_reg);
         addr_reg
     }
 
-    /// 分析实际使用的 callee-saved 寄存器
-    ///
-    /// 这个方法在寄存器分配完成后调用，分析哪些虚拟寄存器被分配到了
-    /// AArch64 的 callee-saved 物理寄存器（X19-X30）
+    /// 汇总函数实际使用的所有物理寄存器（包含分配结果 + 溢出临时 scratch 寄存器 + 指令内显式定义的物理寄存器）
     fn analyze_register_usage(
         &self,
         function: &LirFunction,
         allocation_map: &HashMap<Register, AllocationTarget>,
     ) -> Vec<PhysicalRegister> {
-        let mut used = HashSet::new();
+        let mut used: HashSet<PhysicalRegister> = HashSet::new();
 
-        // 遍历所有虚拟寄存器的分配结果
-        for (virtual_reg, target) in allocation_map {
+        for target in allocation_map.values() {
             if let AllocationTarget::Register(phys_reg) = target {
                 used.insert(*phys_reg);
             }
         }
 
-        // 排序并返回（便于生成优化的保存/恢复代码）
-        let mut result: Vec<_> = used.into_iter().collect();
-        result.sort_unstable(); // 确定性输出
+        // 计入溢出重写期间动用的所有临时物理寄存器（防止 callee-saved 寄存器未保存即被覆写）
+        for &scratch in &self.used_scratch_regs {
+            used.insert(scratch);
+        }
 
+        // 计入指令中已存在的显式物理寄存器定义
+        for instr in &function.instructions {
+            for def in instruction_info::defined_registers(instr) {
+                if let Register::Physical(p) = def {
+                    used.insert(p);
+                }
+            }
+        }
+
+        let mut result: Vec<_> = used.into_iter().collect();
+        result.sort_unstable();
         result
     }
 
-    /// 🔧 新增：从 allocation_map 构建 RegisterAllocationResult
-    ///
-    /// 这个方法将内部的 AllocationTarget 映射转换为标准的 RegisterAllocationResult，
-    /// 以便可以被其他 Pass（如 InstructionLoweringPass）使用。
+    /// 从 allocation_map 构建 `RegisterAllocationResult`
     fn build_allocation_result(
         &self,
         allocation_map: &HashMap<Register, AllocationTarget>,
         virtual_registers: &[Register],
+        register_types_in: &HashMap<Register, RegisterType>,
     ) -> RegisterAllocationResult {
         let mut register_mapping = HashMap::new();
         let mut spilled_registers = HashMap::new();
         let mut register_types = HashMap::new();
         let mut full_allocation_map = HashMap::new();
 
-        // 遍历所有虚拟寄存器，构建映射和溢出信息
-        for reg in virtual_registers {
-            if let Some(target) = allocation_map.get(reg) {
+        for &reg in virtual_registers {
+            let rty = register_types_in
+                .get(&reg)
+                .copied()
+                .unwrap_or(RegisterType::Data);
+            if let Some(&target) = allocation_map.get(&reg) {
                 match target {
                     AllocationTarget::Register(phys_reg) => {
-                        register_mapping.insert(*reg, *phys_reg);
-                        // 默认都是 Data 类型（简化处理，未来可以更精确）
-                        register_types.insert(*reg, RegisterType::Data);
-                        full_allocation_map.insert(*reg, AllocationTargetInfo::Register(*phys_reg));
+                        register_mapping.insert(reg, phys_reg);
+                        register_types.insert(reg, rty);
+                        full_allocation_map.insert(reg, AllocationTargetInfo::Register(phys_reg));
                     }
                     AllocationTarget::Spill(slot_id) => {
-                        spilled_registers.insert(*reg, SpillSlot { slot_id: *slot_id });
-                        register_types.insert(*reg, RegisterType::Data);
-                        full_allocation_map.insert(*reg, AllocationTargetInfo::Spill(*slot_id));
+                        spilled_registers.insert(reg, SpillSlot { slot_id });
+                        register_types.insert(reg, rty);
+                        full_allocation_map.insert(reg, AllocationTargetInfo::Spill(slot_id));
                     }
                 }
             }
         }
 
-        // 构建统计信息
         let stats = AllocationStats {
             total_virtual_registers: virtual_registers.len(),
             allocated_physical_registers: register_mapping.len(),
             spilled_registers: spilled_registers.len(),
-            register_pressure: register_mapping.len(), // 简化计算
+            register_pressure: register_mapping.len(),
         };
 
         RegisterAllocationResult {
@@ -1472,10 +1364,10 @@ mod simple_stack_tests;
 
 /// 线性扫描寄存器分配 Pass
 ///
-/// 使用 LinearScanAllocator 进行寄存器分配，
-/// 复用内部 helper 的重写逻辑完成最终分配。
+/// 真正调用 `LinearScanAllocator::allocate_with_options` 执行基于 CFG 数据流 `live_ranges`、
+/// 循环深度加权溢出成本与简单复制合并的线性扫描分配，再交由统一的 O(N) 扫描线溢出重写器落盘。
 pub struct LinearScanRegisterAllocation {
-    /// 内部辅助结构，提供 apply_allocation_with_spilling 等重写逻辑
+    /// 内部重写与栈槽管理辅助结构
     helper: SimpleStackRegisterAllocation,
     /// 目标架构的调用约定
     calling_convention: CallingConvention,
@@ -1495,16 +1387,7 @@ impl LinearScanRegisterAllocation {
         }
     }
 
-    /// 预处理：将 Call/CallIndirect 的 arg_operands 提取为独立的 Move 指令
-    ///
-    /// 问题：Call/CallIndirect 指令同时包含 args（目标寄存器）和 arg_operands（源操作数），
-    /// get_used_registers 返回两套寄存器，导致寄存器压力翻倍，溢出时超出临时寄存器上限。
-    ///
-    /// 解决：在寄存器分配前，将每个 arg_operand 提取为独立的 Move 指令：
-    ///   Move { dst: args[i], src: arg_operands[i] }
-    /// 然后清空 arg_operands，减少 Call/CallIndirect 的操作数数量。
-
-    /// 执行寄存器分配（使用线性扫描算法）
+    /// 执行线性扫描寄存器分配
     fn run_linear_scan(
         &mut self,
         function: &mut LirFunction,
@@ -1512,81 +1395,99 @@ impl LinearScanRegisterAllocation {
     ) -> PassResult {
         info!("🎯 开始线性扫描寄存器分配：{}", function.name);
 
-        // 重置 helper 状态
-        self.helper.spill_counter = 0;
-        self.helper.spill_slot_addr_map.clear();
-        self.helper.scratch_slot_addr_map.clear();
-        self.helper.stack_address_registers.clear();
+        self.helper.reset_state();
 
-        // 第一步：进行生命周期分析
-        let lifetime_analyzer =
-            lifetime_analysis::LifetimeAnalyzer::new(self.calling_convention.clone());
-        let (lifetimes, register_types) = lifetime_analyzer.analyze_simple(function);
+        // 第零步：x86_64 专用 Div/Mod RDX 预处理（必须在 CFG/Liveness/Lifetime 计算前执行）
+        let rdx_moved_param = self.helper.pre_move_x86_rdx_param_if_needed(function);
+
+        // 第一步：基于 CFG + DefUse + 密集位图 Liveness 计算精确分段生命周期
+        let (mut lifetimes, register_types) = self.helper.compute_dataflow_lifetimes(function);
+
+        if let Some(moved) = rdx_moved_param {
+            for lt in &mut lifetimes {
+                if lt.register == moved {
+                    lt.is_function_parameter = false;
+                    lt.parameter_index = None;
+                    lt.register_type = RegisterType::Data;
+                }
+            }
+        }
 
         // 记录所有栈地址寄存器，供后续重写阶段使用
         self.helper.stack_address_registers = register_types
             .iter()
-            .filter_map(|(reg, ty)| {
-                if *ty == RegisterType::StackAddress {
-                    Some(*reg)
+            .filter_map(|(&reg, &ty)| {
+                if ty == RegisterType::StackAddress {
+                    Some(reg)
                 } else {
                     None
                 }
             })
             .collect();
 
-        // 使用 SimpleStack 的分配逻辑构建 allocation_map
-        // 它正确处理函数参数预分配和冲突避免
-        let virtual_registers: Vec<Register> = function
-            .instructions
-            .iter()
-            .flat_map(|inst| {
-                let mut regs = Vec::new();
-                if let Some(def) = inst.get_def_register() {
-                    regs.push(def);
-                }
-                regs.extend(inst.get_used_registers());
-                regs
-            })
-            .filter(|reg| !reg.is_physical())
-            .collect();
+        // 第二步：构建 ABI 约束、循环深度加权成本、Move 合并提示与 x86 RDX 禁令
+        let options = self.helper.build_linear_scan_options(
+            function,
+            &lifetimes,
+            &register_types,
+            rdx_moved_param,
+            true,
+        );
 
-        let virtual_registers_set: HashSet<Register> = virtual_registers.iter().copied().collect();
+        // 第三步：真正调用 LinearScanAllocator 执行 O(V log V) 线性扫描分配
+        let mut allocator = LinearScanAllocator::new(self.calling_convention.clone());
+        let mut ra_result =
+            allocator.allocate_with_options(lifetimes.clone(), register_types.clone(), options);
 
-        let mut allocation_map =
-            self.helper.build_calling_convention_allocation_map(function, &virtual_registers);
-
-        // 为溢出的寄存器分配唯一的槽ID (按确定性顺序)
-        let mut next_spill_slot = 1;
-        for reg in &virtual_registers {
-            if let Some(target) = allocation_map.get_mut(reg) {
-                if let AllocationTarget::Spill(slot) = target {
-                    if *slot == 0 {
-                        *slot = next_spill_slot;
-                        next_spill_slot += 1;
-                    }
-                }
+        // 将分配结果转换为内部 allocation_map
+        let mut allocation_map: HashMap<Register, AllocationTarget> =
+            HashMap::with_capacity(ra_result.allocation_map.len());
+        for (&reg, &phys) in &ra_result.register_mapping {
+            if reg.is_virtual() {
+                allocation_map.insert(reg, AllocationTarget::Register(phys));
+            }
+        }
+        for (&reg, slot) in &ra_result.spilled_registers {
+            if reg.is_virtual() {
+                allocation_map.insert(reg, AllocationTarget::Spill(slot.slot_id));
             }
         }
 
-        info!("🎯 寄存器分配映射: {:?}", allocation_map);
+        // 调试输出
+        debug!("🎯 LinearScanAllocator 分配完成: {:?}", ra_result.stats);
 
-        // 应用分配并处理溢出
-        let result = self.helper.apply_allocation_with_spilling(function, &allocation_map);
+        // 第四步：应用分配与 O(N) 扫描线溢出重写
+        let result = self
+            .helper
+            .apply_allocation_with_spilling(function, &allocation_map, &lifetimes);
 
-        // 分析实际使用的寄存器并构建分配结果
         match result {
             PassResult::Unchanged | PassResult::Changed => {
-                let used_registers = self.helper.analyze_register_usage(function, &allocation_map);
+                let used_registers = self
+                    .helper
+                    .analyze_register_usage(function, &allocation_map);
                 function.set_used_regs(used_registers);
 
-                let allocation_result =
-                    self.helper.build_allocation_result(&allocation_map, &virtual_registers);
+                // 确保 allocation_map 完整同步到 RegisterAllocationResult 中
+                ra_result.allocation_map.clear();
+                for (&reg, &target) in &allocation_map {
+                    match target {
+                        AllocationTarget::Register(p) => {
+                            ra_result
+                                .allocation_map
+                                .insert(reg, AllocationTargetInfo::Register(p));
+                        }
+                        AllocationTarget::Spill(slot_id) => {
+                            ra_result
+                                .allocation_map
+                                .insert(reg, AllocationTargetInfo::Spill(slot_id));
+                        }
+                    }
+                }
                 analyses.store_result(
                     "register-allocation".to_string(),
-                    Box::new(allocation_result),
+                    Box::new(ra_result),
                 );
-
                 result
             }
             PassResult::Failed(_) => result,
@@ -1600,7 +1501,7 @@ impl FunctionPass for LinearScanRegisterAllocation {
     }
 
     fn description(&self) -> &str {
-        "线性扫描寄存器分配 - 高效的线性扫描算法"
+        "线性扫描寄存器分配 - 基于 CFG 数据流 live_ranges、循环深度权重与复制合并的 O(V log V) 分配器"
     }
 
     fn run_on_function(
@@ -1610,11 +1511,9 @@ impl FunctionPass for LinearScanRegisterAllocation {
     ) -> PassResult {
         info!("🎯 开始线性扫描寄存器分配：{}", function.name);
 
-        // 从 analyses 获取目标架构的调用约定
         self.calling_convention = analyses.get_calling_convention();
         self.helper.calling_convention = self.calling_convention.clone();
 
-        // 直接使用线性扫描分配器
         self.run_linear_scan(function, analyses)
     }
 
@@ -1623,8 +1522,7 @@ impl FunctionPass for LinearScanRegisterAllocation {
     }
 
     fn invalidated_analyses(&self) -> Vec<&'static str> {
-        // 🔧 性能优化：寄存器分配不改变 CFG 结构，只改变 def-use
-        vec!["def-use"]
+        vec!["def-use", "liveness", "lifetime-analysis"]
     }
 }
 
@@ -1635,6 +1533,5 @@ pub fn run_simple_stack_register_allocation(function: &mut LirFunction) -> PassR
     pass.run_on_function(function, &mut analyses)
 }
 
-/// 测试处理实际的LIR文件"1"
 #[cfg(test)]
 mod file_test;

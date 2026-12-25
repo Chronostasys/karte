@@ -1,0 +1,89 @@
+// One-Shot Algebraic Effects Showcase
+// Demonstrates:
+//   1. `effect` declarations (`Ask`, `Fail`) and explicit effect rows (`with Ask`, `with Fail`)
+//   2. Cross-function `perform` / `resume` reading outer handler locals
+//   3. 0-shot aborting handler (`Fail.raise`) skipping the remaining continuation
+//   4. `return(v)` clause transforming normal completion
+//   5. Nested handlers forwarding unmatched effects to outer handlers
+
+effect Ask {
+    fn get_bias() -> number
+}
+
+effect Fail {
+    fn raise(code: number) -> never
+}
+
+fn inner_add(x: number) -> number with Ask {
+    let local = x + 7;
+    let bias = perform Ask.get_bias();
+    local + bias
+}
+
+fn mid_compute(y: number) -> number with Ask {
+    let doubled = y * 2;
+    doubled + inner_add(y)
+}
+
+fn safe_div(a: number, b: number) -> number with Fail {
+    if b == 0 {
+        perform Fail.raise(404)
+    } else {
+        a / b
+    }
+}
+
+fn combined_work(denom: number) -> number with Ask, Fail {
+    let base = perform Ask.get_bias();
+    let q = safe_div(base, denom);
+    q + 1
+}
+
+fn main() -> number {
+    // 1. Cross-function perform/resume reading outer locals (`offset` + `extra`)
+    let offset = 100;
+    let extra = 20;
+    let cross_res = handle mid_compute(5) {
+        Ask.get_bias() => resume(offset + extra)
+    };
+    // mid_compute(5) = 10 + (5 + 7 + 120) = 142
+
+    // 2. 0-shot aborting handler (skips continuation AND skips `return(v)`)
+    let fallback_base = 1000;
+    let abort_res = handle safe_div(10, 0) {
+        Fail.raise(code) => fallback_base + code,
+        return(v) => v * 10
+    };
+    // abort_res = 1000 + 404 = 1404
+
+    // 3. Normal completion transformed by `return(v)`
+    let ok_res = handle safe_div(20, 4) {
+        Fail.raise(_code) => -1,
+        return(v) => v * 10 + 2
+    };
+    // ok_res = (20 / 4) * 10 + 2 = 52
+
+    // 4. Nested handlers forwarding `Ask` through `Fail`
+    let outer_bias = 60;
+    let nested_res = handle (
+        handle combined_work(3) {
+            Fail.raise(c) => c
+        }
+    ) {
+        Ask.get_bias() => resume(outer_bias)
+    };
+    // combined_work(3) = 60 / 3 + 1 = 21
+
+    print("cross_fn_resume = " + to_string(cross_res) + "\n");
+    print("zero_shot_abort = " + to_string(abort_res) + "\n");
+    print("return_clause   = " + to_string(ok_res) + "\n");
+    print("nested_forward  = " + to_string(nested_res) + "\n");
+
+    if cross_res == 142 && abort_res == 1404 && ok_res == 52 && nested_res == 21 {
+        print("All effect demos passed!\n");
+        0
+    } else {
+        print("Effect demo assertion failed!\n");
+        1
+    }
+}

@@ -28,6 +28,7 @@ pub mod optimization_pipeline;
 pub mod pass;
 pub mod struct_layout;
 pub mod tagged_union;
+pub mod verify;
 
 pub use ir::*;
 pub use lower::*;
@@ -35,6 +36,7 @@ pub use optimization_pipeline::*;
 pub use pass::*;
 pub use struct_layout::*;
 pub use tagged_union::*;
+pub use verify::*;
 
 // 统一错误处理
 pub use karte_common::error::{KarteError, Result};

@@ -17,11 +17,12 @@ pub enum GirOperand {
 }
 
 /// 数据类型 — 决定 GPU 指令的类型后缀
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GirDType {
     I32,
     I64,
     F16,
+    BF16,
     F32,
     F64,
 }
@@ -32,7 +33,7 @@ impl GirDType {
         match self {
             GirDType::I32 => 4,
             GirDType::I64 | GirDType::F64 => 8,
-            GirDType::F16 => 2,
+            GirDType::F16 | GirDType::BF16 => 2,
             GirDType::F32 => 4,
         }
     }
@@ -43,6 +44,7 @@ impl GirDType {
             GirDType::I32 => "s32",
             GirDType::I64 => "s64",
             GirDType::F16 => "f16",
+            GirDType::BF16 => "bf16",
             GirDType::F32 => "f32",
             GirDType::F64 => "f64",
         }
@@ -54,6 +56,7 @@ impl GirDType {
             GirDType::I32 => "i32",
             GirDType::I64 => "i64",
             GirDType::F16 => "f16",
+            GirDType::BF16 => "bf16",
             GirDType::F32 => "f32",
             GirDType::F64 => "f64",
         }
@@ -61,7 +64,7 @@ impl GirDType {
 
     /// 是否为浮点类型
     pub fn is_float(&self) -> bool {
-        matches!(self, GirDType::F16 | GirDType::F32 | GirDType::F64)
+        matches!(self, GirDType::F16 | GirDType::BF16 | GirDType::F32 | GirDType::F64)
     }
 
     /// 是否为 64 位类型
@@ -363,9 +366,491 @@ impl GirProgram {
 impl From<FloatKind> for GirDType {
     fn from(fk: FloatKind) -> Self {
         match fk {
-            FloatKind::F16 | FloatKind::BF16 => GirDType::F16,
+            FloatKind::F16 => GirDType::F16,
+            FloatKind::BF16 => GirDType::BF16,
             FloatKind::F32 => GirDType::F32,
             FloatKind::F64 => GirDType::F64,
+        }
+    }
+}
+
+impl GirInstruction {
+    /// 返回指令定义（写入）的所有寄存器 ID
+    pub fn defined_regs(&self) -> Vec<usize> {
+        match self {
+            GirInstruction::Move { dst, .. }
+            | GirInstruction::Add { dst, .. }
+            | GirInstruction::Sub { dst, .. }
+            | GirInstruction::Mul { dst, .. }
+            | GirInstruction::Div { dst, .. }
+            | GirInstruction::Mod { dst, .. }
+            | GirInstruction::Fma { dst, .. }
+            | GirInstruction::Exp { dst, .. }
+            | GirInstruction::Recip { dst, .. }
+            | GirInstruction::Cmp { dst, .. }
+            | GirInstruction::GlobalLoad { dst, .. }
+            | GirInstruction::SharedLoad { dst, .. }
+            | GirInstruction::WarpShuffle { dst, .. }
+            | GirInstruction::SharedAlloc { dst, .. }
+            | GirInstruction::TileLoad { dst, .. }
+            | GirInstruction::TileZeros { dst, .. }
+            | GirInstruction::TileMatmul { dst, .. }
+            | GirInstruction::ThreadId { dst, .. }
+            | GirInstruction::BlockId { dst, .. }
+            | GirInstruction::BlockDim { dst, .. }
+            | GirInstruction::GridDim { dst, .. }
+            | GirInstruction::MaskedGlobalLoad { dst, .. }
+            | GirInstruction::Reduce { dst, .. }
+            | GirInstruction::Where { dst, .. }
+            | GirInstruction::Sqrt { dst, .. }
+            | GirInstruction::Log { dst, .. }
+            | GirInstruction::Rsqrt { dst, .. }
+            | GirInstruction::Abs { dst, .. }
+            | GirInstruction::Max { dst, .. }
+            | GirInstruction::Min { dst, .. }
+            | GirInstruction::Tanh { dst, .. }
+            | GirInstruction::Cos { dst, .. }
+            | GirInstruction::Sin { dst, .. }
+            | GirInstruction::Clamp { dst, .. }
+            | GirInstruction::Lerp { dst, .. }
+            | GirInstruction::Ceil { dst, .. }
+            | GirInstruction::Floor { dst, .. }
+            | GirInstruction::Pow { dst, .. } => vec![*dst],
+            GirInstruction::GlobalLoadV4 { dst_base, .. } => {
+                vec![*dst_base, *dst_base + 1, *dst_base + 2, *dst_base + 3]
+            }
+            GirInstruction::GlobalLoadV2 { dst_base, .. } => {
+                vec![*dst_base, *dst_base + 1]
+            }
+            GirInstruction::Mma { dst, .. } => {
+                vec![*dst, *dst + 1, *dst + 2, *dst + 3]
+            }
+            GirInstruction::BranchIf { .. }
+            | GirInstruction::Jump { .. }
+            | GirInstruction::GlobalStore { .. }
+            | GirInstruction::GlobalStoreV4 { .. }
+            | GirInstruction::GlobalStoreV2 { .. }
+            | GirInstruction::SharedStore { .. }
+            | GirInstruction::Barrier
+            | GirInstruction::TileStore { .. }
+            | GirInstruction::MaskedGlobalStore { .. }
+            | GirInstruction::Label { .. }
+            | GirInstruction::Return => vec![],
+        }
+    }
+
+    /// 返回指令读取（使用）的所有寄存器 ID
+    pub fn used_regs(&self) -> Vec<usize> {
+        let mut regs = Vec::new();
+        self.visit_operands(|op| {
+            if let GirOperand::Reg(r) = op {
+                regs.push(*r);
+            }
+        });
+        match self {
+            GirInstruction::GlobalStoreV4 { src_base, .. } => {
+                regs.push(*src_base);
+                regs.push(*src_base + 1);
+                regs.push(*src_base + 2);
+                regs.push(*src_base + 3);
+            }
+            GirInstruction::GlobalStoreV2 { src_base, .. } => {
+                regs.push(*src_base);
+                regs.push(*src_base + 1);
+            }
+            GirInstruction::Mma { dst, .. } => {
+                regs.push(*dst);
+            }
+            GirInstruction::TileStore { src, .. } => {
+                regs.push(*src);
+            }
+            GirInstruction::TileMatmul { dst, a, b, .. } => {
+                regs.push(*dst);
+                regs.push(*a);
+                regs.push(*b);
+            }
+            _ => {}
+        }
+        regs
+    }
+
+    /// 遍历指令中的所有 GirOperand（只读）
+    pub fn visit_operands<F: FnMut(&GirOperand)>(&self, mut f: F) {
+        match self {
+            GirInstruction::Move { src, .. }
+            | GirInstruction::Exp { src, .. }
+            | GirInstruction::Recip { src, .. }
+            | GirInstruction::Reduce { src, .. }
+            | GirInstruction::Sqrt { src, .. }
+            | GirInstruction::Log { src, .. }
+            | GirInstruction::Rsqrt { src, .. }
+            | GirInstruction::Abs { src, .. }
+            | GirInstruction::Tanh { src, .. }
+            | GirInstruction::Cos { src, .. }
+            | GirInstruction::Sin { src, .. }
+            | GirInstruction::Ceil { src, .. }
+            | GirInstruction::Floor { src, .. } => f(src),
+
+            GirInstruction::Add { src1, src2, .. }
+            | GirInstruction::Sub { src1, src2, .. }
+            | GirInstruction::Mul { src1, src2, .. }
+            | GirInstruction::Div { src1, src2, .. }
+            | GirInstruction::Mod { src1, src2, .. }
+            | GirInstruction::Cmp { src1, src2, .. }
+            | GirInstruction::Max { src1, src2, .. }
+            | GirInstruction::Min { src1, src2, .. } => {
+                f(src1);
+                f(src2);
+            }
+
+            GirInstruction::Fma { src1, src2, src3, .. } => {
+                f(src1);
+                f(src2);
+                f(src3);
+            }
+            GirInstruction::BranchIf { cond, .. } => f(cond),
+            GirInstruction::GlobalLoad { addr, .. }
+            | GirInstruction::GlobalLoadV4 { addr, .. }
+            | GirInstruction::GlobalLoadV2 { addr, .. }
+            | GirInstruction::GlobalStoreV4 { addr, .. }
+            | GirInstruction::GlobalStoreV2 { addr, .. }
+            | GirInstruction::SharedLoad { addr, .. } => f(addr),
+
+            GirInstruction::GlobalStore { addr, src, .. }
+            | GirInstruction::SharedStore { addr, src, .. } => {
+                f(addr);
+                f(src);
+            }
+            GirInstruction::WarpShuffle { src, src_lane, .. } => {
+                f(src);
+                f(src_lane);
+            }
+            GirInstruction::Mma { a, b, .. } => {
+                f(a);
+                f(b);
+            }
+            GirInstruction::TileLoad { base, row, col, stride, .. }
+            | GirInstruction::TileStore { base, row, col, stride, .. } => {
+                f(base);
+                f(row);
+                f(col);
+                f(stride);
+            }
+            GirInstruction::MaskedGlobalLoad { addr, mask, default_val, .. } => {
+                f(addr);
+                f(mask);
+                f(default_val);
+            }
+            GirInstruction::MaskedGlobalStore { addr, src, mask, .. } => {
+                f(addr);
+                f(src);
+                f(mask);
+            }
+            GirInstruction::Where { cond, then_val, else_val, .. } => {
+                f(cond);
+                f(then_val);
+                f(else_val);
+            }
+            GirInstruction::Clamp { src, lo, hi, .. } => {
+                f(src);
+                f(lo);
+                f(hi);
+            }
+            GirInstruction::Lerp { a, b, t, .. } => {
+                f(a);
+                f(b);
+                f(t);
+            }
+            GirInstruction::Pow { base, exp, .. } => {
+                f(base);
+                f(exp);
+            }
+            GirInstruction::Jump { .. }
+            | GirInstruction::Barrier
+            | GirInstruction::SharedAlloc { .. }
+            | GirInstruction::TileZeros { .. }
+            | GirInstruction::TileMatmul { .. }
+            | GirInstruction::ThreadId { .. }
+            | GirInstruction::BlockId { .. }
+            | GirInstruction::BlockDim { .. }
+            | GirInstruction::GridDim { .. }
+            | GirInstruction::Label { .. }
+            | GirInstruction::Return => {}
+        }
+    }
+
+    /// 遍历并可变修改指令中的所有 GirOperand
+    pub fn visit_operands_mut<F: FnMut(&mut GirOperand)>(&mut self, mut f: F) {
+        match self {
+            GirInstruction::Move { src, .. }
+            | GirInstruction::Exp { src, .. }
+            | GirInstruction::Recip { src, .. }
+            | GirInstruction::Reduce { src, .. }
+            | GirInstruction::Sqrt { src, .. }
+            | GirInstruction::Log { src, .. }
+            | GirInstruction::Rsqrt { src, .. }
+            | GirInstruction::Abs { src, .. }
+            | GirInstruction::Tanh { src, .. }
+            | GirInstruction::Cos { src, .. }
+            | GirInstruction::Sin { src, .. }
+            | GirInstruction::Ceil { src, .. }
+            | GirInstruction::Floor { src, .. } => f(src),
+
+            GirInstruction::Add { src1, src2, .. }
+            | GirInstruction::Sub { src1, src2, .. }
+            | GirInstruction::Mul { src1, src2, .. }
+            | GirInstruction::Div { src1, src2, .. }
+            | GirInstruction::Mod { src1, src2, .. }
+            | GirInstruction::Cmp { src1, src2, .. }
+            | GirInstruction::Max { src1, src2, .. }
+            | GirInstruction::Min { src1, src2, .. } => {
+                f(src1);
+                f(src2);
+            }
+
+            GirInstruction::Fma { src1, src2, src3, .. } => {
+                f(src1);
+                f(src2);
+                f(src3);
+            }
+            GirInstruction::BranchIf { cond, .. } => f(cond),
+            GirInstruction::GlobalLoad { addr, .. }
+            | GirInstruction::GlobalLoadV4 { addr, .. }
+            | GirInstruction::GlobalLoadV2 { addr, .. }
+            | GirInstruction::GlobalStoreV4 { addr, .. }
+            | GirInstruction::GlobalStoreV2 { addr, .. }
+            | GirInstruction::SharedLoad { addr, .. } => f(addr),
+
+            GirInstruction::GlobalStore { addr, src, .. }
+            | GirInstruction::SharedStore { addr, src, .. } => {
+                f(addr);
+                f(src);
+            }
+            GirInstruction::WarpShuffle { src, src_lane, .. } => {
+                f(src);
+                f(src_lane);
+            }
+            GirInstruction::Mma { a, b, .. } => {
+                f(a);
+                f(b);
+            }
+            GirInstruction::TileLoad { base, row, col, stride, .. }
+            | GirInstruction::TileStore { base, row, col, stride, .. } => {
+                f(base);
+                f(row);
+                f(col);
+                f(stride);
+            }
+            GirInstruction::MaskedGlobalLoad { addr, mask, default_val, .. } => {
+                f(addr);
+                f(mask);
+                f(default_val);
+            }
+            GirInstruction::MaskedGlobalStore { addr, src, mask, .. } => {
+                f(addr);
+                f(src);
+                f(mask);
+            }
+            GirInstruction::Where { cond, then_val, else_val, .. } => {
+                f(cond);
+                f(then_val);
+                f(else_val);
+            }
+            GirInstruction::Clamp { src, lo, hi, .. } => {
+                f(src);
+                f(lo);
+                f(hi);
+            }
+            GirInstruction::Lerp { a, b, t, .. } => {
+                f(a);
+                f(b);
+                f(t);
+            }
+            GirInstruction::Pow { base, exp, .. } => {
+                f(base);
+                f(exp);
+            }
+            GirInstruction::Jump { .. }
+            | GirInstruction::Barrier
+            | GirInstruction::SharedAlloc { .. }
+            | GirInstruction::TileZeros { .. }
+            | GirInstruction::TileMatmul { .. }
+            | GirInstruction::ThreadId { .. }
+            | GirInstruction::BlockId { .. }
+            | GirInstruction::BlockDim { .. }
+            | GirInstruction::GridDim { .. }
+            | GirInstruction::Label { .. }
+            | GirInstruction::Return => {}
+        }
+    }
+
+    /// 重映射所有寄存器（包括 dst 和所有源寄存器）
+    pub fn remap_regs_with<F: Fn(usize) -> usize>(&mut self, f: F) {
+        self.visit_operands_mut(|op| {
+            if let GirOperand::Reg(r) = op {
+                *r = f(*r);
+            }
+        });
+        match self {
+            GirInstruction::Move { dst, .. }
+            | GirInstruction::Add { dst, .. }
+            | GirInstruction::Sub { dst, .. }
+            | GirInstruction::Mul { dst, .. }
+            | GirInstruction::Div { dst, .. }
+            | GirInstruction::Mod { dst, .. }
+            | GirInstruction::Fma { dst, .. }
+            | GirInstruction::Exp { dst, .. }
+            | GirInstruction::Recip { dst, .. }
+            | GirInstruction::Cmp { dst, .. }
+            | GirInstruction::GlobalLoad { dst, .. }
+            | GirInstruction::SharedLoad { dst, .. }
+            | GirInstruction::WarpShuffle { dst, .. }
+            | GirInstruction::Mma { dst, .. }
+            | GirInstruction::SharedAlloc { dst, .. }
+            | GirInstruction::TileLoad { dst, .. }
+            | GirInstruction::TileZeros { dst, .. }
+            | GirInstruction::ThreadId { dst, .. }
+            | GirInstruction::BlockId { dst, .. }
+            | GirInstruction::BlockDim { dst, .. }
+            | GirInstruction::GridDim { dst, .. }
+            | GirInstruction::MaskedGlobalLoad { dst, .. }
+            | GirInstruction::Reduce { dst, .. }
+            | GirInstruction::Where { dst, .. }
+            | GirInstruction::Sqrt { dst, .. }
+            | GirInstruction::Log { dst, .. }
+            | GirInstruction::Rsqrt { dst, .. }
+            | GirInstruction::Abs { dst, .. }
+            | GirInstruction::Max { dst, .. }
+            | GirInstruction::Min { dst, .. }
+            | GirInstruction::Tanh { dst, .. }
+            | GirInstruction::Cos { dst, .. }
+            | GirInstruction::Sin { dst, .. }
+            | GirInstruction::Clamp { dst, .. }
+            | GirInstruction::Lerp { dst, .. }
+            | GirInstruction::Ceil { dst, .. }
+            | GirInstruction::Floor { dst, .. }
+            | GirInstruction::Pow { dst, .. } => {
+                *dst = f(*dst);
+            }
+            GirInstruction::GlobalLoadV4 { dst_base, .. }
+            | GirInstruction::GlobalLoadV2 { dst_base, .. } => {
+                *dst_base = f(*dst_base);
+            }
+            GirInstruction::GlobalStoreV4 { src_base, .. }
+            | GirInstruction::GlobalStoreV2 { src_base, .. } => {
+                *src_base = f(*src_base);
+            }
+            GirInstruction::TileStore { src, .. } => {
+                *src = f(*src);
+            }
+            GirInstruction::TileMatmul { dst, a, b, .. } => {
+                *dst = f(*dst);
+                *a = f(*a);
+                *b = f(*b);
+            }
+            GirInstruction::BranchIf { .. }
+            | GirInstruction::Jump { .. }
+            | GirInstruction::GlobalStore { .. }
+            | GirInstruction::SharedStore { .. }
+            | GirInstruction::Barrier
+            | GirInstruction::MaskedGlobalStore { .. }
+            | GirInstruction::Label { .. }
+            | GirInstruction::Return => {}
+        }
+    }
+
+    /// 仅重映射源寄存器（不改变目的寄存器 dst）
+    pub fn remap_src_regs_with<F: Fn(usize) -> usize>(&mut self, f: F) {
+        self.visit_operands_mut(|op| {
+            if let GirOperand::Reg(r) = op {
+                *r = f(*r);
+            }
+        });
+        match self {
+            GirInstruction::GlobalStoreV4 { src_base, .. }
+            | GirInstruction::GlobalStoreV2 { src_base, .. } => {
+                *src_base = f(*src_base);
+            }
+            GirInstruction::TileStore { src, .. } => {
+                *src = f(*src);
+            }
+            GirInstruction::TileMatmul { a, b, .. } => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            _ => {}
+        }
+    }
+
+    /// 重映射指令中的所有标签（包括 Label 定义、BranchIf、Jump 和 Operand::Label）
+    pub fn remap_labels_with<F: Fn(usize) -> usize>(&mut self, f: F) {
+        self.visit_operands_mut(|op| {
+            if let GirOperand::Label(id) = op {
+                *id = f(*id);
+            }
+        });
+        match self {
+            GirInstruction::Label { id } => *id = f(*id),
+            GirInstruction::Jump { target } => *target = f(*target),
+            GirInstruction::BranchIf { then_label, else_label, .. } => {
+                *then_label = f(*then_label);
+                *else_label = f(*else_label);
+            }
+            _ => {}
+        }
+    }
+
+    /// 重映射指令中的所有 Param(idx)
+    pub fn remap_params_with<F: Fn(usize) -> usize>(&mut self, f: F) {
+        self.visit_operands_mut(|op| {
+            if let GirOperand::Param(idx) = op {
+                *idx = f(*idx);
+            }
+        });
+    }
+
+    /// 获取指令中涉及的最大寄存器 ID（如有）
+    pub fn max_reg_id(&self) -> Option<usize> {
+        self.defined_regs()
+            .into_iter()
+            .chain(self.used_regs())
+            .max()
+    }
+
+    /// 获取指令中涉及的最大标签 ID（如有）
+    pub fn max_label_id(&self) -> Option<usize> {
+        let mut max_id = None;
+        let mut bump = |id: usize| {
+            max_id = Some(max_id.map_or(id, |cur: usize| cur.max(id)));
+        };
+        self.visit_operands(|op| {
+            if let GirOperand::Label(id) = op {
+                bump(*id);
+            }
+        });
+        match self {
+            GirInstruction::Label { id } => bump(*id),
+            GirInstruction::Jump { target } => bump(*target),
+            GirInstruction::BranchIf { then_label, else_label, .. } => {
+                bump(*then_label);
+                bump(*else_label);
+            }
+            _ => {}
+        }
+        max_id
+    }
+}
+
+impl GirFunction {
+    /// 确保 next_reg 和 next_label 严格大于当前所有指令中已使用的 ID
+    pub fn sync_alloc_counters(&mut self) {
+        for instr in &self.instructions {
+            if let Some(r) = instr.max_reg_id() {
+                self.next_reg = self.next_reg.max(r + 1);
+            }
+            if let Some(l) = instr.max_label_id() {
+                self.next_label = self.next_label.max(l + 1);
+            }
         }
     }
 }

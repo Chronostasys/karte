@@ -1,4 +1,5 @@
-use ena::unify::{NoError, UnifyKey, UnifyValue};
+use crate::effects::{EffectRow, RowVarId};
+use ena::unify::{UnifyKey, UnifyValue};
 use std::fmt;
 
 /// 类型变量ID，用于类型推断
@@ -10,7 +11,7 @@ pub struct TypeVar(pub u32);
 pub struct TypeValue(pub Option<Type>);
 
 impl UnifyValue for TypeValue {
-    type Error = NoError;
+    type Error = (Type, Type);
 
     fn unify_values(value1: &Self, value2: &Self) -> Result<Self, Self::Error> {
         match (&value1.0, &value2.0) {
@@ -20,9 +21,7 @@ impl UnifyValue for TypeValue {
                 if t1.structural_eq(t2) {
                     Ok(TypeValue(Some(t1.clone())))
                 } else {
-                    // 不能统一，但我们使用NoError，所以这里需要处理
-                    // 实际上，我们应该在类型检查器中处理这种情况
-                    Ok(TypeValue(Some(t1.clone())))
+                    Err((t1.clone(), t2.clone()))
                 }
             }
         }
@@ -156,14 +155,18 @@ pub enum Type {
     /// 字符串类型
     String,
     Unit,
+    /// 底类型 `never` / `!`（永不返回的计算，如 `perform Fail.raise(...)`）
+    Never,
     Function {
         params: Vec<Type>,
         return_type: Box<Type>,
+        effects: EffectRow,
     },
     /// Closure 类型（与 Function 区分，用于捕获环境的匿名函数）
     Closure {
         params: Vec<Type>,
         return_type: Box<Type>,
+        effects: EffectRow,
     },
     /// 加法类型 (Sum Type / Tagged Union)
     Sum {
@@ -260,14 +263,17 @@ impl Type {
             (Type::Bool, Type::Bool) => true,
             (Type::String, Type::String) => true,
             (Type::Unit, Type::Unit) => true,
+            (Type::Never, Type::Never) => true,
             (
                 Type::Function {
                     params: p1,
                     return_type: r1,
+                    effects: e1,
                 },
                 Type::Function {
                     params: p2,
                     return_type: r2,
+                    effects: e2,
                 },
             ) => {
                 p1.len() == p2.len()
@@ -276,15 +282,18 @@ impl Type {
                         .zip(p2.iter())
                         .all(|(t1, t2)| t1.structural_eq(t2))
                     && r1.structural_eq(r2)
+                    && e1 == e2
             }
             (
                 Type::Closure {
                     params: p1,
                     return_type: r1,
+                    effects: e1,
                 },
                 Type::Closure {
                     params: p2,
                     return_type: r2,
+                    effects: e2,
                 },
             ) => {
                 p1.len() == p2.len()
@@ -293,6 +302,7 @@ impl Type {
                         .zip(p2.iter())
                         .all(|(t1, t2)| t1.structural_eq(t2))
                     && r1.structural_eq(r2)
+                    && e1 == e2
             }
             (
                 Type::Sum {
@@ -352,7 +362,7 @@ impl Type {
                 Type::SharedMem { dtype: d1, len: l1 },
                 Type::SharedMem { dtype: d2, len: l2 },
             ) => l1 == l2 && d1.structural_eq(d2),
-            (Type::Var(_), Type::Var(_)) => true, // 类型变量之间总是兼容（由统一化处理）
+            (Type::Var(v1), Type::Var(v2)) => v1 == v2,
             (
                 Type::Generic { name: n1, args: a1 },
                 Type::Generic { name: n2, args: a2 },
@@ -376,9 +386,11 @@ impl fmt::Display for Type {
             Type::Bool => write!(f, "bool"),
             Type::String => write!(f, "string"),
             Type::Unit => write!(f, "()"),
+            Type::Never => write!(f, "never"),
             Type::Function {
                 params,
                 return_type,
+                effects,
             } => {
                 write!(
                     f,
@@ -389,23 +401,32 @@ impl fmt::Display for Type {
                         .collect::<Vec<_>>()
                         .join(", "),
                     return_type
-                )
+                )?;
+                if !effects.is_pure() {
+                    write!(f, " with {}", effects)?;
+                }
+                Ok(())
             }
             Type::Closure {
                 params,
                 return_type,
+                effects,
             } => {
                 // Closure should be displayed distinctly from plain functions
                 write!(
                     f,
-                    "closure(fn({}) -> {})",
+                    "closure(fn({}) -> {}",
                     params
                         .iter()
                         .map(|t| t.to_string())
                         .collect::<Vec<_>>()
                         .join(", "),
                     return_type
-                )
+                )?;
+                if !effects.is_pure() {
+                    write!(f, " with {}", effects)?;
+                }
+                write!(f, ")")
             }
             Type::Sum { name, variants: _ } => {
                 write!(f, "{}", name)
@@ -499,7 +520,7 @@ impl Type {
             Type::Float(kind) => kind.size_in_bytes(),
             Type::Bool => 1,
             Type::String => 8, // 字符串是指针
-            Type::Unit => 0,
+            Type::Unit | Type::Never => 0,
             Type::Struct { fields, .. } => {
                 fields.iter().map(|f| f.field_type.byte_size()).sum()
             }
@@ -518,20 +539,53 @@ impl Type {
     }
 
 
-    /// 创建函数类型
+    /// 创建纯函数类型（空效应行 `<>`）
     pub fn function(params: Vec<Type>, return_type: Type) -> Self {
         Type::Function {
             params,
             return_type: Box::new(return_type),
+            effects: EffectRow::empty(),
         }
     }
 
-    /// 创建 closure 类型（与 Function 区分）
+    /// 创建带效应行的函数类型
+    pub fn function_with_effects(
+        params: Vec<Type>,
+        return_type: Type,
+        effects: EffectRow,
+    ) -> Self {
+        Type::Function {
+            params,
+            return_type: Box::new(return_type),
+            effects,
+        }
+    }
+
+    /// 创建纯 closure 类型（与 Function 区分）
     pub fn closure(params: Vec<Type>, return_type: Type) -> Self {
         Type::Closure {
             params,
             return_type: Box::new(return_type),
+            effects: EffectRow::empty(),
         }
+    }
+
+    /// 创建带效应行的 closure 类型
+    pub fn closure_with_effects(
+        params: Vec<Type>,
+        return_type: Type,
+        effects: EffectRow,
+    ) -> Self {
+        Type::Closure {
+            params,
+            return_type: Box::new(return_type),
+            effects,
+        }
+    }
+
+    /// 创建底类型 `never`
+    pub fn never() -> Self {
+        Type::Never
     }
 
     /// 创建加法类型
@@ -635,19 +689,24 @@ impl Type {
             Type::Bool => Type::Bool,
             Type::String => Type::String,
             Type::Unit => Type::Unit,
+            Type::Never => Type::Never,
             Type::Function {
                 params,
                 return_type,
+                effects,
             } => Type::Function {
                 params: params.iter().map(|p| p.substitute(subst)).collect(),
                 return_type: Box::new(return_type.substitute(subst)),
+                effects: effects.clone(),
             },
             Type::Closure {
                 params,
                 return_type,
+                effects,
             } => Type::Closure {
                 params: params.iter().map(|p| p.substitute(subst)).collect(),
                 return_type: Box::new(return_type.substitute(subst)),
+                effects: effects.clone(),
             },
             Type::Sum { name, variants } => Type::Sum {
                 name: name.clone(),
@@ -715,13 +774,13 @@ impl Type {
 
     fn contains_var_inner(&self, target: &TypeVar) -> bool {
         match self {
-            Type::Number | Type::Int(_) | Type::Float(_) | Type::Bool | Type::String | Type::Unit | Type::Unknown => false,
+            Type::Number | Type::Int(_) | Type::Float(_) | Type::Bool | Type::String | Type::Unit | Type::Never | Type::Unknown => false,
             Type::Var(var) => var == target,
-            Type::Function { params, return_type } => {
+            Type::Function { params, return_type, .. } => {
                 params.iter().any(|p| p.contains_var_inner(target))
                     || return_type.contains_var_inner(target)
             }
-            Type::Closure { params, return_type } => {
+            Type::Closure { params, return_type, .. } => {
                 params.iter().any(|p| p.contains_var_inner(target))
                     || return_type.contains_var_inner(target)
             }
@@ -747,12 +806,140 @@ impl Type {
         }
     }
 
-    fn free_vars_inner(&self) -> Vec<TypeVar> {
+    /// 获取类型中所有的自由效应行变量
+    pub fn free_row_vars(&self) -> Vec<RowVarId> {
         match self {
-            Type::Number | Type::Int(_) | Type::Float(_) | Type::Bool | Type::String | Type::Unit | Type::Unknown => vec![],
+            Type::Number
+            | Type::Int(_)
+            | Type::Float(_)
+            | Type::Bool
+            | Type::String
+            | Type::Unit
+            | Type::Never
+            | Type::Unknown
+            | Type::Var(_) => vec![],
             Type::Function {
                 params,
                 return_type,
+                effects,
+            }
+            | Type::Closure {
+                params,
+                return_type,
+                effects,
+            } => {
+                let mut vars = Vec::new();
+                for p in params {
+                    vars.extend(p.free_row_vars());
+                }
+                vars.extend(return_type.free_row_vars());
+                vars.extend(effects.free_row_vars());
+                vars
+            }
+            Type::Sum { variants, .. } => variants
+                .iter()
+                .flat_map(|v| v.data_types.iter().flat_map(|t| t.free_row_vars()))
+                .collect(),
+            Type::Struct { fields, .. } => fields
+                .iter()
+                .flat_map(|f| f.field_type.free_row_vars())
+                .collect(),
+            Type::Tuple(types) => types.iter().flat_map(|t| t.free_row_vars()).collect(),
+            Type::Array { element } => element.free_row_vars(),
+            Type::Reference { inner } => inner.free_row_vars(),
+            Type::Tensor { dtype, .. }
+            | Type::Tile { dtype, .. }
+            | Type::SharedMem { dtype, .. } => dtype.free_row_vars(),
+            Type::Generic { args, .. } => args.iter().flat_map(|a| a.free_row_vars()).collect(),
+        }
+    }
+
+    /// 替换类型中的所有效应行变量
+    pub fn substitute_rows(&self, subst: &std::collections::HashMap<RowVarId, EffectRow>) -> Type {
+        match self {
+            Type::Number
+            | Type::Int(_)
+            | Type::Float(_)
+            | Type::Bool
+            | Type::String
+            | Type::Unit
+            | Type::Never
+            | Type::Unknown
+            | Type::Var(_) => self.clone(),
+            Type::Function {
+                params,
+                return_type,
+                effects,
+            } => Type::Function {
+                params: params.iter().map(|p| p.substitute_rows(subst)).collect(),
+                return_type: Box::new(return_type.substitute_rows(subst)),
+                effects: effects.substitute_rows(subst),
+            },
+            Type::Closure {
+                params,
+                return_type,
+                effects,
+            } => Type::Closure {
+                params: params.iter().map(|p| p.substitute_rows(subst)).collect(),
+                return_type: Box::new(return_type.substitute_rows(subst)),
+                effects: effects.substitute_rows(subst),
+            },
+            Type::Sum { name, variants } => Type::Sum {
+                name: name.clone(),
+                variants: variants
+                    .iter()
+                    .map(|v| SumVariant {
+                        name: v.name.clone(),
+                        data_types: v.data_types.iter().map(|t| t.substitute_rows(subst)).collect(),
+                    })
+                    .collect(),
+            },
+            Type::Struct { name, fields } => Type::Struct {
+                name: name.clone(),
+                fields: fields
+                    .iter()
+                    .map(|f| StructField {
+                        name: f.name.clone(),
+                        field_type: f.field_type.substitute_rows(subst),
+                    })
+                    .collect(),
+            },
+            Type::Tuple(types) => {
+                Type::Tuple(types.iter().map(|t| t.substitute_rows(subst)).collect())
+            }
+            Type::Array { element } => Type::Array {
+                element: Box::new(element.substitute_rows(subst)),
+            },
+            Type::Reference { inner } => Type::Reference {
+                inner: Box::new(inner.substitute_rows(subst)),
+            },
+            Type::Tensor { dtype, ndim } => Type::Tensor {
+                dtype: Box::new(dtype.substitute_rows(subst)),
+                ndim: *ndim,
+            },
+            Type::Tile { dtype, rows, cols } => Type::Tile {
+                dtype: Box::new(dtype.substitute_rows(subst)),
+                rows: *rows,
+                cols: *cols,
+            },
+            Type::SharedMem { dtype, len } => Type::SharedMem {
+                dtype: Box::new(dtype.substitute_rows(subst)),
+                len: *len,
+            },
+            Type::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args.iter().map(|t| t.substitute_rows(subst)).collect(),
+            },
+        }
+    }
+
+    fn free_vars_inner(&self) -> Vec<TypeVar> {
+        match self {
+            Type::Number | Type::Int(_) | Type::Float(_) | Type::Bool | Type::String | Type::Unit | Type::Never | Type::Unknown => vec![],
+            Type::Function {
+                params,
+                return_type,
+                ..
             } => {
                 let mut vars = Vec::new();
                 for param in params {
@@ -764,6 +951,7 @@ impl Type {
             Type::Closure {
                 params,
                 return_type,
+                ..
             } => {
                 let mut vars = Vec::new();
                 for param in params {
@@ -812,16 +1000,66 @@ impl Type {
     }
 }
 
-/// 类型方案（Type Scheme）— 用于 let-polymorphism
-/// 将函数类型中的自由类型变量量化，使其可以在不同调用位点实例化为不同类型
+/// 类型方案（Type Scheme）— 用于 let-polymorphism 与效应行多态
+/// 将函数类型中的自由类型变量和效应行变量量化，使其可以在不同调用位点实例化为不同类型与效应行
 #[derive(Debug, Clone)]
 pub struct TypeScheme {
     pub bound_vars: Vec<TypeVar>,
+    pub bound_row_vars: Vec<RowVarId>,
     pub body: Type,
 }
 
 impl TypeScheme {
     pub fn new(bound_vars: Vec<TypeVar>, body: Type) -> Self {
-        Self { bound_vars, body }
+        Self {
+            bound_vars,
+            bound_row_vars: Vec::new(),
+            body,
+        }
+    }
+
+    pub fn with_rows(bound_vars: Vec<TypeVar>, bound_row_vars: Vec<RowVarId>, body: Type) -> Self {
+        Self {
+            bound_vars,
+            bound_row_vars,
+            body,
+        }
+    }
+}
+
+#[cfg(test)]
+mod unification_tests {
+    use super::*;
+    use ena::unify::InPlaceUnificationTable;
+
+    #[test]
+    fn test_type_value_unify_mismatch_returns_err() {
+        let v1 = TypeValue(Some(Type::Number));
+        let v2 = TypeValue(Some(Type::String));
+        let res = TypeValue::unify_values(&v1, &v2);
+        assert_eq!(res.unwrap_err(), (Type::Number, Type::String));
+    }
+
+    #[test]
+    fn test_type_value_unify_via_table_surfaces_error() {
+        let mut table: InPlaceUnificationTable<TypeVar> = InPlaceUnificationTable::new();
+        let k = table.new_key(TypeValue(None));
+        assert!(table.unify_var_value(k, TypeValue(Some(Type::Number))).is_ok());
+        let err = table
+            .unify_var_value(k, TypeValue(Some(Type::String)))
+            .expect_err("unifying Number with String in ena table must return Err");
+        assert_eq!(err, (Type::Number, Type::String));
+    }
+
+    #[test]
+    fn test_structural_eq_distinct_type_vars_not_equal() {
+        let a = Type::Var(TypeVar(0));
+        let b = Type::Var(TypeVar(1));
+        assert!(a.structural_eq(&a));
+        assert!(!a.structural_eq(&b));
+
+        let fn_id = Type::function(vec![a.clone()], a.clone());
+        let fn_any = Type::function(vec![a], b);
+        assert!(!fn_id.structural_eq(&fn_any));
     }
 }

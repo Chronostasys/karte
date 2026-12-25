@@ -159,6 +159,7 @@ mod tests {
             dependencies: ids.iter().map(|id| ModuleId::new(*id)).collect(),
             source_fingerprint: 0,
             manifest_hash: 0,
+            is_external: false,
         }
     }
 

@@ -5,3 +5,9 @@ target
 
 .vscode/settings.json
 .xbot/
+*.log
+*.bak
+perf.data*
+test_cc/kcc
+*.ppm
+

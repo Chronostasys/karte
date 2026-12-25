@@ -8,11 +8,10 @@
 /// - 堆布局推断
 use super::types::LoweringContext;
 use crate::{
-    BinaryOperator as MirBinaryOp, EscapeState, HeapLayout, Pattern, Statement,
+    BinaryOperator as MirBinaryOp, EscapeState, HeapLayout, Statement,
     UnaryOperator as MirUnaryOp, Value,
 };
 use karte_common::memory::OwnershipKind;
-use karte_diagnostics::Span;
 use karte_hir::{BinaryOperator as HirBinaryOp, Expr, UnaryOperator as HirUnaryOp};
 
 /// 将表达式降级到一个新的临时变量中
@@ -276,7 +275,10 @@ fn collect_vars_recursive(expr: &Expr, vars: &mut Vec<String>) {
         Expr::Match { expr, arms, .. } => {
             collect_vars_recursive(expr, vars);
             for arm in arms {
-                // arm.body 中可能引用外部变量；arm.pattern 中绑定的变量是局部的
+                // arm.guard 与 arm.body 中均可能引用外部变量（闭包捕获需一并收集）
+                if let Some(ref guard) = arm.guard {
+                    collect_vars_recursive(guard, vars);
+                }
                 collect_vars_recursive(&arm.body, vars);
             }
         }
@@ -330,6 +332,11 @@ fn collect_vars_recursive(expr: &Expr, vars: &mut Vec<String>) {
             collect_vars_recursive(tag, vars);
             collect_vars_recursive(payload, vars);
         }
+        Expr::EffectPerformNamed { args, .. } => {
+            for arg in args {
+                collect_vars_recursive(arg, vars);
+            }
+        }
         Expr::EffectResume { value, .. } => {
             collect_vars_recursive(value, vars);
         }
@@ -343,6 +350,21 @@ fn collect_vars_recursive(expr: &Expr, vars: &mut Vec<String>) {
             collect_vars_recursive(handler, vars);
             collect_vars_recursive(body, vars);
         }
+        Expr::EffectHandleStructured {
+            body,
+            arms,
+            return_clause,
+            ..
+        } => {
+            collect_vars_recursive(body, vars);
+            for arm in arms {
+                collect_vars_recursive(&arm.body, vars);
+            }
+            if let Some(rc) = return_clause {
+                collect_vars_recursive(&rc.body, vars);
+            }
+        }
+        Expr::Float { .. } => {}
 
         // 类型转换
         Expr::TypeCast { expr, .. } => {
@@ -500,175 +522,40 @@ pub(crate) fn handle_destruct_pattern(
                 handle_destruct_pattern(ctx, field_pattern.pattern.as_ref(), &resolved)?;
             }
         }
+        karte_hir::Pattern::Tuple { elements, .. } => {
+            for (idx, elem_pat) in elements.iter().enumerate() {
+                if matches!(elem_pat, karte_hir::Pattern::Wildcard { .. }) {
+                    continue;
+                }
+                let elem_temp = ctx.new_temp();
+                ctx.add_statement(Statement::FieldAccess {
+                    target: elem_temp.clone(),
+                    object: value.clone(),
+                    field: format!("_{}", idx),
+                    span: karte_diagnostics::Span::new(0, 0),
+                });
+                let resolved = ctx.resolve_value(&elem_temp);
+                handle_destruct_pattern(ctx, elem_pat, &resolved)?;
+            }
+        }
+        karte_hir::Pattern::Binding { name, pattern, .. } => {
+            ctx.bind_variable(name.clone(), value.clone(), None);
+            handle_destruct_pattern(ctx, pattern.as_ref(), value)?;
+        }
         karte_hir::Pattern::Wildcard { .. } => {
             // 不绑定
         }
-        karte_hir::Pattern::Number { .. } | karte_hir::Pattern::Boolean { .. } => {
-            // 在 let 解构中，字面量模式不绑定变量
+        karte_hir::Pattern::Number { .. }
+        | karte_hir::Pattern::Boolean { .. }
+        | karte_hir::Pattern::String { .. }
+        | karte_hir::Pattern::Float { .. }
+        | karte_hir::Pattern::Range { .. } => {
+            // 在 let 解构中，字面量/区间模式不绑定变量
         }
         _ => {
             return Err(vec![format!(
                 "Unsupported pattern in let destructuring"
             )]);
-        }
-    }
-    Ok(())
-}
-
-/// 转换HIR模式到MIR模式
-pub(crate) fn convert_pattern(pattern: &karte_hir::Pattern) -> Result<Pattern, Vec<String>> {
-    match pattern {
-        karte_hir::Pattern::Wildcard { .. } => Ok(Pattern::Wildcard),
-        karte_hir::Pattern::Variable { name, .. } => Ok(Pattern::Variable { name: name.clone() }),
-        karte_hir::Pattern::Constructor { name, args, .. } => {
-            let mir_args: Vec<Pattern> = args
-                .iter()
-                .map(|arg| convert_pattern(arg))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Pattern::Constructor {
-                name: name.clone(),
-                args: mir_args,
-            })
-        }
-        karte_hir::Pattern::Number { value, .. } => Ok(Pattern::Number { value: *value }),
-        karte_hir::Pattern::Boolean { value, .. } => Ok(Pattern::Boolean { value: *value }),
-        karte_hir::Pattern::QualifiedConstructor {
-            type_name,
-            constructor_name,
-            args,
-            ..
-        } => {
-            let mir_args: Vec<Pattern> = args
-                .iter()
-                .map(|arg| convert_pattern(arg))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Pattern::Constructor {
-                name: format!("{}::{}", type_name, constructor_name),
-                args: mir_args,
-            })
-        }
-        karte_hir::Pattern::Struct { name, fields, .. } => {
-            let mir_fields: Vec<crate::StructFieldPattern> = fields
-                .iter()
-                .map(|f| {
-                    convert_pattern(&f.pattern).map(|p| crate::StructFieldPattern {
-                        field: f.field.clone(),
-                        pattern: p,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Pattern::Struct {
-                name: name.clone(),
-                fields: mir_fields,
-            })
-        }
-    }
-}
-
-/// 处理模式绑定，将匹配的值绑定到变量
-pub(crate) fn handle_pattern_bindings(
-    ctx: &mut LoweringContext,
-    pattern: &karte_hir::Pattern,
-    match_value: &Value,
-) -> Result<(), Vec<String>> {
-    match pattern {
-        karte_hir::Pattern::Variable { name, .. } => {
-            // 变量模式：将整个匹配值绑定到变量
-            ctx.bind_variable(name.clone(), match_value.clone(), None);
-        }
-        karte_hir::Pattern::Constructor {
-            args,
-            ..
-        } => {
-            for (i, arg_pattern) in args.iter().enumerate() {
-                match arg_pattern {
-                    karte_hir::Pattern::Variable { name, .. } => {
-                        let arg_temp = ctx.new_temp();
-                        ctx.add_statement(Statement::ConstructorArgExtract {
-                            target: arg_temp.clone(),
-                            constructor: match_value.clone(),
-                            arg_index: i,
-                            span: Span::new(0, 0),
-                        });
-                        ctx.bind_variable(name.clone(), arg_temp, None);
-                    }
-                    karte_hir::Pattern::Wildcard { .. } => {
-                    }
-                    karte_hir::Pattern::Constructor { .. }
-                    | karte_hir::Pattern::QualifiedConstructor { .. }
-                    | karte_hir::Pattern::Struct { .. } => {
-                        let arg_temp = ctx.new_temp();
-                        ctx.add_statement(Statement::ConstructorArgExtract {
-                            target: arg_temp.clone(),
-                            constructor: match_value.clone(),
-                            arg_index: i,
-                            span: Span::new(0, 0),
-                        });
-                        let resolved = ctx.resolve_value(&arg_temp);
-                        handle_pattern_bindings(ctx, arg_pattern, &resolved)?;
-                    }
-                    _ => {
-                        return Err(vec![
-                            format!("Unsupported nested pattern in constructor argument at position {}", i)
-                        ]);
-                    }
-                }
-            }
-        }
-        karte_hir::Pattern::QualifiedConstructor {
-            args,
-            ..
-        } => {
-            for (i, arg_pattern) in args.iter().enumerate() {
-                match arg_pattern {
-                    karte_hir::Pattern::Variable { name, .. } => {
-                        let arg_temp = ctx.new_temp();
-                        ctx.add_statement(Statement::ConstructorArgExtract {
-                            target: arg_temp.clone(),
-                            constructor: match_value.clone(),
-                            arg_index: i,
-                            span: Span::new(0, 0),
-                        });
-                        ctx.bind_variable(name.clone(), arg_temp, None);
-                    }
-                    karte_hir::Pattern::Wildcard { .. } => {
-                    }
-                    karte_hir::Pattern::Constructor { .. }
-                    | karte_hir::Pattern::QualifiedConstructor { .. }
-                    | karte_hir::Pattern::Struct { .. } => {
-                        let arg_temp = ctx.new_temp();
-                        ctx.add_statement(Statement::ConstructorArgExtract {
-                            target: arg_temp.clone(),
-                            constructor: match_value.clone(),
-                            arg_index: i,
-                            span: Span::new(0, 0),
-                        });
-                        let resolved = ctx.resolve_value(&arg_temp);
-                        handle_pattern_bindings(ctx, arg_pattern, &resolved)?;
-                    }
-                    _ => {
-                        return Err(vec![
-                            format!("Unsupported nested pattern in qualified constructor argument at position {}", i)
-                        ]);
-                    }
-                }
-            }
-        }
-        karte_hir::Pattern::Struct { fields, .. } => {
-            for field_pattern in fields {
-                let field_temp = ctx.new_temp();
-                ctx.add_statement(Statement::FieldAccess {
-                    target: field_temp.clone(),
-                    object: match_value.clone(),
-                    field: field_pattern.field.clone(),
-                    span: Span::new(0, 0),
-                });
-                let resolved = ctx.resolve_value(&field_temp);
-                handle_pattern_bindings(ctx, field_pattern.pattern.as_ref(), &resolved)?;
-            }
-        }
-        _ => {
-            // 其他模式不需要绑定
         }
     }
     Ok(())

@@ -155,12 +155,12 @@ enum Commands {
         gc: String,
     },
 
-    /// GPU 编译：将 kernel fn 编译为 PTX（NVIDIA GPU 汇编）
+    /// GPU 编译：将 kernel fn 编译为 PTX 或 SPIR-V
     GpuCompile {
         /// 输入文件
         input: String,
 
-        /// 输出 PTX 文件名（不指定则打印到 stdout）
+        /// 输出文件名（不指定则打印到 stdout）
         #[arg(short, long)]
         output: Option<String>,
 
@@ -168,7 +168,11 @@ enum Commands {
         #[arg(long, value_enum)]
         mode: Option<ModeArg>,
 
-        /// 目标 SM 版本 (如 sm_80, sm_90)
+        /// 目标后端: ptx / nvidia / cuda 或 spirv / opencl / amd
+        #[arg(long, default_value = "ptx")]
+        backend: String,
+
+        /// 目标 SM 版本 (如 sm_80, sm_90; 仅 PTX 后端生效)
         #[arg(long, default_value = "sm_80")]
         target: String,
     },
@@ -396,6 +400,35 @@ mod tests {
 
         assert_eq!(target.main_function.as_deref(), Some(main_name.as_str()));
     }
+
+    #[test]
+    fn cli_build_jobs_flag_parses_and_runs_without_global_pool_panic() {
+        // 先确保全局 rayon 线程池已被初始化（复现此前 real_main() 先初始化导致 -j panic 的场景）
+        rayon::ThreadPoolBuilder::new()
+            .stack_size(16 * 1024 * 1024)
+            .build_global()
+            .ok();
+
+        let cli = Cli::try_parse_from(["karte", "build", "src/main.karte", "-j", "2"])
+            .expect("CLI should parse `karte build -j 2`");
+        let jobs = match cli.command {
+            Some(Commands::Build { jobs, .. }) => jobs,
+            _ => panic!("expected Commands::Build"),
+        };
+        assert_eq!(jobs, Some(2));
+
+        let threads_2 = run_with_rayon_jobs(jobs, || rayon::current_num_threads())
+            .expect("run_with_rayon_jobs(Some(2)) should not panic");
+        assert_eq!(threads_2, 2);
+
+        let threads_1 = run_with_rayon_jobs(Some(1), || rayon::current_num_threads())
+            .expect("run_with_rayon_jobs(Some(1)) should not panic");
+        assert_eq!(threads_1, 1);
+
+        let threads_default = run_with_rayon_jobs(None, || rayon::current_num_threads())
+            .expect("run_with_rayon_jobs(None) should succeed");
+        assert!(threads_default >= 1);
+    }
 }
 
 /// 🔧 新增：获取环境变量中的JIT设置
@@ -419,16 +452,40 @@ fn main() {
     }
 }
 
-fn real_main() -> i32 {
-    // 🔧 修复栈溢出：rayon 线程池用于并行编译模块，默认栈太小（8MB）。
-    // 设置为 16MB 以支持编译器处理大型递归 AST/IR 数据结构。
-    rayon::ThreadPoolBuilder::new()
-        .stack_size(16 * 1024 * 1024)
-        .build_global()
-        .ok(); // 如果已初始化则忽略错误
+/// 在指定的并发线程数下运行任务。
+///
+/// 若 `jobs` 为 `Some(n)`，则构建一个独立的局部 rayon `ThreadPool`（保留 16MB 线程栈大小），
+/// 避免重复调用 `ThreadPoolBuilder::build_global()` 引发 panic。
+fn run_with_rayon_jobs<F, R>(jobs: Option<usize>, f: F) -> Result<R, String>
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    match jobs {
+        Some(j) => {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .stack_size(16 * 1024 * 1024)
+                .num_threads(j)
+                .build()
+                .map_err(|e| format!("Failed to create rayon thread pool with {} threads: {}", j, e))?;
+            Ok(pool.install(f))
+        }
+        None => Ok(f()),
+    }
+}
 
+fn real_main() -> i32 {
     env_logger::init();
     let cli = Cli::parse();
+
+    // 🔧 修复栈溢出：rayon 线程池用于并行编译模块，默认栈太小（8MB）。
+    // 设置为 16MB 以支持编译器处理大型递归 AST/IR 数据结构。
+    // 若用户通过 `karte build -j <N>` 指定了线程数，则一并配置（并仍在 Build 中用局部线程池隔离）。
+    let mut global_pool = rayon::ThreadPoolBuilder::new().stack_size(16 * 1024 * 1024);
+    if let Some(Commands::Build { jobs: Some(j), .. }) = &cli.command {
+        global_pool = global_pool.num_threads(*j);
+    }
+    global_pool.build_global().ok(); // 如果已初始化则忽略错误
 
     let optimization_level = cli.optimization.into();
 
@@ -518,23 +575,21 @@ fn real_main() -> i32 {
             emit_mir,
             quiet,
         }) => {
-            if let Some(j) = jobs {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(j)
-                    .build_global()
-                    .unwrap();
-            }
+            // Use a local rayon ThreadPool when `-j <N>` is specified so we never panic
+            // on re-initializing the global thread pool.
+            let build_result = run_with_rayon_jobs(jobs, || {
+                runner::build_project(
+                    &input,
+                    &output_dir,
+                    optimization_level,
+                    cli.verbose,
+                    emit_mir,
+                    !quiet,
+                )
+            })
+            .and_then(|res| res);
 
-            // Use the consolidated build_project which provides per-layer progress
-            // and will also write merged MIR when requested.
-            if let Err(e) = runner::build_project(
-                &input,
-                &output_dir,
-                optimization_level,
-                cli.verbose,
-                emit_mir,
-                !quiet,
-            ) {
+            if let Err(e) = build_result {
                 error!("Build failed: {}", e);
                 std::process::exit(1);
             }
@@ -580,13 +635,22 @@ fn real_main() -> i32 {
                 std::process::exit(1);
             }
         }
-        Some(Commands::GpuCompile { input, output, mode, target }) => {
+        Some(Commands::GpuCompile { input, output, mode, backend, target }) => {
             let mode = mode.map(|m| m.into()).unwrap_or_else(|| {
                 if default_mode_is_explicit { default_mode } else { ParserMode::Script }
             });
-            // 解析 SM 版本: "sm_80" → (8, 0)
-            let sm_version = parse_sm_version(&target);
-            match runner::gpu_compile(&input, output.as_deref(), optimization_level, mode, cli.verbose, sm_version) {
+            let gpu_target = match backend.as_str() {
+                "ptx" | "nvidia" | "cuda" => {
+                    let (major, minor) = parse_sm_version(&target);
+                    karte_gpu::GpuTarget::Ptx { sm_major: major, sm_minor: minor }
+                }
+                "spirv" | "opencl" | "amd" => karte_gpu::GpuTarget::Spirv,
+                other => {
+                    error!("未知 GPU 后端: {} (支持: ptx/nvidia/cuda, spirv/opencl/amd)", other);
+                    std::process::exit(1);
+                }
+            };
+            match runner::gpu_compile_target(&input, output.as_deref(), optimization_level, mode, cli.verbose, gpu_target) {
                 Ok(()) => {}
                 Err(e) => {
                     error!("GPU 编译失败: {}", e);

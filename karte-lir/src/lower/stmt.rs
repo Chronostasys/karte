@@ -60,20 +60,41 @@ pub(super) fn lower_statement(
             }
 
             // 🔧 修复 struct 返回值悬挂指针：
-            // 检测当前是否在给"将被 return 返回的 temp"赋值 struct 值
-            // 如果是，则强制 struct 使用堆分配，避免函数返回后栈帧释放导致悬挂指针
-            if let Value::Struct { name, .. } = source {
-                if name != "Closure" {
-                    if let Value::Temp { id, .. } = target {
-                        // 🔧 始终记录 temp 的 struct 类型名（用于嵌套 struct 深拷贝判断）
-                        ctx.temp_struct_names.insert(id.0, name.clone());
-                        if ctx.returned_temp_ids.contains(&id.0) {
-                            log::debug!(
-                                "🔧 检测到 struct 返回逃逸: temp {:?} 将被返回，强制堆分配",
-                                id
-                            );
-                            ctx.force_struct_heap = true;
+            // 检测当前是否在给"将被 return 返回的 temp"赋值 struct 值，
+            // 并跨 Assign 传播 temp_struct_names（确保 `let x = param; Some(x)` 等场景下
+            // 嵌套 struct 堆深拷贝能准确识别结构体布局）。
+            let source_struct_name: Option<String> = match source {
+                Value::Struct { name, .. } if name != "Closure" => Some(name.clone()),
+                Value::Variable {
+                    ty: Some(karte_hir::types::Type::Struct { name, .. }),
+                    ..
+                } if name != "Closure" => Some(name.clone()),
+                Value::Temp {
+                    id: src_id,
+                    ty: src_ty,
+                } => ctx.temp_struct_names.get(&src_id.0).cloned().or_else(|| {
+                    if let Some(karte_hir::types::Type::Struct { name, .. }) = src_ty {
+                        if name != "Closure" {
+                            return Some(name.clone());
                         }
+                    }
+                    None
+                }),
+                _ => ctx
+                    .get_struct_layout_for_value(source)
+                    .filter(|l| l.name != "Closure")
+                    .map(|l| l.name),
+            };
+            if let Some(struct_name) = source_struct_name {
+                if let Value::Temp { id, .. } = target {
+                    ctx.temp_struct_names.insert(id.0, struct_name);
+                    if matches!(source, Value::Struct { .. }) && ctx.returned_temp_ids.contains(&id.0)
+                    {
+                        log::debug!(
+                            "🔧 检测到 struct 返回逃逸: temp {:?} 将被返回，强制堆分配",
+                            id
+                        );
+                        ctx.force_struct_heap = true;
                     }
                 }
             }
@@ -137,6 +158,103 @@ pub(super) fn lower_statement(
         } => {
             // Stack-First策略：创建临时寄存器来存储计算结果
             let temp_register = ctx.current_function_mut().new_register();
+
+            // 真实 IEEE-754 硬件浮点二元运算与比较
+            if matches!(
+                operand_type,
+                Some(OperandType::Float64 | OperandType::Float32)
+            ) {
+                let is_f32 = matches!(operand_type, Some(OperandType::Float32));
+                let src1 = ctx.lower_to_rvalue(left);
+                let src2 = ctx.lower_to_rvalue(right);
+                let instr = match op {
+                    BinaryOperator::Add => Instruction::FloatAdd {
+                        dst: temp_register,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    BinaryOperator::Subtract => Instruction::FloatSub {
+                        dst: temp_register,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    BinaryOperator::Multiply => Instruction::FloatMul {
+                        dst: temp_register,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    BinaryOperator::Divide => Instruction::FloatDiv {
+                        dst: temp_register,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    BinaryOperator::Equal => Instruction::FloatCompareSet {
+                        dst: temp_register,
+                        condition: ComparisonCondition::Equal,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    BinaryOperator::NotEqual => Instruction::FloatCompareSet {
+                        dst: temp_register,
+                        condition: ComparisonCondition::NotEqual,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    BinaryOperator::LessThan => Instruction::FloatCompareSet {
+                        dst: temp_register,
+                        condition: ComparisonCondition::LessThan,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    BinaryOperator::LessEqual => Instruction::FloatCompareSet {
+                        dst: temp_register,
+                        condition: ComparisonCondition::LessEqual,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    BinaryOperator::GreaterThan => Instruction::FloatCompareSet {
+                        dst: temp_register,
+                        condition: ComparisonCondition::GreaterThan,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    BinaryOperator::GreaterEqual => Instruction::FloatCompareSet {
+                        dst: temp_register,
+                        condition: ComparisonCondition::GreaterEqual,
+                        src1,
+                        src2,
+                        is_f32,
+                        span: *span,
+                    },
+                    _ => {
+                        return Err(vec![format!(
+                            "Unsupported floating-point binary operator: {:?}",
+                            op
+                        )]);
+                    }
+                };
+                ctx.add_instruction(instr);
+                ctx.store_value_to_stack(target, Operand::Register { id: temp_register });
+                return Ok(());
+            }
 
             // 🔧 常量传播：对于算术运算（Add/Sub/Mul/Div/位运算），
             // 如果操作数是已知常量，直接使用立即数，避免通过栈加载。
@@ -475,8 +593,8 @@ pub(super) fn lower_statement(
                                 span: *span,
                             });
                         }
-                        None => {
-                            // 原有指针/数值比较逻辑
+                        None | Some(OperandType::Float64 | OperandType::Float32) => {
+                            // 原有指针/数值比较逻辑（浮点比较已在前文提前处理）
                             let condition = match op {
                                 BinaryOperator::Equal => ComparisonCondition::Equal,
                                 BinaryOperator::NotEqual => ComparisonCondition::NotEqual,
@@ -732,13 +850,26 @@ pub(super) fn lower_statement(
                     });
                 }
                 UnaryOperator::Minus => {
-                    // -x is 0 - x
-                    ctx.add_instruction(Instruction::Sub {
-                        dst: temp_register,
-                        src1: Operand::Immediate { value: 0 },
-                        src2: src,
-                        span: *span,
-                    });
+                    let float_kind = match (value_float_kind(operand), value_float_kind(target)) {
+                        (Some(k), _) | (None, Some(k)) => Some(k),
+                        (None, None) => None,
+                    };
+                    if let Some(fk) = float_kind {
+                        ctx.add_instruction(Instruction::FloatNeg {
+                            dst: temp_register,
+                            src,
+                            is_f32: fk != karte_hir::types::FloatKind::F64,
+                            span: *span,
+                        });
+                    } else {
+                        // -x is 0 - x
+                        ctx.add_instruction(Instruction::Sub {
+                            dst: temp_register,
+                            src1: Operand::Immediate { value: 0 },
+                            src2: src,
+                            span: *span,
+                        });
+                    }
                 }
                 UnaryOperator::Not => {
                     // !x: logical not with 0/1 encoding
@@ -792,23 +923,79 @@ pub(super) fn lower_statement(
             span,
         } => {
             let src_rvalue = ctx.lower_to_rvalue(source);
+            let src_float = value_float_kind(source);
+            let dst_float = value_float_kind(target);
 
-            if *dst_bits == 64 {
-                // 64→64：无需转换，直接存储到栈
-                ctx.store_value_to_stack(target, src_rvalue);
-            } else {
-                // 64→8/16/32：需要截断
-                let temp = ctx.current_function_mut().new_register();
-                ctx.add_instruction(Instruction::IntCast {
-                    dst: temp,
-                    src: src_rvalue,
-                    src_bits: 64,
-                    dst_bits: *dst_bits,
-                    signed: *signed,
-                    span: *span,
-                });
-                // Stack-First策略：将结果存储到栈
-                ctx.store_value_to_stack(target, Operand::Register { id: temp });
+            match (src_float, dst_float) {
+                (None, Some(dk)) => {
+                    let temp = ctx.current_function_mut().new_register();
+                    ctx.add_instruction(Instruction::IntToFloat {
+                        dst: temp,
+                        src: src_rvalue,
+                        to_f32: dk != karte_hir::types::FloatKind::F64,
+                        span: *span,
+                    });
+                    ctx.store_value_to_stack(target, Operand::Register { id: temp });
+                }
+                (Some(sk), None) => {
+                    let temp = ctx.current_function_mut().new_register();
+                    ctx.add_instruction(Instruction::FloatToInt {
+                        dst: temp,
+                        src: src_rvalue,
+                        from_f32: sk != karte_hir::types::FloatKind::F64,
+                        span: *span,
+                    });
+                    if *dst_bits < 64 {
+                        let narrowed = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::IntCast {
+                            dst: narrowed,
+                            src: Operand::Register { id: temp },
+                            src_bits: 64,
+                            dst_bits: *dst_bits,
+                            signed: *signed,
+                            span: *span,
+                        });
+                        ctx.store_value_to_stack(target, Operand::Register { id: narrowed });
+                    } else {
+                        ctx.store_value_to_stack(target, Operand::Register { id: temp });
+                    }
+                }
+                (Some(sk), Some(dk)) => {
+                    let from_f32 = sk != karte_hir::types::FloatKind::F64;
+                    let to_f32 = dk != karte_hir::types::FloatKind::F64;
+                    if from_f32 == to_f32 {
+                        ctx.store_value_to_stack(target, src_rvalue);
+                    } else {
+                        let temp = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::FloatCast {
+                            dst: temp,
+                            src: src_rvalue,
+                            from_f32,
+                            to_f32,
+                            span: *span,
+                        });
+                        ctx.store_value_to_stack(target, Operand::Register { id: temp });
+                    }
+                }
+                (None, None) => {
+                    if *dst_bits == 64 {
+                        // 64→64：无需转换，直接存储到栈
+                        ctx.store_value_to_stack(target, src_rvalue);
+                    } else {
+                        // 64→8/16/32：需要截断
+                        let temp = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::IntCast {
+                            dst: temp,
+                            src: src_rvalue,
+                            src_bits: 64,
+                            dst_bits: *dst_bits,
+                            signed: *signed,
+                            span: *span,
+                        });
+                        // Stack-First策略：将结果存储到栈
+                        ctx.store_value_to_stack(target, Operand::Register { id: temp });
+                    }
+                }
             }
 
             Ok(())
@@ -826,6 +1013,208 @@ pub(super) fn lower_statement(
             // 检查是否为运行时内建函数（字符串连接、print 等）
             if let Value::Function { name, .. } = &resolved_function {
                 match name.as_str() {
+                    "sqrt" | "__builtin_sqrt" => {
+                        if let Some(arg) = args.first() {
+                            let src = ctx.lower_to_rvalue(arg);
+                            let float_kind = value_float_kind(arg)
+                                .or_else(|| target.as_ref().and_then(value_float_kind));
+                            let is_f32 =
+                                matches!(float_kind, Some(karte_hir::types::FloatKind::F32));
+                            let result_reg = ctx.current_function_mut().new_register();
+                            ctx.add_instruction(Instruction::FloatSqrt {
+                                dst: result_reg,
+                                src,
+                                is_f32,
+                                span: *span,
+                            });
+                            if let Some(target_value) = target {
+                                ctx.store_value_to_stack(
+                                    target_value,
+                                    Operand::Register { id: result_reg },
+                                );
+                            }
+                            return Ok(());
+                        }
+                    }
+                    "__rt_fiber_create" => {
+                        let entry_reg = lower_value_to_reg(ctx, &args[0], *span);
+                        let arg_reg = lower_value_to_reg(ctx, &args[1], *span);
+                        let stack_size = match args.get(2) {
+                            Some(Value::Number { value, .. }) if *value > 0 => *value as usize,
+                            _ => 0,
+                        };
+                        let result_reg = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::FiberCreate {
+                            dst: result_reg,
+                            entry_fn: entry_reg,
+                            arg: arg_reg,
+                            stack_size,
+                            span: *span,
+                        });
+                        if let Some(target_value) = target {
+                            ctx.store_value_to_stack(
+                                target_value,
+                                Operand::Register { id: result_reg },
+                            );
+                        }
+                        return Ok(());
+                    }
+                    "__rt_fiber_enter" => {
+                        let handle_reg = lower_value_to_reg(ctx, &args[0], *span);
+                        let result_reg = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::FiberEnter {
+                            dst: result_reg,
+                            handle: handle_reg,
+                            span: *span,
+                        });
+                        if let Some(target_value) = target {
+                            ctx.store_value_to_stack(
+                                target_value,
+                                Operand::Register { id: result_reg },
+                            );
+                        }
+                        return Ok(());
+                    }
+                    "__rt_fiber_suspend" => {
+                        let tag_reg = lower_value_to_reg(ctx, &args[0], *span);
+                        let payload_reg = lower_value_to_reg(ctx, &args[1], *span);
+                        let result_reg = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::FiberSuspend {
+                            dst: result_reg,
+                            tag: tag_reg,
+                            payload: payload_reg,
+                            span: *span,
+                        });
+                        if let Some(target_value) = target {
+                            ctx.store_value_to_stack(
+                                target_value,
+                                Operand::Register { id: result_reg },
+                            );
+                        }
+                        return Ok(());
+                    }
+                    "__rt_fiber_resume" => {
+                        let handle_reg = lower_value_to_reg(ctx, &args[0], *span);
+                        let value_reg = lower_value_to_reg(ctx, &args[1], *span);
+                        let result_reg = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::FiberResume {
+                            dst: result_reg,
+                            handle: handle_reg,
+                            value: value_reg,
+                            span: *span,
+                        });
+                        if let Some(target_value) = target {
+                            ctx.store_value_to_stack(
+                                target_value,
+                                Operand::Register { id: result_reg },
+                            );
+                        }
+                        return Ok(());
+                    }
+                    "__rt_fiber_abort" => {
+                        let handle_reg = lower_value_to_reg(ctx, &args[0], *span);
+                        ctx.add_instruction(Instruction::FiberAbort {
+                            handle: handle_reg,
+                            span: *span,
+                        });
+                        return Ok(());
+                    }
+                    "__rt_fiber_destroy" => {
+                        let handle_reg = lower_value_to_reg(ctx, &args[0], *span);
+                        ctx.add_instruction(Instruction::FiberDestroy {
+                            handle: handle_reg,
+                            span: *span,
+                        });
+                        return Ok(());
+                    }
+                    "__rt_fiber_result" => {
+                        let handle_reg = lower_value_to_reg(ctx, &args[0], *span);
+                        let result_reg = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::FiberResult {
+                            dst: result_reg,
+                            handle: handle_reg,
+                            span: *span,
+                        });
+                        if let Some(target_value) = target {
+                            ctx.store_value_to_stack(
+                                target_value,
+                                Operand::Register { id: result_reg },
+                            );
+                        }
+                        return Ok(());
+                    }
+                    "__rt_fiber_suspend_tag" => {
+                        let handle_reg = lower_value_to_reg(ctx, &args[0], *span);
+                        let result_reg = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::FiberSuspendTag {
+                            dst: result_reg,
+                            handle: handle_reg,
+                            span: *span,
+                        });
+                        if let Some(target_value) = target {
+                            ctx.store_value_to_stack(
+                                target_value,
+                                Operand::Register { id: result_reg },
+                            );
+                        }
+                        return Ok(());
+                    }
+                    "__rt_fiber_suspend_payload" => {
+                        let handle_reg = lower_value_to_reg(ctx, &args[0], *span);
+                        let result_reg = ctx.current_function_mut().new_register();
+                        ctx.add_instruction(Instruction::FiberSuspendPayload {
+                            dst: result_reg,
+                            handle: handle_reg,
+                            span: *span,
+                        });
+                        if let Some(target_value) = target {
+                            ctx.store_value_to_stack(
+                                target_value,
+                                Operand::Register { id: result_reg },
+                            );
+                        }
+                        return Ok(());
+                    }
+                    ext_name if ext_name.starts_with("__extern_") => {
+                        let symbol_name = ext_name
+                            .strip_prefix("__extern_")
+                            .unwrap_or(ext_name)
+                            .to_string();
+                        let arg_regs: Vec<crate::Register> = args
+                            .iter()
+                            .map(|arg| lower_value_to_reg(ctx, arg, *span))
+                            .collect();
+                        let is_void = symbol_name == "karte_rt_sys_eprintln";
+                        if is_void {
+                            ctx.add_instruction(Instruction::ExternCall {
+                                name: symbol_name,
+                                args: arg_regs,
+                                result: None,
+                                span: *span,
+                            });
+                            if let Some(target_value) = target {
+                                ctx.store_value_to_stack(
+                                    target_value,
+                                    Operand::Immediate { value: 0 },
+                                );
+                            }
+                        } else {
+                            let result_reg = ctx.current_function_mut().new_register();
+                            ctx.add_instruction(Instruction::ExternCall {
+                                name: symbol_name,
+                                args: arg_regs,
+                                result: Some(result_reg),
+                                span: *span,
+                            });
+                            if let Some(target_value) = target {
+                                ctx.store_value_to_stack(
+                                    target_value,
+                                    Operand::Register { id: result_reg },
+                                );
+                            }
+                        }
+                        return Ok(());
+                    }
                     "__runtime_string_concat" => {
                         // 字符串连接：生成 StringConcat LIR 指令
                         let left_op = ctx.lower_to_rvalue(&args[0]);
@@ -2115,13 +2504,17 @@ pub(super) fn lower_statement(
 
                 ctx.store_value_to_stack(target, Operand::Register { id: result_reg });
             } else {
-                // 默认模式: 使用 runtime bump allocator (Alloc 指令)
+                // 默认模式: 使用 runtime/inline Immix allocator (Alloc 指令)
                 let heap_addr_reg = ctx.current_function_mut().new_register();
+                let alloc_kind = match object_type.as_str() {
+                    "string" | "bytes" | "atomic" => AllocationType::HeapAtomic,
+                    _ => AllocationType::Heap,
+                };
                 ctx.add_instruction(Instruction::Alloc {
                     dst: heap_addr_reg,
                     size: *size,
                     alignment: 8,
-                    allocation_type: AllocationType::Heap,
+                    allocation_type: alloc_kind,
                     span: *span,
                 });
                 ctx.store_value_to_stack(target, Operand::Register { id: heap_addr_reg });
@@ -2430,5 +2823,48 @@ pub(super) fn lower_statement(
             "Statement type not yet implemented: {:?}",
             statement
         )]),
+    }
+}
+
+/// 若 MIR `Value` 带有浮点类型标注，返回其 `FloatKind`
+fn value_float_kind(val: &Value) -> Option<karte_hir::types::FloatKind> {
+    let ty = match val {
+        Value::Variable { ty, .. }
+        | Value::Number { ty, .. }
+        | Value::Boolean { ty, .. }
+        | Value::StringLiteral { ty, .. }
+        | Value::Temp { ty, .. }
+        | Value::Constructor { ty, .. }
+        | Value::QualifiedConstructor { ty, .. }
+        | Value::Struct { ty, .. }
+        | Value::Function { ty, .. }
+        | Value::Closure { ty, .. }
+        | Value::Reference { ty, .. } => ty.as_ref(),
+        Value::Unit => None,
+    };
+    match ty {
+        Some(karte_hir::Type::Float(kind)) => Some(*kind),
+        _ => None,
+    }
+}
+
+/// 将 MIR `Value` 降低为 LIR `Register`（非寄存器操作数先通过 `Move` 装载）
+fn lower_value_to_reg(
+    ctx: &mut LirLoweringContext,
+    val: &Value,
+    span: karte_diagnostics::Span,
+) -> crate::Register {
+    let op = ctx.lower_to_rvalue(val);
+    match op {
+        Operand::Register { id } => id,
+        other => {
+            let reg = ctx.current_function_mut().new_register();
+            ctx.add_instruction(Instruction::Move {
+                dst: reg,
+                src: other,
+                span,
+            });
+            reg
+        }
     }
 }

@@ -38,6 +38,7 @@ impl ExplicitJumpPass {
                 | Instruction::JumpGreaterEqual { .. }
                 | Instruction::JumpLess { .. }
                 | Instruction::JumpLessEqual { .. }
+                | Instruction::FloatBranch { .. }
                 | Instruction::Return { .. }
                 | Instruction::Panic { .. }
         )

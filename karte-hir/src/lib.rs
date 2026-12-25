@@ -11,6 +11,7 @@
 //! 这种表示是后续优化的基础，并将在 `mir` 阶段被降低（lower）为一个更线性的、基于控制流图的表示。
 
 pub mod ast;
+pub mod effects;
 pub mod errors;
 pub mod exhaustiveness;
 pub mod type_checker;
@@ -20,8 +21,18 @@ pub use ast::Parameter;
 
 // 重新导出常用类型，保持API兼容性
 pub use ast::*;
-pub use type_checker::{
-    type_check, type_check_for_lsp, type_check_with_context, type_check_with_context_and_maps,
-    LspTypeInfo, ModuleContext, TypeChecker,
+pub use effects::{
+    check_one_shot_linearity, contains_resume, is_tail_resumptive, EffectError, EffectId,
+    EffectRow, EffectRowUnifier, HandlerAnalysis, HandlerArmAnalysis, ResumeCount, RowVarId,
 };
-pub use types::{FloatKind, IntKind, Type, TypeVar};
+pub use exhaustiveness::{
+    check_deconstructed_exhaustiveness, check_exhaustiveness, check_exhaustiveness_with_guards,
+    format_missing_patterns, Constructor, DeconstructedPattern, ExhaustivenessResult,
+    PatternMatrix, Witness,
+};
+pub use type_checker::{
+    type_check, type_check_for_lsp, type_check_for_lsp_with_context, type_check_with_context,
+    type_check_with_context_and_maps, FunctionSignature, LetBindingInfo, LspTypeInfo,
+    ModuleContext, TypeChecker,
+};
+pub use types::{FloatKind, IntKind, Type, TypeScheme, TypeVar};

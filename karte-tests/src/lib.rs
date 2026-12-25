@@ -6,6 +6,7 @@ pub mod custom_types_tests;
 pub mod effect_tests;
 pub mod escape_analysis_tests;
 pub mod gc_integration_tests;
+pub mod hardening_e2e_tests;
 pub mod integration_tests;
 pub mod lexer_tests;
 pub mod logical_operators_tests;

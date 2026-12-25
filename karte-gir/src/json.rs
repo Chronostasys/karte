@@ -16,6 +16,7 @@ fn dtype_to_str(d: GirDType) -> &'static str {
         GirDType::I32 => "i32",
         GirDType::I64 => "i64",
         GirDType::F16 => "f16",
+        GirDType::BF16 => "bf16",
         GirDType::F64 => "f64",
     }
 }
@@ -26,6 +27,7 @@ fn str_to_dtype(s: &str) -> GirDType {
         "i32" => GirDType::I32,
         "i64" => GirDType::I64,
         "f16" => GirDType::F16,
+        "bf16" => GirDType::BF16,
         "f64" => GirDType::F64,
         _ => GirDType::F32, // 默认回退
     }

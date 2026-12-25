@@ -21,11 +21,16 @@ fn println_bool(b: bool) -> number {
 }
 
 fn debug(label: string, value: number) -> number {
-    print(label + ": " + to_string(value) + "\n")
+    let val_str = to_string(value);
+    let prefix = label + ": ";
+    let line = prefix + val_str;
+    print(line + "\n")
 }
 
 fn debug_string(label: string, value: string) -> number {
-    print(label + ": " + value + "\n")
+    let prefix = label + ": ";
+    let line = prefix + value;
+    print(line + "\n")
 }
 
 fn str_ptr(s: string) -> number {
@@ -36,6 +41,102 @@ fn str_len(s: string) -> number {
     mem_load64(unsafe_cast(s))
 }
 
+// ============================================================================
+// Cross-Platform File, Stderr, Env & Clock API (macOS ARM64 & Linux)
+// Backed by runtime sys_* intrinsics (supports arbitrary >64KB files)
+// ============================================================================
+
+fn read_file(path: string) -> Option<string> {
+    let res = sys_read_file(path);
+    let raw: number = unsafe_cast(res);
+    if raw == 0 {
+        None
+    } else {
+        Some(res)
+    }
+}
+
+fn read_file_or_empty(path: string) -> string {
+    let res = sys_read_file(path);
+    let raw: number = unsafe_cast(res);
+    if raw == 0 {
+        ""
+    } else {
+        res
+    }
+}
+
+fn write_file(path: string, content: string) -> bool {
+    sys_write_file(path, content) == 0
+}
+
+fn file_exists(path: string) -> bool {
+    sys_file_exists(path)
+}
+
+fn remove_file(path: string) -> bool {
+    sys_remove_file(path) == 0
+}
+
+fn eprintln(msg: string) -> () {
+    sys_eprintln(msg);
+}
+
+fn env_get(name: string) -> Option<string> {
+    let res = sys_env_get(name);
+    let raw: number = unsafe_cast(res);
+    if raw == 0 {
+        None
+    } else {
+        Some(res)
+    }
+}
+
+fn clock_ns() -> number {
+    sys_clock_ns()
+}
+
+// ============================================================================
+// Backwards-Compatible Legacy File Helpers (now cross-platform & >64KB safe)
+// ============================================================================
+
+fn file_read_all(path: string) -> number {
+    let res = sys_read_file(path);
+    let raw: number = unsafe_cast(res);
+    if raw == 0 {
+        return 0 - 1;
+    }
+    let n = len(res);
+    let padded = ((n + 7) / 8) * 8;
+    let buf = gc_alloc(padded + 8);
+    if buf == 0 {
+        return 0 - 1;
+    }
+    let src = raw + 8;
+    let mut i = 0;
+    while i < padded {
+        mem_store64(buf + i, mem_load64(src + i));
+        i = i + 8;
+    }
+    let rem = n % 8;
+    if rem != 0 {
+        let last_off = padded - 8;
+        let mask = (1 shl (rem * 8)) - 1;
+        mem_store64(buf + last_off, mem_load64(buf + last_off) bitand mask);
+    }
+    mem_store64(buf + padded, 0);
+    buf
+}
+
+fn file_write_all(path: string, content: string) -> number {
+    if sys_write_file(path, content) == 0 {
+        len(content)
+    } else {
+        0 - 1
+    }
+}
+
+// Low-level Linux x86_64 raw syscall wrappers (kept for legacy AOT compatibility)
 fn sys_write(fd: number, s: string) -> number {
     raw_syscall6(1, fd, str_ptr(s), str_len(s), 0, 0, 0)
 }
@@ -55,32 +156,3 @@ fn sys_open_mode(path: string, flags: number, mode: number) -> number {
 fn sys_close(fd: number) -> number {
     raw_syscall6(3, fd, 0, 0, 0, 0, 0)
 }
-
-fn file_read_all(path: string) -> number {
-    let fd = sys_open(path, 0);
-    if fd < 0 {
-        0 - 1
-    } else {
-        let buf = gc_alloc(65536);
-        let n = sys_read(fd, buf, 65535);
-        sys_close(fd);
-        if n < 0 {
-            0 - 1
-        } else {
-            mem_store64(buf + n, 0);
-            buf
-        }
-    }
-}
-
-fn file_write_all(path: string, content: string) -> number {
-    let fd = sys_open_mode(path, 65, 438);
-    if fd < 0 {
-        0 - 1
-    } else {
-        let n = sys_write(fd, content);
-        sys_close(fd);
-        n
-    }
-}
-

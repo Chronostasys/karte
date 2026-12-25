@@ -1,18 +1,20 @@
 module std.array
 
 fn array_new(cap: number) -> number {
-    let arr = gc_alloc(16 + cap * 8);
+    let actual_cap = if cap < 0 { 0 } else { cap };
+    let arr = gc_alloc(16 + actual_cap * 8);
     mem_store64(arr, 0);
-    mem_store64(arr + 8, cap);
+    mem_store64(arr + 8, actual_cap);
     arr
 }
 
 fn array_new_with(af: number, count: number) -> number {
-    let arr = gc_alloc(16 + count * 8);
-    mem_store64(arr, count);
-    mem_store64(arr + 8, count);
+    let n = if count < 0 { 0 } else { count };
+    let arr = gc_alloc(16 + n * 8);
+    mem_store64(arr, n);
+    mem_store64(arr + 8, n);
     let i = 0;
-    while i < count {
+    while i < n {
         mem_store64(arr + 16 + i * 8, af);
         i += 1
     };
@@ -39,7 +41,10 @@ fn array_push(arr: number, val: number) -> number {
         mem_store64(arr, alen + 1);
         arr
     } else {
-        let new_cap = if cap == 0 { 8 } else { cap + cap };
+        let new_cap = if cap <= 0 { 8 } else { cap + cap };
+        while new_cap <= alen {
+            new_cap = new_cap + new_cap
+        };
         let new_arr = gc_alloc(16 + new_cap * 8);
         mem_store64(new_arr + 8, new_cap);
         let i = 0;
@@ -54,11 +59,22 @@ fn array_push(arr: number, val: number) -> number {
 }
 
 fn array_get(arr: number, idx: number) -> number {
-    mem_load64(arr + 16 + idx * 8)
+    let alen = mem_load64(arr);
+    if idx < 0 || idx >= alen {
+        0
+    } else {
+        mem_load64(arr + 16 + idx * 8)
+    }
 }
 
 fn array_set(arr: number, idx: number, val: number) -> number {
-    mem_store64(arr + 16 + idx * 8, val);
+    let alen = mem_load64(arr);
+    if idx >= 0 && idx < alen {
+        mem_store64(arr + 16 + idx * 8, val);
+        0
+    } else {
+        0
+    };
     arr
 }
 
@@ -136,37 +152,46 @@ fn array_remove_at(arr: number, idx: number) -> number {
 
 fn array_insert_at(arr: number, idx: number, val: number) -> number {
     let alen = mem_load64(arr);
-    let cap = mem_load64(arr + 8);
-    let base = if alen >= cap {
-        let new_cap = if cap == 0 { 8 } else { cap + cap };
-        let new_arr = gc_alloc(16 + new_cap * 8);
-        mem_store64(new_arr + 8, new_cap);
-        let i = 0;
-        while i < alen {
-            mem_store64(new_arr + 16 + i * 8, mem_load64(arr + 16 + i * 8));
-            i += 1
-        };
-        new_arr
-    } else {
+    if idx < 0 || idx > alen {
         arr
-    };
-    let actual_len = mem_load64(base);
-    let i = actual_len;
-    while i > idx {
-        mem_store64(base + 16 + i * 8, mem_load64(base + 16 + (i - 1) * 8));
-        i -= 1
-    };
-    mem_store64(base + 16 + idx * 8, val);
-    mem_store64(base, actual_len + 1);
-    base
+    } else {
+        let cap = mem_load64(arr + 8);
+        let base = if alen >= cap {
+            let new_cap = if cap <= 0 { 8 } else { cap + cap };
+            while new_cap <= alen {
+                new_cap = new_cap + new_cap
+            };
+            let new_arr = gc_alloc(16 + new_cap * 8);
+            mem_store64(new_arr, alen);
+            mem_store64(new_arr + 8, new_cap);
+            let i = 0;
+            while i < alen {
+                mem_store64(new_arr + 16 + i * 8, mem_load64(arr + 16 + i * 8));
+                i += 1
+            };
+            new_arr
+        } else {
+            arr
+        };
+        let actual_len = mem_load64(base);
+        let i = actual_len;
+        while i > idx {
+            mem_store64(base + 16 + i * 8, mem_load64(base + 16 + (i - 1) * 8));
+            i -= 1
+        };
+        mem_store64(base + 16 + idx * 8, val);
+        mem_store64(base, actual_len + 1);
+        base
+    }
 }
 
 fn array_copy(arr: number) -> number {
     let alen = mem_load64(arr);
     let cap = mem_load64(arr + 8);
-    let new_arr = gc_alloc(16 + cap * 8);
+    let new_cap = if cap < alen { alen } else { cap };
+    let new_arr = gc_alloc(16 + new_cap * 8);
     mem_store64(new_arr, alen);
-    mem_store64(new_arr + 8, cap);
+    mem_store64(new_arr + 8, new_cap);
     let i = 0;
     while i < alen {
         mem_store64(new_arr + 16 + i * 8, mem_load64(arr + 16 + i * 8));
@@ -176,13 +201,16 @@ fn array_copy(arr: number) -> number {
 }
 
 fn array_copy_range(arr: number, start: number, end: number) -> number {
-    let alen = end - start;
+    let orig_len = mem_load64(arr);
+    let st = if start < 0 { 0 } else { start };
+    let en = if end > orig_len { orig_len } else { end };
+    let alen = if en > st { en - st } else { 0 };
     let new_arr = gc_alloc(16 + alen * 8);
     mem_store64(new_arr, alen);
     mem_store64(new_arr + 8, alen);
     let i = 0;
     while i < alen {
-        mem_store64(new_arr + 16 + i * 8, mem_load64(arr + 16 + (start + i) * 8));
+        mem_store64(new_arr + 16 + i * 8, mem_load64(arr + 16 + (st + i) * 8));
         i += 1
     };
     new_arr
@@ -208,7 +236,9 @@ fn array_join(arr: number, sep: string) -> string {
         let result = to_string(mem_load64(arr + 16));
         let i = 1;
         while i < alen {
-            let result = result + sep + to_string(mem_load64(arr + 16 + i * 8));
+            let elem = to_string(mem_load64(arr + 16 + i * 8));
+            let tmp = result + sep;
+            result = tmp + elem;
             i += 1
         };
         result
@@ -267,9 +297,17 @@ fn array_sort(arr: number) -> number {
         while i < alen {
             let key = mem_load64(arr + 16 + i * 8);
             let j = i - 1;
-            while j >= 0 && mem_load64(arr + 16 + j * 8) > key {
-                mem_store64(arr + 16 + (j + 1) * 8, mem_load64(arr + 16 + j * 8));
-                j -= 1
+            let shifting = true;
+            while j >= 0 && shifting {
+                let cur = mem_load64(arr + 16 + j * 8);
+                if cur > key {
+                    mem_store64(arr + 16 + (j + 1) * 8, cur);
+                    j -= 1;
+                    0
+                } else {
+                    shifting = false;
+                    0
+                }
             };
             mem_store64(arr + 16 + (j + 1) * 8, key);
             i += 1
@@ -304,31 +342,43 @@ fn array_count(arr: number, val: number) -> number {
 }
 
 fn array_swap(arr: number, i: number, j: number) -> number {
-    let tmp = mem_load64(arr + 16 + i * 8);
-    mem_store64(arr + 16 + i * 8, mem_load64(arr + 16 + j * 8));
-    mem_store64(arr + 16 + j * 8, tmp);
+    let alen = mem_load64(arr);
+    if i >= 0 && i < alen && j >= 0 && j < alen {
+        let tmp = mem_load64(arr + 16 + i * 8);
+        mem_store64(arr + 16 + i * 8, mem_load64(arr + 16 + j * 8));
+        mem_store64(arr + 16 + j * 8, tmp);
+        0
+    } else {
+        0
+    };
     arr
 }
 
 fn array_resize(arr: number, new_len: number) -> number {
+    let target_len = if new_len < 0 { 0 } else { new_len };
     let alen = mem_load64(arr);
     let cap = mem_load64(arr + 8);
-    if new_len <= cap {
-        mem_store64(arr, new_len);
+    if target_len <= cap {
+        let i = alen;
+        while i < target_len {
+            mem_store64(arr + 16 + i * 8, 0);
+            i += 1
+        };
+        mem_store64(arr, target_len);
         arr
     } else {
-        let new_arr = gc_alloc(16 + new_len * 8);
-        mem_store64(new_arr + 8, new_len);
+        let new_arr = gc_alloc(16 + target_len * 8);
+        mem_store64(new_arr + 8, target_len);
         let i = 0;
         while i < alen {
             mem_store64(new_arr + 16 + i * 8, mem_load64(arr + 16 + i * 8));
             i += 1
         };
-        while i < new_len {
+        while i < target_len {
             mem_store64(new_arr + 16 + i * 8, 0);
             i += 1
         };
-        mem_store64(new_arr, new_len);
+        mem_store64(new_arr, target_len);
         new_arr
     }
 }
@@ -341,7 +391,10 @@ fn array_append(arr: number, other: number) -> number {
     let base = if new_len <= cap {
         arr
     } else {
-        let new_cap = cap + cap;
+        let new_cap = if cap <= 0 { 8 } else { cap + cap };
+        while new_cap < new_len {
+            new_cap = new_cap + new_cap
+        };
         let new_arr = gc_alloc(16 + new_cap * 8);
         mem_store64(new_arr + 8, new_cap);
         let i = 0;
@@ -365,10 +418,13 @@ fn array_to_string(arr: number) -> string {
     if alen == 0 {
         "[]"
     } else {
-        let result = "[" + to_string(mem_load64(arr + 16));
+        let first = to_string(mem_load64(arr + 16));
+        let result = "[" + first;
         let i = 1;
         while i < alen {
-            let result = result + ", " + to_string(mem_load64(arr + 16 + i * 8));
+            let elem = to_string(mem_load64(arr + 16 + i * 8));
+            let tmp = result + ", ";
+            result = tmp + elem;
             i += 1
         };
         result + "]"

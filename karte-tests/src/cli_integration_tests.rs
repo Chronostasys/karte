@@ -5262,7 +5262,8 @@ fn main() -> number {
     match 2 {
         0 => { sum = sum + 10 },
         1 => { sum = sum + 20 },
-        2 => { sum = sum + 30 }
+        2 => { sum = sum + 30 },
+        _ => {}
     };
     sum
 }";
@@ -5435,9 +5436,11 @@ fn main() -> number {
     match 0 {
         0 => {
             match 0 {
-                0 => { 11 }
+                0 => { 11 },
+                _ => { 0 }
             }
-        }
+        },
+        _ => { 0 }
     }
 }";
         let (tokens, _) = tokenize(code);
@@ -5503,7 +5506,8 @@ fn main() -> number {
                 sum = sum + 1;
                 i = i + 1
             }
-        }
+        },
+        _ => {}
     };
     sum
 }";
@@ -8085,7 +8089,7 @@ fn apply_twice(f, init: number) -> number {
 }
 fn main() -> number {
     let counter = 0;
-    let inc = || {
+    let inc = |_x: number| {
         counter += 1;
         counter
     };

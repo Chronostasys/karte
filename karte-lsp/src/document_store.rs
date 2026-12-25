@@ -62,4 +62,12 @@ impl DocumentStore {
     pub fn first_source(&self) -> Option<&str> {
         self.documents.values().next().map(|d| d.content.as_str())
     }
+
+    /// 获取当前所有打开文档的 URI -> 内容快照（供跨文件分析使用）
+    pub fn snapshot(&self) -> HashMap<Url, String> {
+        self.documents
+            .iter()
+            .map(|(uri, doc)| (uri.clone(), doc.content.clone()))
+            .collect()
+    }
 }

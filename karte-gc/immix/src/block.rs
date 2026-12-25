@@ -66,8 +66,8 @@ pub(crate) mod immix_obj;
 #[repr(C)]
 pub struct Block {
     /// 第一个hole的起始地址
-    cursor: *mut u8,
-    hole_end: *mut u8,
+    pub(crate) cursor: *mut u8,
+    pub(crate) hole_end: *mut u8,
     end: *mut u8,
     available_line_num: usize,
     /// 洞的数量

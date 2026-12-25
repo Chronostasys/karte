@@ -1,29 +1,64 @@
 module std.result
 
-fn is_ok(r: Result<number, string>) -> bool {
+fn is_ok<T, E>(r: Result<T, E>) -> bool {
     match r {
         Ok(_) => true,
         Err(_) => false,
     }
 }
 
-fn is_err(r: Result<number, string>) -> bool {
+fn is_err<T, E>(r: Result<T, E>) -> bool {
     match r {
         Ok(_) => false,
         Err(_) => true,
     }
 }
 
-fn unwrap(r: Result<number, string>) -> number {
-    match r {
-        Ok(x) => x,
-        Err(_) => 0,
-    }
-}
-
-fn unwrap_or(r: Result<number, string>, default: number) -> number {
+fn unwrap_or<T, E>(r: Result<T, E>, default: T) -> T {
     match r {
         Ok(x) => x,
         Err(_) => default,
+    }
+}
+
+fn map_ok<T, U, E>(r: Result<T, E>, f: fn(T) -> U) -> Result<U, E> {
+    match r {
+        Ok(x) => Ok(f(x)),
+        Err(e) => Err(e),
+    }
+}
+
+fn map_err<T, E, F>(r: Result<T, E>, f: fn(E) -> F) -> Result<T, F> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(e) => Err(f(e)),
+    }
+}
+
+fn is_some<T>(o: Option<T>) -> bool {
+    match o {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn is_none<T>(o: Option<T>) -> bool {
+    match o {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn unwrap_opt_or<T>(o: Option<T>, default: T) -> T {
+    match o {
+        Some(x) => x,
+        None => default,
+    }
+}
+
+fn map_opt<T, U>(o: Option<T>, f: fn(T) -> U) -> Option<U> {
+    match o {
+        Some(x) => Some(f(x)),
+        None => None,
     }
 }

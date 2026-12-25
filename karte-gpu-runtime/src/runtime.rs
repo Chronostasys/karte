@@ -1,22 +1,25 @@
-//! GPU 运行时抽象层
+//! Backend-agnostic GPU runtime abstraction layer.
 //!
-//! 统一 CUDA 和 OpenCL 后端的运行时接口，
-//! 使上层代码不感知具体 GPU 厂商。
+//! Provides `LaunchConfig`, `GpuRuntime`, and automatic backend detection across
+//! NVIDIA CUDA and vendor-neutral OpenCL 2.1+ runtimes.
 
 use std::ffi::c_void;
 
-/// Kernel 启动配置
-#[derive(Debug, Clone, Copy)]
+use crate::error::GpuError;
+
+/// Kernel launch grid/block configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchConfig {
-    /// Grid 维度
+    /// Grid dimensions `(x, y, z)` in blocks.
     pub grid: (usize, usize, usize),
-    /// Block 维度
+    /// Block (work-group) dimensions `(x, y, z)` in threads.
     pub block: (usize, usize, usize),
-    /// 共享内存大小（字节）
+    /// Dynamic shared/local memory in bytes.
     pub shared_mem: usize,
 }
 
 impl LaunchConfig {
+    /// 1D launch configuration `(grid, 1, 1)` x `(block, 1, 1)`.
     pub fn new(grid: usize, block: usize) -> Self {
         Self {
             grid: (grid, 1, 1),
@@ -25,6 +28,7 @@ impl LaunchConfig {
         }
     }
 
+    /// 2D launch configuration `(grid.0, grid.1, 1)` x `(block.0, block.1, 1)`.
     pub fn new_2d(grid: (usize, usize), block: (usize, usize)) -> Self {
         Self {
             grid: (grid.0, grid.1, 1),
@@ -33,56 +37,97 @@ impl LaunchConfig {
         }
     }
 
+    /// 3D launch configuration.
+    pub fn new_3d(grid: (usize, usize, usize), block: (usize, usize, usize)) -> Self {
+        Self {
+            grid,
+            block,
+            shared_mem: 0,
+        }
+    }
+
+    /// Set dynamic shared memory size in bytes.
     pub fn with_shared_mem(mut self, bytes: usize) -> Self {
         self.shared_mem = bytes;
         self
     }
 
-    /// 全局线程总数
+    /// Total number of launched GPU threads.
     pub fn total_threads(&self) -> usize {
-        self.grid.0 * self.grid.1 * self.grid.2
-            * self.block.0 * self.block.1 * self.block.2
+        self.grid.0
+            * self.grid.1
+            * self.grid.2
+            * self.block.0
+            * self.block.1
+            * self.block.2
+    }
+
+    /// Validate that all grid and block dimensions are non-zero and fit in 32-bit driver fields.
+    pub fn validate(&self) -> Result<(), GpuError> {
+        if self.grid.0 == 0 || self.grid.1 == 0 || self.grid.2 == 0 {
+            return Err(GpuError::InvalidArgument(format!(
+                "grid dimensions must be non-zero, got {:?}",
+                self.grid
+            )));
+        }
+        if self.block.0 == 0 || self.block.1 == 0 || self.block.2 == 0 {
+            return Err(GpuError::InvalidArgument(format!(
+                "block dimensions must be non-zero, got {:?}",
+                self.block
+            )));
+        }
+        let max_u32 = u32::MAX as usize;
+        if self.grid.0 > max_u32
+            || self.grid.1 > max_u32
+            || self.grid.2 > max_u32
+            || self.block.0 > max_u32
+            || self.block.1 > max_u32
+            || self.block.2 > max_u32
+            || self.shared_mem > max_u32
+        {
+            return Err(GpuError::InvalidArgument(
+                "launch configuration exceeds 32-bit driver limits".to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 
-/// 已加载的 GPU 模块句柄
+/// Raw opaque handle for a loaded GPU module or kernel function.
 pub type ModuleHandle = *mut c_void;
 
-/// GPU 运行时抽象 — 后端无关的统一接口
-///
-/// 无论底层是 CUDA (NVIDIA) 还是 OpenCL (AMD/Intel)，
-/// 上层代码通过此 trait 操作 GPU。
+/// Backend-agnostic GPU runtime interface implemented by `CudaRuntime` and `OpenClRuntime`.
 pub trait GpuRuntime: Send + Sync {
-    /// 后端名称: "cuda" / "opencl"
+    /// Backend name: `"cuda"` or `"opencl"`.
     fn backend_name(&self) -> &str;
 
-    /// 初始化运行时
+    /// Initialize the runtime and acquire device/context resources.
     fn init(&self) -> Result<(), String>;
 
-    /// 检测后端是否可用（不初始化）
+    /// Check whether this backend has a working driver and device available.
     fn is_available(&self) -> bool;
 
-    /// 分配 GPU 内存，返回设备地址
+    /// Allocate `nbytes` of device memory, returning an opaque device address / handle.
     fn alloc(&self, nbytes: usize) -> Result<u64, String>;
 
-    /// 释放 GPU 内存
+    /// Free device memory previously allocated by `alloc`.
     fn free(&self, ptr: u64) -> Result<(), String>;
 
-    /// Host → Device 拷贝
+    /// Host -> Device copy.
     fn h2d(&self, dst: u64, src: *const u8, nbytes: usize) -> Result<(), String>;
 
-    /// Device → Host 拷贝
+    /// Device -> Host copy.
     fn d2h(&self, dst: *mut u8, src: u64, nbytes: usize) -> Result<(), String>;
 
-    /// 加载内核模块
-    /// - CUDA: data 是 PTX 文本 (UTF-8 bytes)
-    /// - OpenCL: data 是 OpenCL C 源码 (UTF-8 bytes) 或 SPIR-V 二进制
+    /// Load a compiled module:
+    /// - CUDA: PTX UTF-8 text or CUBIN/fatbin bytes
+    /// - OpenCL: SPIR-V binary bytes (magic `0x07230203`) or OpenCL C source text
     fn load_module(&self, data: &[u8]) -> Result<ModuleHandle, String>;
 
-    /// 从已加载模块获取 kernel 函数句柄
+    /// Resolve a named kernel entry point from a loaded module.
     fn get_kernel(&self, module: &ModuleHandle, name: &str) -> Result<ModuleHandle, String>;
 
-    /// 启动 kernel
+    /// Launch a kernel asynchronously with 64-bit scalar/pointer arguments.
     fn launch(
         &self,
         kernel: &ModuleHandle,
@@ -90,20 +135,18 @@ pub trait GpuRuntime: Send + Sync {
         args: &[u64],
     ) -> Result<(), String>;
 
-    /// 同步等待上一批操作完成
+    /// Synchronize pending operations on the runtime's default context/queue.
     fn synchronize(&self) -> Result<(), String>;
 }
 
-/// 全局 GPU 后端检测 — 返回可用后端列表
+/// Detect all GPU backends available on the current machine (order: CUDA, then OpenCL).
 pub fn detect_available_backends() -> Vec<&'static str> {
     let mut backends = Vec::new();
 
-    // 检测 CUDA
     if crate::ffi::is_cuda_available() {
         backends.push("cuda");
     }
 
-    // 检测 OpenCL
     if crate::opencl::ffi::is_opencl_available() {
         backends.push("opencl");
     }
@@ -111,7 +154,7 @@ pub fn detect_available_backends() -> Vec<&'static str> {
     backends
 }
 
-/// 自动选择最佳后端
+/// Select the preferred available GPU backend, or `None` if no GPU driver/device is found.
 pub fn auto_select_backend() -> Option<&'static str> {
     detect_available_backends().first().copied()
 }

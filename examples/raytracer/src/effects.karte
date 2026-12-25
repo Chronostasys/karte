@@ -1,0 +1,75 @@
+module effects
+
+// One-Shot Algebraic Effects for the Ray Tracer:
+//   - `Rng`: eliminates `&mut rng` plumbing across camera, sampling, materials, and integrator
+//   - `Progress`: decouples scanline progress reporting from pure rendering math
+
+import vec3::{Vec3, vec3, vec_length_sq, vec_unit}
+
+effect Rng {
+    fn next_f64() -> f64
+}
+
+effect Progress {
+    fn scanline_done(done: number, total: number) -> ()
+}
+
+// Fast 64-bit LCG + XOR-shift bit-mixer stored in a GC-managed cell.
+// Full 2^64 period, deterministic, produces uniform f64 in [0.0, 1.0).
+fn prng_new(seed: number) -> number {
+    let cell = gc_alloc(8);
+    mem_store64(cell, seed);
+    cell
+}
+
+fn prng_next_f64(cell: number) -> f64 {
+    let s = mem_load64(cell) * 6364136223846793005 + 1442695040888963407;
+    mem_store64(cell, s);
+    let mixed = s bitxor (s shr 33);
+    let u = (mixed shr 11) bitand 9007199254740991;
+    (u as f64) / 9007199254740992.0
+}
+
+fn rand_f64() -> f64 with Rng {
+    perform Rng.next_f64()
+}
+
+fn rand_range(lo: f64, hi: f64) -> f64 with Rng {
+    lo + (hi - lo) * perform Rng.next_f64()
+}
+
+fn random_in_unit_sphere() -> Vec3 with Rng {
+    let mut tries = 0;
+    while tries < 32 {
+        let p = vec3(
+            rand_range(-1.0, 1.0),
+            rand_range(-1.0, 1.0),
+            rand_range(-1.0, 1.0)
+        );
+        if vec_length_sq(p) < 1.0 {
+            return p;
+        }
+        tries = tries + 1;
+    }
+    vec3(0.0, 0.5, 0.0)
+}
+
+fn random_unit_vector() -> Vec3 with Rng {
+    vec_unit(random_in_unit_sphere())
+}
+
+fn random_in_unit_disk() -> Vec3 with Rng {
+    let mut tries = 0;
+    while tries < 32 {
+        let p = vec3(rand_range(-1.0, 1.0), rand_range(-1.0, 1.0), 0.0);
+        if vec_length_sq(p) < 1.0 {
+            return p;
+        }
+        tries = tries + 1;
+    }
+    vec3(0.0, 0.0, 0.0)
+}
+
+fn report_scanline(done: number, total: number) -> () with Progress {
+    perform Progress.scanline_done(done, total);
+}

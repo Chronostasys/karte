@@ -7,8 +7,17 @@ id = "std.math"
 path = "math.karte"
 
 [[modules]]
+id = "std.vec"
+path = "vec.karte"
+
+[[modules]]
+id = "std.map"
+path = "map.karte"
+
+[[modules]]
 id = "std.list"
 path = "list.karte"
+deps = ["std.vec"]
 
 [[modules]]
 id = "std.algorithm"

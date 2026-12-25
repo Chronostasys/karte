@@ -10,8 +10,8 @@ karte-mir = { path = "../karte-mir" }
 karte-diagnostics = { path = "../karte-diagnostics" }
 
 # 基础依赖
-log = "0.4"
-thiserror = "2.0"
+log.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-env_logger = "0.11"
+env_logger.workspace = true

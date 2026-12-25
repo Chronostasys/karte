@@ -1,3 +1,4 @@
+use crate::effects::EffectError;
 use crate::types::{Type, TypeVar};
 use karte_diagnostics::Span;
 use std::fmt;
@@ -110,6 +111,17 @@ pub enum TypeCheckError {
     /// 不可达代码（在 return/break/continue 后的代码）
     UnreachableCode {
         after_control_flow: String,
+        span: Span,
+    },
+    /// 非法控制流（例如循环外的 break/continue 或函数外的 return）
+    InvalidControlFlow {
+        keyword: String,
+        message: String,
+        span: Span,
+    },
+    /// 代数效应系统错误（行不匹配、未处理效应、multi-shot resume、kernel 效应等）
+    EffectError {
+        error: EffectError,
         span: Span,
     },
 }
@@ -280,6 +292,12 @@ impl fmt::Display for TypeCheckError {
             TypeCheckError::UnreachableCode { after_control_flow, .. } => {
                 write!(f, "不可达代码: {} 后的代码永远不会执行", after_control_flow)
             }
+            TypeCheckError::InvalidControlFlow { message, .. } => {
+                write!(f, "非法控制流: {}", message)
+            }
+            TypeCheckError::EffectError { error, .. } => {
+                write!(f, "效应错误: {}", error)
+            }
         }
     }
 }
@@ -334,7 +352,9 @@ impl TypeCheckError {
             | TypeCheckError::BuiltinFunctionError { span, .. }
             | TypeCheckError::InvalidMainReturnType { span, .. }
             | TypeCheckError::NonExhaustiveMatch { span, .. }
-            | TypeCheckError::UnreachableCode { span, .. } => *span,
+            | TypeCheckError::UnreachableCode { span, .. }
+            | TypeCheckError::InvalidControlFlow { span, .. }
+            | TypeCheckError::EffectError { span, .. } => *span,
         }
     }
 
@@ -364,6 +384,8 @@ impl TypeCheckError {
             TypeCheckError::IndexOutOfBounds { .. } => "E021",
             TypeCheckError::CannotInferType { .. } => "E022",
             TypeCheckError::UnreachableCode { .. } => "E023",
+            TypeCheckError::InvalidControlFlow { .. } => "E024",
+            TypeCheckError::EffectError { .. } => "E025",
         }
     }
 }

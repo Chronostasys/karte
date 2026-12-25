@@ -5,11 +5,12 @@
 //!
 //! 安全性保证：
 //! - 仅传播虚拟寄存器（Physical 寄存器不传播）
-//! - 寄存器被重定义时立即清除映射
-//! - Store-Load 传播时追踪地址和值的变更
-//! - 控制流标签/跳转时清空映射（保守安全）
-//! - Call/CallIndirect 清空 Store-Load 映射（可能修改任意内存）
+//! - 所有可能定义寄存器的指令均触发精确失效
+//! - 不向 Phi 指令传播（Phi 操作数属于前驱基本块）
+//! - 控制流标签、跳转、Effect 指令处清空映射（保守安全）
+//! - Store-Load 转发在 Call/Syscall/Effect/非同类 Store 处清空，并在不同基址 Store64 时按别名保守失效
 
+use super::instruction_info;
 use super::instruction_transformer::IndexInstructionTransformer;
 use super::{AnalysisManager, FunctionPass, PassResult};
 use crate::{Instruction, LirFunction, Operand, Register};
@@ -19,140 +20,99 @@ fn is_physical(reg: Register) -> bool {
     matches!(reg, Register::Physical(_))
 }
 
-/// 获取指令中所有被定义（写入）的寄存器
+/// 获取指令中所有被定义（写入）的寄存器（委托至权威的 `instruction_info`）
 fn defs(instr: &Instruction) -> Vec<Register> {
-    match instr {
-        Instruction::Move { dst, .. } => vec![*dst],
-        Instruction::Load64 { dst, .. } => vec![*dst],
-        Instruction::Add { dst, .. } | Instruction::Sub { dst, .. } | Instruction::Mul { dst, .. }
-        | Instruction::Div { dst, .. } | Instruction::Mod { dst, .. }
-        | Instruction::BitAnd { dst, .. } | Instruction::BitOr { dst, .. }
-        | Instruction::BitXor { dst, .. } | Instruction::BitNot { dst, .. }
-        | Instruction::IntCast { dst, .. } | Instruction::ShiftLeft { dst, .. }
-        | Instruction::ShiftRight { dst, .. } | Instruction::CompareSet { dst, .. }
-        | Instruction::Alloc { dst, .. } | Instruction::LoadGlobal { dst, .. }
-        | Instruction::Phi { dst, .. } | Instruction::StructAlloc { dst, .. }
-        | Instruction::StructFieldLoad { dst, .. } | Instruction::StructFieldAddr { dst, .. }
-        | Instruction::StringConcat { dst, .. } | Instruction::StringEqual { dst, .. }
-        | Instruction::StringCharAt { dst, .. } | Instruction::StringSubstring { dst, .. }
-        | Instruction::StringCompare { dst, .. } | Instruction::CharToString { dst, .. }
-        | Instruction::GcAlloc { dst, .. } | Instruction::MemLoad64 { dst, .. }
-        | Instruction::ToString { dst, .. } => vec![*dst],
-        Instruction::Call { result, .. } | Instruction::CallIndirect { result, .. } => {
-            result.map(|r| vec![r]).unwrap_or_default()
-        }
-        Instruction::LoadPair { dst1, dst2, .. } => vec![*dst1, *dst2],
-        _ => vec![],
-    }
-}
-
-/// 获取指令中所有被使用（读取）的寄存器
-fn uses_regs(instr: &Instruction) -> Vec<Register> {
-    match instr {
-        Instruction::Move { src, .. } => op_regs(src),
-        Instruction::Store64 { addr, src, .. } => {
-            let mut r = op_regs(src); r.push(*addr); r
-        }
-        Instruction::Add { src1, src2, .. } | Instruction::Sub { src1, src2, .. }
-        | Instruction::Mul { src1, src2, .. } | Instruction::Div { src1, src2, .. }
-        | Instruction::Mod { src1, src2, .. } | Instruction::BitAnd { src1, src2, .. }
-        | Instruction::BitOr { src1, src2, .. } | Instruction::BitXor { src1, src2, .. }
-        | Instruction::ShiftLeft { src1, src2, .. } | Instruction::ShiftRight { src1, src2, .. } => {
-            let mut r = op_regs(src1); r.extend(op_regs(src2)); r
-        }
-        Instruction::BitNot { src, .. } | Instruction::IntCast { src, .. } => op_regs(src),
-        Instruction::Compare { src1, src2, .. } => {
-            let mut r = op_regs(src1); r.extend(op_regs(src2)); r
-        }
-        Instruction::Call { args, arg_operands, .. } => {
-            let mut r: Vec<_> = args.iter().copied().collect();
-            for op in arg_operands { r.extend(op_regs(op)); }
-            r
-        }
-        Instruction::CallIndirect { function_register, args, arg_operands, .. } => {
-            let mut r = vec![*function_register];
-            r.extend(args.iter().copied());
-            for op in arg_operands { r.extend(op_regs(op)); }
-            r
-        }
-        Instruction::Return { value, .. } => value.map(|r| vec![r]).unwrap_or_default(),
-        Instruction::Phi { incoming, .. } => {
-            incoming.iter().flat_map(|(_, v)| op_regs(v)).collect()
-        }
-        Instruction::StructFieldStore { struct_addr, src, .. } => {
-            let mut r = vec![*struct_addr]; r.extend(op_regs(src)); r
-        }
-        Instruction::StructFieldAddr { struct_addr, .. } => vec![*struct_addr],
-        Instruction::MemStore64 { addr, value, .. } => vec![*addr, *value],
-        Instruction::MemLoad64 { addr, .. } => vec![*addr],
-        _ => vec![],
-    }
-}
-
-fn op_regs(op: &Operand) -> Vec<Register> {
-    match op {
-        Operand::Register { id } => vec![*id],
-        _ => vec![],
-    }
+    instruction_info::defined_registers(instr)
 }
 
 /// 替换操作数中的寄存器引用
 fn replace_op(op: &mut Operand, from: Register, to: &Operand) -> bool {
     if let Operand::Register { id } = op {
-        if *id == from { *op = to.clone(); return true; }
+        if *id == from {
+            *op = to.clone();
+            return true;
+        }
     }
     false
 }
 
-/// 替换指令中 src 操作数（不碰 dst）
+/// 替换指令中安全的 src Operand（不碰 dst，不碰 Phi，不破坏 Call args/arg_operands 一致性）
 fn replace_uses(instr: &mut Instruction, from: Register, to: &Operand) -> bool {
     let mut c = false;
     match instr {
         Instruction::Move { src, .. } => c |= replace_op(src, from, to),
-        Instruction::Store64 { src, .. } => c |= replace_op(src, from, to),
-        Instruction::Add { src1, src2, .. } | Instruction::Sub { src1, src2, .. }
-        | Instruction::Mul { src1, src2, .. } | Instruction::Div { src1, src2, .. }
-        | Instruction::Mod { src1, src2, .. } | Instruction::BitAnd { src1, src2, .. }
-        | Instruction::BitOr { src1, src2, .. } | Instruction::BitXor { src1, src2, .. }
-        | Instruction::ShiftLeft { src1, src2, .. } | Instruction::ShiftRight { src1, src2, .. } => {
+        Instruction::Store64 { src, .. }
+        | Instruction::Store32 { src, .. }
+        | Instruction::Store8 { src, .. } => c |= replace_op(src, from, to),
+        Instruction::Add { src1, src2, .. }
+        | Instruction::Sub { src1, src2, .. }
+        | Instruction::Mul { src1, src2, .. }
+        | Instruction::Div { src1, src2, .. }
+        | Instruction::Mod { src1, src2, .. }
+        | Instruction::BitAnd { src1, src2, .. }
+        | Instruction::BitOr { src1, src2, .. }
+        | Instruction::BitXor { src1, src2, .. }
+        | Instruction::ShiftLeft { src1, src2, .. }
+        | Instruction::ShiftRight { src1, src2, .. }
+        | Instruction::Compare { src1, src2, .. }
+        | Instruction::CompareSet { src1, src2, .. } => {
             c |= replace_op(src1, from, to);
             c |= replace_op(src2, from, to);
         }
-        Instruction::BitNot { src, .. } | Instruction::IntCast { src, .. } => c |= replace_op(src, from, to),
-        Instruction::Compare { src1, src2, .. } => {
+        Instruction::BitNot { src, .. }
+        | Instruction::IntCast { src, .. }
+        | Instruction::FloatNeg { src, .. }
+        | Instruction::FloatSqrt { src, .. }
+        | Instruction::IntToFloat { src, .. }
+        | Instruction::FloatToInt { src, .. }
+        | Instruction::FloatCast { src, .. } => {
+            c |= replace_op(src, from, to)
+        }
+        Instruction::FloatAdd { src1, src2, .. }
+        | Instruction::FloatSub { src1, src2, .. }
+        | Instruction::FloatMul { src1, src2, .. }
+        | Instruction::FloatDiv { src1, src2, .. }
+        | Instruction::FloatCompareSet { src1, src2, .. }
+        | Instruction::FloatBranch { src1, src2, .. } => {
             c |= replace_op(src1, from, to);
             c |= replace_op(src2, from, to);
         }
-        Instruction::Call { arg_operands, .. } => {
-            for a in arg_operands { c |= replace_op(a, from, to); }
+        Instruction::Call {
+            args, arg_operands, ..
         }
-        Instruction::CallIndirect { arg_operands, .. } => {
-            for a in arg_operands { c |= replace_op(a, from, to); }
+        | Instruction::CallIndirect {
+            args, arg_operands, ..
+        } => {
+            // 仅在 args 为空（降级前纯 arg_operands 形式）时传播，避免与 args 失步
+            if args.is_empty() {
+                for a in arg_operands {
+                    c |= replace_op(a, from, to);
+                }
+            }
         }
         Instruction::Return { value, .. } => {
             if let Some(r) = value {
                 if *r == from {
                     if let Operand::Register { id } = to {
-                        *value = Some(*id);
-                        c = true;
+                        if !is_physical(*id) {
+                            *value = Some(*id);
+                            c = true;
+                        }
                     }
                 }
             }
         }
-        Instruction::Phi { incoming, .. } => {
-            for (_, v) in incoming.iter_mut() { c |= replace_op(v, from, to); }
-        }
         Instruction::StructFieldStore { src, .. } => c |= replace_op(src, from, to),
-        Instruction::MemLoad64 { addr, .. } => {
-            // MemLoad64 addr 是 Register 不是 Operand，不能传播
-            let _ = (addr, from, to);
-        }
-        Instruction::MemStore64 { .. } => {
-            // MemStore64 的 value 是 Register 不是 Operand，不能传播
-        }
+        // Phi 的 incoming 属于前驱块，不能使用当前块的 copy_map 替换
+        Instruction::Phi { .. } => {}
         _ => {}
     }
     c
+}
+
+/// 判断指令是否是控制流边界（委托至权威的 `instruction_info`）
+fn is_control_flow_boundary(instr: &Instruction) -> bool {
+    instruction_info::is_control_flow_boundary(instr)
 }
 
 // ============================================================
@@ -162,63 +122,76 @@ fn replace_uses(instr: &mut Instruction, from: Register, to: &Operand) -> bool {
 pub struct CopyPropagation;
 
 impl CopyPropagation {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
 
     fn optimize_function(&self, function: &mut LirFunction) -> bool {
         use std::collections::HashMap;
         let mut changed = false;
         let mut transformer = IndexInstructionTransformer::new();
         let mut copy_map: HashMap<Register, Operand> = HashMap::new();
+        // 反向索引：src_reg -> 引用该 src_reg 的 dst_reg 列表，使 def 失效达到均摊 O(1)
+        let mut rev_map: HashMap<Register, Vec<Register>> = HashMap::new();
 
         for (i, instr) in function.instructions.iter().enumerate() {
-            // 基本块边界：清空
-            if matches!(instr, Instruction::Label { .. } | Instruction::Jump { .. }) {
+            if is_control_flow_boundary(instr) {
                 copy_map.clear();
+                rev_map.clear();
+                continue;
             }
 
-            // 替换使用
+            // O(1) 仅查询当前指令实际使用的寄存器（不修改 Phi）
             let mut new_instr = instr.clone();
             let mut instr_changed = false;
-            for (&from_reg, to_op) in &copy_map {
-                if uses_regs(&new_instr).contains(&from_reg) && !defs(&new_instr).contains(&from_reg) {
-                    instr_changed |= replace_uses(&mut new_instr, from_reg, to_op);
+            if !matches!(instr, Instruction::Phi { .. }) && !copy_map.is_empty() {
+                let mut used = instruction_info::used_registers(&new_instr);
+                used.sort_by_key(|r| r.id());
+                used.dedup();
+                for from_reg in used {
+                    if let Some(to_op) = copy_map.get(&from_reg) {
+                        instr_changed |= replace_uses(&mut new_instr, from_reg, to_op);
+                    }
                 }
             }
             if instr_changed {
-                transformer.replace(i, new_instr);
+                transformer.replace(i, new_instr.clone());
                 changed = true;
             }
 
-            // 清除被重定义的映射
-            for def_reg in defs(instr) {
+            // 均摊 O(1) 清除被重定义的寄存器及其反向引用
+            for def_reg in defs(&new_instr) {
                 copy_map.remove(&def_reg);
-                copy_map.retain(|_, v| if let Operand::Register { id } = v { *id != def_reg } else { true });
-            }
-
-            // Move: 建立映射（含传递闭包）
-            if let Instruction::Move { dst, src, .. } = instr {
-                if !is_physical(*dst) {
-                    let eff = if let Operand::Register { id } = src {
-                        copy_map.get(id).cloned().unwrap_or_else(|| src.clone())
-                    } else {
-                        src.clone()
-                    };
-                    match &eff {
-                        Operand::Register { id } if !is_physical(*id) && *id != *dst => {
-                            copy_map.insert(*dst, eff);
+                if let Some(dependents) = rev_map.remove(&def_reg) {
+                    for dep in dependents {
+                        if let Some(Operand::Register { id }) = copy_map.get(&dep) {
+                            if *id == def_reg {
+                                copy_map.remove(&dep);
+                            }
                         }
-                        Operand::Immediate { .. } => {
-                            copy_map.insert(*dst, eff);
-                        }
-                        _ => {}
                     }
                 }
             }
 
-            // Call 可能修改物理寄存器
-            if matches!(instr, Instruction::Call { .. } | Instruction::CallIndirect { .. }) {
-                copy_map.retain(|r, _| !is_physical(*r));
+            // Move: 仅建立虚拟寄存器到虚拟寄存器的复制映射。
+            // 不直接传播 Immediate 到算术/比较指令，避免在 x86/AArch64 上破坏
+            // `Compare(Reg, _)` 约束或截断超过 i32 范围的 64 位立即数（常量折叠由 ConstantFolding 负责）。
+            if let Instruction::Move { dst, src, .. } = &new_instr {
+                if !is_physical(*dst) {
+                    if let Operand::Register { id } = src {
+                        let eff = copy_map.get(id).cloned().unwrap_or_else(|| src.clone());
+                        if let Operand::Register { id: eff_id } = eff {
+                            if !is_physical(eff_id) && eff_id != *dst {
+                                copy_map.insert(*dst, eff);
+                                rev_map.entry(eff_id).or_default().push(*dst);
+                            }
+                        }
+                    }
+                }
             }
+
+            // copy_map 仅含虚拟寄存器，调用/运行时指令无需清理虚拟->虚拟映射
+            let _ = instruction_info::clobbers_caller_saved_registers(&new_instr);
         }
 
         let (applied, ..) = transformer.apply_to_function(function);
@@ -227,16 +200,28 @@ impl CopyPropagation {
 }
 
 impl Default for CopyPropagation {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FunctionPass for CopyPropagation {
-    fn name(&self) -> &str { "copy_propagation" }
-    fn description(&self) -> &str { "Copy Propagation" }
-    fn run_on_function(&mut self, f: &mut LirFunction, _: &mut AnalysisManager) -> PassResult {
-        if self.optimize_function(f) { PassResult::Changed } else { PassResult::Unchanged }
+    fn name(&self) -> &str {
+        "copy_propagation"
     }
-    fn invalidated_analyses(&self) -> Vec<&'static str> { vec!["def-use"] }
+    fn description(&self) -> &str {
+        "Copy Propagation - 基本块内安全的虚拟寄存器复制传播"
+    }
+    fn run_on_function(&mut self, f: &mut LirFunction, _: &mut AnalysisManager) -> PassResult {
+        if self.optimize_function(f) {
+            PassResult::Changed
+        } else {
+            PassResult::Unchanged
+        }
+    }
+    fn invalidated_analyses(&self) -> Vec<&'static str> {
+        vec!["def-use", "liveness"]
+    }
 }
 
 // ============================================================
@@ -244,12 +229,21 @@ impl FunctionPass for CopyPropagation {
 // ============================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct MemLoc { addr: Register, offset: i64 }
+struct MemLoc {
+    addr: Register,
+    offset: i64,
+}
 
 pub struct StoreLoadForwarding;
 
 impl StoreLoadForwarding {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn clobbers_memory(instr: &Instruction) -> bool {
+        instruction_info::clobbers_memory(instr)
+    }
 
     fn optimize_function(&self, function: &mut LirFunction) -> bool {
         use std::collections::HashMap;
@@ -258,26 +252,52 @@ impl StoreLoadForwarding {
         let mut store_map: HashMap<MemLoc, Operand> = HashMap::new();
 
         for (i, instr) in function.instructions.iter().enumerate() {
-            // 控制流边界：清空
-            if matches!(instr,
-                Instruction::Label { .. } | Instruction::Jump { .. }
-                | Instruction::JumpEqual { .. } | Instruction::JumpNotEqual { .. }
-                | Instruction::JumpGreater { .. } | Instruction::JumpGreaterEqual { .. }
-                | Instruction::JumpLess { .. } | Instruction::JumpLessEqual { .. }
-            ) {
+            if is_control_flow_boundary(instr) {
+                store_map.clear();
+                continue;
+            }
+
+            if Self::clobbers_memory(instr) {
                 store_map.clear();
                 continue;
             }
 
             match instr {
-                Instruction::Store64 { addr, offset, src, .. } => {
-                    store_map.insert(MemLoc { addr: *addr, offset: *offset }, src.clone());
+                Instruction::Store64 {
+                    addr, offset, src, ..
+                } => {
+                    // 别名保守性：向不同基址寄存器写入可能与其它基址别名，仅保留同基址下不同偏移的记录
+                    store_map.retain(|k, _| k.addr == *addr && k.offset != *offset);
+                    if !matches!(src, Operand::Memory { .. } | Operand::StructField { .. }) {
+                        store_map.insert(
+                            MemLoc {
+                                addr: *addr,
+                                offset: *offset,
+                            },
+                            src.clone(),
+                        );
+                    }
                 }
-                Instruction::Load64 { dst, addr, offset, span } => {
-                    let loc = MemLoc { addr: *addr, offset: *offset };
+                Instruction::Load64 {
+                    dst,
+                    addr,
+                    offset,
+                    span,
+                } => {
+                    let loc = MemLoc {
+                        addr: *addr,
+                        offset: *offset,
+                    };
                     if let Some(val) = store_map.get(&loc) {
                         if *dst != *addr {
-                            transformer.replace(i, Instruction::Move { dst: *dst, src: val.clone(), span: *span });
+                            transformer.replace(
+                                i,
+                                Instruction::Move {
+                                    dst: *dst,
+                                    src: val.clone(),
+                                    span: *span,
+                                },
+                            );
                             changed = true;
                         }
                     }
@@ -288,15 +308,16 @@ impl StoreLoadForwarding {
             // 清除因重定义而失效的映射
             for def_reg in defs(instr) {
                 store_map.retain(|k, v| {
-                    if k.addr == def_reg { return false; }
-                    if let Operand::Register { id } = v { if *id == def_reg { return false; } }
+                    if k.addr == def_reg {
+                        return false;
+                    }
+                    if let Operand::Register { id } = v {
+                        if *id == def_reg {
+                            return false;
+                        }
+                    }
                     true
                 });
-            }
-
-            // Call 清空
-            if matches!(instr, Instruction::Call { .. } | Instruction::CallIndirect { .. }) {
-                store_map.clear();
             }
         }
 
@@ -306,14 +327,26 @@ impl StoreLoadForwarding {
 }
 
 impl Default for StoreLoadForwarding {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FunctionPass for StoreLoadForwarding {
-    fn name(&self) -> &str { "store_load_forwarding" }
-    fn description(&self) -> &str { "Store-Load Forwarding" }
-    fn run_on_function(&mut self, f: &mut LirFunction, _: &mut AnalysisManager) -> PassResult {
-        if self.optimize_function(f) { PassResult::Changed } else { PassResult::Unchanged }
+    fn name(&self) -> &str {
+        "store_load_forwarding"
     }
-    fn invalidated_analyses(&self) -> Vec<&'static str> { vec!["def-use", "memory"] }
+    fn description(&self) -> &str {
+        "Store-Load Forwarding - 基本块内别名保守的 Store64 到 Load64 转发"
+    }
+    fn run_on_function(&mut self, f: &mut LirFunction, _: &mut AnalysisManager) -> PassResult {
+        if self.optimize_function(f) {
+            PassResult::Changed
+        } else {
+            PassResult::Unchanged
+        }
+    }
+    fn invalidated_analyses(&self) -> Vec<&'static str> {
+        vec!["def-use", "liveness", "memory"]
+    }
 }

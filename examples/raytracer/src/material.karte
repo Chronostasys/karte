@@ -1,0 +1,164 @@
+module material
+
+// Physically-based Materials ADT + Modern Exhaustive Pattern Matching
+// Showcases:
+//   - Sum type `enum Material` (`Lambertian`, `Metal`, `Dielectric`)
+//   - Modern `match` with guards (`if fuzz > 0.0`) and `Struct { .. }` rest pattern
+//   - One-shot `with Rng` effect (no `&mut rng` parameter threading!)
+//   - Data-oriented `MaterialTable` arena (mirrors pbrt / Mitsuba material IDs)
+
+import vec3::{Vec3, vec3, vec_add, vec_scale, vec_dot, vec_unit, vec_reflect, vec_refract, vec_near_zero, min_f64, abs_f64}
+import ray::{Ray, make_ray, ray_dir}
+import effects::{rand_f64, random_unit_vector, random_in_unit_sphere}
+
+effect Rng {
+    fn next_f64() -> f64
+}
+
+struct MetalParams {
+    albedo: Vec3,
+    fuzz: f64,
+}
+
+enum Material {
+    Lambertian(Vec3),
+    Metal(MetalParams),
+    Dielectric(f64),
+}
+
+struct ScatterResult {
+    attenuation: Vec3,
+    scattered: Ray,
+}
+
+// GC-traced arena holding `Material` values by ID: hdr = [buf, len, cap]
+struct MaterialTable {
+    hdr: number,
+    _keep: Option<string>,
+}
+
+fn mat_table_new() -> MaterialTable {
+    let cap = 64;
+    let hdr = gc_alloc(24);
+    let buf = gc_alloc(cap * 8);
+    mem_store64(hdr, buf);
+    mem_store64(hdr + 8, 0);
+    mem_store64(hdr + 16, cap);
+    MaterialTable { hdr: hdr, _keep: None }
+}
+
+fn _mat_table_push(t: MaterialTable, m: Material) -> number {
+    let alen = mem_load64(t.hdr + 8);
+    let cap = mem_load64(t.hdr + 16);
+    if alen >= cap {
+        let new_cap = cap * 2;
+        let old_buf = mem_load64(t.hdr);
+        let new_buf = gc_alloc(new_cap * 8);
+        let mut i = 0;
+        while i < alen {
+            mem_store64(new_buf + i * 8, mem_load64(old_buf + i * 8));
+            i = i + 1;
+        }
+        mem_store64(t.hdr, new_buf);
+        mem_store64(t.hdr + 16, new_cap);
+    }
+    let buf = mem_load64(t.hdr);
+    mem_store64(buf + alen * 8, unsafe_cast(m));
+    mem_store64(t.hdr + 8, alen + 1);
+    alen
+}
+
+fn mat_add_lambertian(t: MaterialTable, albedo: Vec3) -> number {
+    _mat_table_push(t, Material::Lambertian(albedo))
+}
+
+fn mat_add_metal(t: MaterialTable, albedo: Vec3, fuzz: f64) -> number {
+    let clamped_fuzz = if fuzz < 0.0 { 0.0 } else if fuzz > 1.0 { 1.0 } else { fuzz };
+    _mat_table_push(t, Material::Metal(MetalParams { albedo: albedo, fuzz: clamped_fuzz }))
+}
+
+fn mat_add_dielectric(t: MaterialTable, index_of_refraction: f64) -> number {
+    _mat_table_push(t, Material::Dielectric(index_of_refraction))
+}
+
+fn scatter_attenuation(s: ScatterResult) -> Vec3 { s.attenuation }
+fn scatter_ray(s: ScatterResult) -> Ray { s.scattered }
+
+// Schlick's approximation for Fresnel reflectance
+fn schlick_reflectance(cosine: f64, ref_idx: f64) -> f64 {
+    let r0_root = (1.0 - ref_idx) / (1.0 + ref_idx);
+    let r0 = r0_root * r0_root;
+    let one_minus = 1.0 - cosine;
+    let p2 = one_minus * one_minus;
+    let p5 = p2 * p2 * one_minus;
+    r0 + (1.0 - r0) * p5
+}
+
+fn scatter(
+    t: MaterialTable,
+    mat_id: number,
+    r_in: Ray,
+    hit_point: Vec3,
+    normal: Vec3,
+    front_face: bool
+) -> Option<ScatterResult> with Rng {
+    let buf = mem_load64(t.hdr);
+    let mat: Material = unsafe_cast(mem_load64(buf + mat_id * 8));
+    match mat {
+        Material::Lambertian(albedo) => {
+            let mut scatter_dir = vec_add(normal, random_unit_vector());
+            if vec_near_zero(scatter_dir) {
+                scatter_dir = normal;
+            }
+            Some(ScatterResult {
+                attenuation: albedo,
+                scattered: make_ray(hit_point, scatter_dir),
+            })
+        },
+        Material::Metal(MetalParams { albedo, fuzz }) if fuzz > 0.0 => {
+            let reflected = vec_reflect(vec_unit(ray_dir(r_in)), normal);
+            let dir = vec_add(reflected, vec_scale(random_in_unit_sphere(), fuzz));
+            let dp: f64 = 0.0 + vec_dot(dir, normal);
+            if dp > 0.0 {
+                Some(ScatterResult {
+                    attenuation: albedo,
+                    scattered: make_ray(hit_point, dir),
+                })
+            } else {
+                None
+            }
+        },
+        Material::Metal(MetalParams { albedo, .. }) => {
+            let reflected = vec_reflect(vec_unit(ray_dir(r_in)), normal);
+            let dp: f64 = 0.0 + vec_dot(reflected, normal);
+            if dp > 0.0 {
+                Some(ScatterResult {
+                    attenuation: albedo,
+                    scattered: make_ray(hit_point, reflected),
+                })
+            } else {
+                None
+            }
+        },
+        Material::Dielectric(ir) => {
+            let refraction_ratio: f64 = if front_face { 1.0 / ir } else { ir };
+            let unit_dir = vec_unit(ray_dir(r_in));
+            let neg_dot: f64 = 0.0 + vec_dot(vec_scale(unit_dir, -1.0), normal);
+            let cos_theta: f64 = 0.0 + min_f64(neg_dot, 1.0);
+            let one_minus_cos2: f64 = 0.0 + abs_f64(1.0 - cos_theta * cos_theta);
+            let sin_theta: f64 = sqrt(one_minus_cos2);
+            let cannot_refract = refraction_ratio * sin_theta > 1.0;
+            let refl: f64 = schlick_reflectance(cos_theta, refraction_ratio);
+            let rnd: f64 = 0.0 + rand_f64();
+            let dir = if cannot_refract || refl > rnd {
+                vec_reflect(unit_dir, normal)
+            } else {
+                vec_refract(unit_dir, normal, refraction_ratio)
+            };
+            Some(ScatterResult {
+                attenuation: vec3(1.0, 1.0, 1.0),
+                scattered: make_ray(hit_point, dir),
+            })
+        },
+    }
+}

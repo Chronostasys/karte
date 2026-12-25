@@ -1,0 +1,154 @@
+module vec3
+
+// Pure IEEE-754 f64 3D vector & math library for Ray Tracing in One Weekend
+
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+fn vec3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+fn vec_zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+fn vec_x(v: Vec3) -> f64 { v.x }
+fn vec_y(v: Vec3) -> f64 { v.y }
+fn vec_z(v: Vec3) -> f64 { v.z }
+
+fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+// Hardware IEEE-754 square root (compiles to AArch64 FSQRT / x86_64 SQRTSD)
+fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        0.0
+    } else {
+        sqrt(x)
+    }
+}
+
+// Taylor-series tan(x) accurate for camera vertical FOV angles in (0, pi/2)
+fn sin_f64(x: f64) -> f64 {
+    let x2 = x * x;
+    let t1 = x;
+    let t2 = t1 * (0.0 - x2) / 6.0;
+    let t3 = t2 * (0.0 - x2) / 20.0;
+    let t4 = t3 * (0.0 - x2) / 42.0;
+    let t5 = t4 * (0.0 - x2) / 72.0;
+    let t6 = t5 * (0.0 - x2) / 110.0;
+    t1 + t2 + t3 + t4 + t5 + t6
+}
+
+fn cos_f64(x: f64) -> f64 {
+    let x2 = x * x;
+    let t1 = 1.0;
+    let t2 = t1 * (0.0 - x2) / 2.0;
+    let t3 = t2 * (0.0 - x2) / 12.0;
+    let t4 = t3 * (0.0 - x2) / 30.0;
+    let t5 = t4 * (0.0 - x2) / 56.0;
+    let t6 = t5 * (0.0 - x2) / 90.0;
+    t1 + t2 + t3 + t4 + t5 + t6
+}
+
+fn tan_f64(x: f64) -> f64 {
+    sin_f64(x) / cos_f64(x)
+}
+
+fn degrees_to_radians(deg: f64) -> f64 {
+    deg * 3.1415926535897932385 / 180.0
+}
+
+fn vec_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+fn vec_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+fn vec_mul(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z }
+}
+
+fn vec_scale(v: Vec3, t: f64) -> Vec3 {
+    Vec3 { x: v.x * t, y: v.y * t, z: v.z * t }
+}
+
+fn vec_div(v: Vec3, t: f64) -> Vec3 {
+    let inv = 1.0 / t;
+    Vec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+}
+
+fn vec_neg(v: Vec3) -> Vec3 {
+    Vec3 { x: 0.0 - v.x, y: 0.0 - v.y, z: 0.0 - v.z }
+}
+
+fn vec_dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn vec_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+fn vec_length_sq(v: Vec3) -> f64 {
+    v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+fn vec_length(v: Vec3) -> f64 {
+    sqrt_f64(vec_length_sq(v))
+}
+
+fn vec_unit(v: Vec3) -> Vec3 {
+    let len = vec_length(v);
+    if len <= 1.0e-15 {
+        Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    } else {
+        vec_div(v, len)
+    }
+}
+
+fn vec_near_zero(v: Vec3) -> bool {
+    let eps = 1.0e-8;
+    abs_f64(v.x) < eps && abs_f64(v.y) < eps && abs_f64(v.z) < eps
+}
+
+fn vec_reflect(v: Vec3, n: Vec3) -> Vec3 {
+    vec_sub(v, vec_scale(n, 2.0 * vec_dot(v, n)))
+}
+
+fn vec_refract(uv: Vec3, n: Vec3, etai_over_etat: f64) -> Vec3 {
+    let cos_theta = min_f64(vec_dot(vec_neg(uv), n), 1.0);
+    let r_out_perp = vec_scale(vec_add(uv, vec_scale(n, cos_theta)), etai_over_etat);
+    let perp_sq = vec_length_sq(r_out_perp);
+    let r_out_parallel = vec_scale(n, 0.0 - sqrt_f64(abs_f64(1.0 - perp_sq)));
+    vec_add(r_out_perp, r_out_parallel)
+}

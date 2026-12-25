@@ -60,7 +60,18 @@ impl ScopeFrame {
     }
 }
 
-/// Lowering选项配置
+/// 活跃结构化 One-shot `handle` 分支的恢复上下文
+#[derive(Clone, Debug)]
+pub(crate) struct StructuredHandlerContext {
+    /// Fiber 句柄所在的临时值
+    pub(crate) fiber_handle: Value,
+    /// 状态变量名（保存最近一次 enter/resume 返回的状态码）
+    pub(crate) status_var: String,
+    /// 分发循环入口基本块
+    pub(crate) dispatch_block: BasicBlockId,
+}
+
+/// Lowering选项配置（保持向后兼容，不增减字段）
 #[derive(Default, Clone)]
 pub struct LoweringOptions {
     /// 已知的函数名集合（用于区分函数调用和变量引用）
@@ -70,6 +81,16 @@ pub struct LoweringOptions {
     /// 表达式类型映射（从HIR type checker传递）
     /// 键是Expr的指针，值是推断出的类型
     pub expr_types: HashMap<usize, karte_hir::Type>,
+}
+
+/// 扩展 Lowering 选项（支持基于稳定 `ExprId` 的类型映射与效应处理器分析结果）
+#[derive(Default, Clone)]
+pub struct RichLoweringOptions {
+    pub base: LoweringOptions,
+    /// 基于稳定 `ExprId` 的表达式类型表（优先于指针地址表查询）
+    pub expr_types_by_id: HashMap<karte_hir::ExprId, karte_hir::Type>,
+    /// 结构化效应处理器的静态分析结果（如 `is_tail_resumptive`）
+    pub handler_analyses: HashMap<karte_hir::ExprId, karte_hir::HandlerAnalysis>,
 }
 
 /// HIR到MIR的lowering上下文
@@ -108,8 +129,18 @@ pub struct LoweringContext<'a> {
     pub(crate) function_return_types: HashMap<String, karte_hir::Type>,
     /// 临时变量的类型映射
     pub(crate) temp_types: HashMap<crate::TempId, karte_hir::Type>,
-    /// 表达式类型映射（从HIR type checker传递）
+    /// 表达式类型映射（从HIR type checker传递，兼容旧指针键）
     pub(crate) expr_types: HashMap<usize, karte_hir::Type>,
+    /// 稳定的 ExprId 索引表（确定性前序遍历构建）
+    pub(crate) expr_id_index: Option<karte_hir::ExprIdIndex>,
+    /// 基于稳定 ExprId 的表达式类型表（优先查询）
+    pub(crate) expr_types_by_id: HashMap<karte_hir::ExprId, karte_hir::Type>,
+    /// 结构化效应处理器的静态分析表（按 ExprId 索引）
+    pub(crate) handler_analyses: HashMap<karte_hir::ExprId, karte_hir::HandlerAnalysis>,
+    /// Fiber body 匿名入口函数计数器
+    pub(crate) fiber_counter: usize,
+    /// 当前嵌套的结构化 `handle` 分支恢复上下文栈
+    pub(crate) structured_handler_stack: Vec<StructuredHandlerContext>,
     /// 预分析模式：while 循环预分析时不生成 Phi 节点
     /// 仅用于收集变量更新信息
     pub(crate) analysis_mode: bool,
@@ -118,4 +149,6 @@ pub struct LoweringContext<'a> {
     /// 返回跳转目标块（用于 return 语句）
     /// 当前函数的 epilogue 块，None 表示不在函数中或尚未创建
     pub(crate) return_target: Option<BasicBlockId>,
+    /// 枚举变体名 -> 所属枚举类型名列表（用于匹配未限定构造器模式与限定构造器标签）
+    pub(crate) variant_to_enums: HashMap<String, Vec<String>>,
 }

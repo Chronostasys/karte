@@ -55,72 +55,57 @@ impl LirLoweringContext {
 
     /// 为值分配栈槽，可以选择是否生成alloc指令
     /// 🔧 递归堆深拷贝 struct
-    /// 当外层 struct 是 Heap 分配时，内层 struct 字段也需要堆分配。
-    /// 递归处理嵌套的 struct 字段，确保所有层级都在堆上。
+    /// 当外层 struct 或 enum(Tagged Union) 是 Heap 分配时，内层 struct 字段也需要堆分配。
+    /// 递归处理任意深度的嵌套 struct 字段（如 `ScatterResult -> Ray -> Vec3`），确保所有层级都在堆上。
     fn heap_deep_copy_struct(
         &mut self,
         field_value: &Value,
         field_value_op: &Operand,
     ) -> Option<Operand> {
         let inner_layout = self.get_struct_layout_for_value(field_value)?;
-
-        // 在堆上分配空间
-        let heap_copy = self.current_function_mut().new_register();
-        self.add_instruction(Instruction::Alloc {
-            dst: heap_copy,
-            size: inner_layout.total_size,
-            alignment: inner_layout.alignment,
-            allocation_type: AllocationType::Heap,
-            span: karte_diagnostics::Span::dummy(),
-        });
-
-        // 获取源 struct 的基地址寄存器
         let src_addr = match field_value_op {
             Operand::Register { id } => *id,
             _ => return None,
         };
+        let heap_copy = self.heap_deep_copy_struct_by_layout(&inner_layout, src_addr, 0);
+        Some(Operand::Register { id: heap_copy })
+    }
 
-        // 逐字段复制
-        for inner_field in &inner_layout.fields {
-            // 从源 struct 读取字段值
+    /// 按 `StructLayout` 递归执行堆深拷贝（带最大深度保护防止循环类型无限展开）
+    fn heap_deep_copy_struct_by_layout(
+        &mut self,
+        layout: &StructLayout,
+        src_addr: Register,
+        depth: usize,
+    ) -> Register {
+        let heap_copy = self.current_function_mut().new_register();
+        self.add_instruction(Instruction::Alloc {
+            dst: heap_copy,
+            size: layout.total_size,
+            alignment: layout.alignment,
+            allocation_type: AllocationType::Heap,
+            span: karte_diagnostics::Span::dummy(),
+        });
+
+        for field in &layout.fields {
             let field_temp = self.current_function_mut().new_register();
             self.add_instruction(Instruction::Load64 {
                 dst: field_temp,
                 addr: src_addr,
-                offset: inner_field.offset as i64,
+                offset: field.offset as i64,
                 span: karte_diagnostics::Span::dummy(),
             });
 
-            // 🔧 递归检查该字段是否也是 struct，如果是，也做堆深拷贝
-            let nested_name = inner_field.struct_type_name.clone();
-            let final_value = if let Some(nested_name) = nested_name {
-                if let Some(nested_layout) = self.global_struct_types.get(&nested_name).cloned() {
-                    // 该字段是嵌套 struct，递归创建堆拷贝
-                    let nested_heap = self.current_function_mut().new_register();
-                    self.add_instruction(Instruction::Alloc {
-                        dst: nested_heap,
-                        size: nested_layout.total_size,
-                        alignment: nested_layout.alignment,
-                        allocation_type: AllocationType::Heap,
-                        span: karte_diagnostics::Span::dummy(),
-                    });
-                    // 复制嵌套 struct 的字段
-                    for nested_field in &nested_layout.fields {
-                        let nested_temp = self.current_function_mut().new_register();
-                        self.add_instruction(Instruction::Load64 {
-                            dst: nested_temp,
-                            addr: field_temp,
-                            offset: nested_field.offset as i64,
-                            span: karte_diagnostics::Span::dummy(),
-                        });
-                        self.add_instruction(Instruction::Store64 {
-                            addr: nested_heap,
-                            offset: nested_field.offset as i64,
-                            src: Operand::Register { id: nested_temp },
-                            span: karte_diagnostics::Span::dummy(),
-                        });
+            let final_value = if depth < 16 {
+                if let Some(nested_name) = field.struct_type_name.as_deref() {
+                    if let Some(nested_layout) = self.global_struct_types.get(nested_name).cloned()
+                    {
+                        let nested_heap =
+                            self.heap_deep_copy_struct_by_layout(&nested_layout, field_temp, depth + 1);
+                        Operand::Register { id: nested_heap }
+                    } else {
+                        Operand::Register { id: field_temp }
                     }
-                    Operand::Register { id: nested_heap }
                 } else {
                     Operand::Register { id: field_temp }
                 }
@@ -128,16 +113,15 @@ impl LirLoweringContext {
                 Operand::Register { id: field_temp }
             };
 
-            // 写入堆拷贝的对应位置
             self.add_instruction(Instruction::Store64 {
                 addr: heap_copy,
-                offset: inner_field.offset as i64,
+                offset: field.offset as i64,
                 src: final_value,
                 span: karte_diagnostics::Span::dummy(),
             });
         }
 
-        Some(Operand::Register { id: heap_copy })
+        heap_copy
     }
 
     pub(super) fn allocate_stack_slot_for_value_with_instruction(
@@ -257,27 +241,36 @@ impl LirLoweringContext {
     pub(super) fn lower_to_lvalue(&mut self, value: &Value) -> Operand {
         let value_key = value_to_key(value);
 
-        // 🔧 专业修复：正确处理结构体值的初始化
+        // 🔧 专业修复：正确处理结构体与构造器值的初始化（每次求值独立分配，避免跨分支复用未执行槽位）
         match value {
             Value::Struct { name, fields, .. } => {
-                // 检查是否已经处理过这个结构体
-                if let Some(&existing_addr) = self.stack_allocations.get(&value_key) {
-                    return Operand::Register { id: existing_addr };
-                }
-
-                // 调用handle_struct_value来正确创建和初始化结构体
                 match self.handle_struct_value(name, fields) {
                     Ok(struct_addr) => {
-                        self.stack_allocations.insert(value_key, struct_addr);
                         return Operand::Register { id: struct_addr };
                     }
                     Err(e) => {
                         self.errors.push(e);
-                        // 返回一个默认的寄存器作为fallback
                         let fallback_reg = self.current_function_mut().new_register();
                         return Operand::Register { id: fallback_reg };
                     }
                 }
+            }
+            Value::Constructor { name, args, .. } => {
+                let union_addr = self.create_tagged_union_for_constructor(name, args);
+                return Operand::Register { id: union_addr };
+            }
+            Value::QualifiedConstructor {
+                type_name,
+                constructor_name,
+                args,
+                ..
+            } => {
+                let union_addr = self.create_tagged_union_for_qualified_constructor(
+                    type_name,
+                    constructor_name,
+                    args,
+                );
+                return Operand::Register { id: union_addr };
             }
             _ => {
                 // 其他值类型的原有逻辑
@@ -454,13 +447,18 @@ impl LirLoweringContext {
                         // 获取 struct 布局信息
                         if let Some(karte_hir::types::Type::Struct { name: struct_name, .. }) = ty {
                             if let Some(layout) = self.global_struct_types.get(struct_name).cloned() {
-                                // 分配新的内存空间用于深拷贝
+                                // 分配新的内存空间用于深拷贝；若该参数会逃逸到函数返回值则直接堆分配
+                                let param_alloc_type = if self.returned_vars.contains(name) {
+                                    AllocationType::Heap
+                                } else {
+                                    AllocationType::Stack
+                                };
                                 let copy_reg = self.current_function_mut().new_register();
                                 self.add_instruction(Instruction::Alloc {
                                     dst: copy_reg,
                                     size: layout.total_size,
                                     alignment: layout.alignment,
-                                    allocation_type: AllocationType::Stack,
+                                    allocation_type: param_alloc_type,
                                     span: karte_diagnostics::Span::dummy(),
                                 });
                                 // 逐字段从原始地址拷贝到新地址
@@ -538,11 +536,26 @@ impl LirLoweringContext {
                 }
             }
 
-            // 🔧 修复：正确处理结构体值
+            // 🔧 修复：正确处理结构体与 Tagged Union 构造器值
             Value::Struct { .. } => {
-                // 结构体值的R-Value就是其L-Value（结构体的基地址）
-                // 这将调用lower_to_lvalue，进而调用handle_struct_value来正确初始化结构体
                 self.lower_to_lvalue(value)
+            }
+            Value::Constructor { name, args, .. } => {
+                let union_addr = self.create_tagged_union_for_constructor(name, args);
+                Operand::Register { id: union_addr }
+            }
+            Value::QualifiedConstructor {
+                type_name,
+                constructor_name,
+                args,
+                ..
+            } => {
+                let union_addr = self.create_tagged_union_for_qualified_constructor(
+                    type_name,
+                    constructor_name,
+                    args,
+                );
+                Operand::Register { id: union_addr }
             }
 
             // 对于其他值，我们需要从存储位置加载
@@ -843,8 +856,43 @@ impl LirLoweringContext {
         // 如果 struct 值被赋给一个将被 return 返回的 temp，则 force_struct_heap 标志
         // 会在 stmt lowering 阶段被设置，确保此处使用堆分配。
         let is_heap_alloc = name == "Closure" || self.force_struct_heap;
+        let all_scalar_fields = name != "Closure"
+            && !fields.is_empty()
+            && layout.fields.iter().all(|fl| fl.struct_type_name.is_none())
+            && fields.values().all(|v| {
+                matches!(
+                    v,
+                    Value::Number { .. }
+                        | Value::Boolean { .. }
+                        | Value::Unit
+                        | Value::Temp {
+                            ty: Some(
+                                karte_hir::Type::Number
+                                    | karte_hir::Type::Int(_)
+                                    | karte_hir::Type::Float(_)
+                                    | karte_hir::Type::Bool
+                                    | karte_hir::Type::Unit
+                            ),
+                            ..
+                        }
+                        | Value::Variable {
+                            ty: Some(
+                                karte_hir::Type::Number
+                                    | karte_hir::Type::Int(_)
+                                    | karte_hir::Type::Float(_)
+                                    | karte_hir::Type::Bool
+                                    | karte_hir::Type::Unit
+                            ),
+                            ..
+                        }
+                )
+            });
         let alloc_type = if is_heap_alloc {
-            AllocationType::Heap
+            if all_scalar_fields {
+                AllocationType::HeapAtomic
+            } else {
+                AllocationType::Heap
+            }
         } else {
             AllocationType::Stack
         };
@@ -998,34 +1046,89 @@ impl LirLoweringContext {
         }
     }
 
-    /// 为构造器创建Tagged Union结构体
+    /// 在 Immix GC 堆上一次性分配并初始化 Tagged Union（支持 0 / 1 / 多参数构造器）。
+    ///
+    /// - 无参数构造器且 `0 <= tag_id < 256`：直接通过 `LoadGlobal("enum_singleton_<tag>")`
+    ///   加载 `karte-rt` 的不朽零分配静态单例指针（零堆分配、零 GC 压力、零函数调用）；
+    /// - 其它无参数构造器回退至 `AllocationType::HeapAtomic`（免 GC 扫描）；
+    /// - 含参数构造器使用 `AllocationType::Heap`，并对任意结构体参数递归执行堆深拷贝，
+    ///   彻底避免返回 `Option<T>` / 自定义 `enum` 或将其存入容器/结构体时产生悬垂栈指针。
+    fn allocate_tagged_union(&mut self, tag_id: i64, args: &[Value]) -> Register {
+        let union_addr = self.current_function_mut().new_register();
+        let span = karte_diagnostics::Span::dummy();
 
+        if args.is_empty() && (0..256).contains(&tag_id) {
+            self.add_instruction(Instruction::LoadGlobal {
+                dst: union_addr,
+                name: format!("enum_singleton_{}", tag_id),
+                span,
+            });
+            return union_addr;
+        }
+
+        let total_size = std::cmp::max(16, 8 + args.len() * 8);
+        let alloc_type = if args.is_empty() {
+            AllocationType::HeapAtomic
+        } else {
+            AllocationType::Heap
+        };
+
+        self.add_instruction(Instruction::Alloc {
+            dst: union_addr,
+            size: total_size,
+            alignment: 8,
+            allocation_type: alloc_type,
+            span,
+        });
+
+        // 写入 tag（offset 0）
+        self.add_instruction(Instruction::Store64 {
+            addr: union_addr,
+            offset: 0,
+            src: Operand::Immediate { value: tag_id },
+            span,
+        });
+
+        if args.is_empty() {
+            // 无参构造器填充 0 占位，保持 16 字节规范布局
+            self.add_instruction(Instruction::Store64 {
+                addr: union_addr,
+                offset: 8,
+                src: Operand::Immediate { value: 0 },
+                span,
+            });
+        } else {
+            let prev_force_heap = self.force_struct_heap;
+            self.force_struct_heap = true;
+            for (i, arg_value) in args.iter().enumerate() {
+                let arg_op = self.lower_to_rvalue(arg_value);
+                let final_arg_op = self
+                    .heap_deep_copy_struct(arg_value, &arg_op)
+                    .unwrap_or(arg_op);
+                self.add_instruction(Instruction::Store64 {
+                    addr: union_addr,
+                    offset: (8 + i * 8) as i64,
+                    src: final_arg_op,
+                    span,
+                });
+            }
+            self.force_struct_heap = prev_force_heap;
+        }
+
+        union_addr
+    }
+
+    /// 为构造器创建Tagged Union结构体
     pub(super) fn create_tagged_union_for_constructor(
         &mut self,
         name: &str,
         args: &[Value],
     ) -> Register {
         let tag_id = self.tagged_union_manager.get_constructor_id(name);
-        let struct_addr = self.current_function_mut().new_register();
-
-        let data_operand = args.first().map(|arg_value| self.lower_to_rvalue(arg_value));
-
-        let instructions = self.tagged_union_manager.generate_allocation_instructions(
-            struct_addr,
-            tag_id,
-            data_operand,
-            karte_diagnostics::Span::dummy(),
-        );
-
-        for instruction in instructions {
-            self.add_instruction(instruction);
-        }
-
-        struct_addr
+        self.allocate_tagged_union(tag_id, args)
     }
 
     /// 为限定构造器创建Tagged Union结构体
-
     pub(super) fn create_tagged_union_for_qualified_constructor(
         &mut self,
         type_name: &str,
@@ -1035,22 +1138,7 @@ impl LirLoweringContext {
         let tag_id = self
             .tagged_union_manager
             .get_qualified_constructor_id(type_name, constructor_name);
-        let struct_addr = self.current_function_mut().new_register();
-
-        let data_operand = args.first().map(|arg_value| self.lower_to_rvalue(arg_value));
-
-        let instructions = self.tagged_union_manager.generate_allocation_instructions(
-            struct_addr,
-            tag_id,
-            data_operand,
-            karte_diagnostics::Span::dummy(),
-        );
-
-        for instruction in instructions {
-            self.add_instruction(instruction);
-        }
-
-        struct_addr
+        self.allocate_tagged_union(tag_id, args)
     }
 
 

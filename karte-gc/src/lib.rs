@@ -10,20 +10,16 @@
 //! - **自动GC**: 当内存压力大时自动触发收集
 //! - **线程本地分配器**: 减少线程竞争，提升分配性能
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ptr;
 
 // 重新导出 immix 的关键类型和函数
 pub use immix::{
-    gc_collect, gc_init, gc_malloc_fast_unwind, gc_malloc_no_collect, safepoint_fast_unwind,
-    ObjectType as ImmixObjectType, GLOBAL_ALLOCATOR,
+    fast_alloc_curr_block_slot, gc_collect, gc_cycle_count, gc_init, gc_malloc_fast_unwind,
+    gc_malloc_no_collect, is_in_immix_heap, safepoint_fast_unwind, Block,
+    ObjectType as ImmixObjectType, GLOBAL_ALLOCATOR, LINE_SIZE,
 };
-
-mod allocator;
-mod root_scanner;
-
-pub use allocator::*;
-pub use root_scanner::*;
 
 /// Karte 对象类型，映射到 Immix ObjectType
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,17 +74,6 @@ impl From<ObjectType> for ImmixObjectType {
 /// 这是一个 unsafe 函数，因为它涉及底层内存管理的初始化
 pub unsafe fn initialize_gc() {
     log::info!("Initializing Karte GC (Immix-based)");
-
-    // 如果启用了 llvm_stackmap 功能，需要调用 gc_init
-    // 对于保守栈扫描模式，GC会自动初始化，无需显式调用
-    #[cfg(feature = "llvm_stackmap")]
-    {
-        // TODO: 当我们有了实际的 stackmap 数据时，传递实际的指针
-        // 现在先创建一个空的 stackmap 结构
-        log::warn!("LLVM stackmap feature enabled but not using actual stackmap data");
-        // 不调用 gc_init，让GC使用保守扫描作为后备
-    }
-
     log::info!("Karte GC initialized successfully (using conservative stack scanning)");
 }
 
@@ -112,8 +97,6 @@ pub unsafe fn initialize_gc() {
 ///
 /// 返回的指针必须正确使用，不能在 GC 回收后继续访问
 pub unsafe fn gc_alloc(size: usize, obj_type: ObjectType) -> *mut u8 {
-    let sp = immix::current_sp();
-    update_virtual_stack_top(sp);
     log::trace!("GC alloc: size={}, type={:?}", size, obj_type);
 
     // 传递 null 指针作为栈指针
@@ -143,9 +126,7 @@ pub unsafe fn gc_alloc_no_collect(size: usize, obj_type: ObjectType) -> *mut u8 
 ///
 /// GC 收集期间会暂停所有线程（STW），确保在安全的时机调用
 pub unsafe fn gc_trigger_collect() {
-    log::info!("Manual GC collection triggered");
-    let sp = immix::current_sp();
-    update_virtual_stack_top(sp);
+    log::debug!("Manual GC collection triggered");
     gc_collect();
 }
 
@@ -160,13 +141,6 @@ pub unsafe fn gc_trigger_collect() {
 ///
 /// 调用此函数时，必须确保虚拟栈区间已经注册为 GC 根
 pub unsafe fn gc_safepoint() {
-    // 注意：由于 Karte 使用虚拟栈，我们不传递 C 系统栈指针
-    // 虚拟栈的根通过其他方式注册
-
-    // 如果 Immix 要求栈指针，我们传递一个占位符
-    // 但实际的根扫描应该使用注册的虚拟栈区间
-    let sp = immix::current_sp();
-    update_virtual_stack_top(sp);
     safepoint_fast_unwind(ptr::null_mut());
 }
 
@@ -185,33 +159,54 @@ pub unsafe fn gc_safepoint() {
 /// - 区间必须在 GC 的整个生命周期内保持有效
 /// - 通常在 ExecutionEngine 初始化时调用一次
 ///
-/// Thread-local：当前虚拟栈顶指针（对应r6寄存器的值）
+/// Thread-local：当前虚拟栈顶指针（对应 AArch64 `X10` / x86_64 `R10` 的实时 `vm_sp`）
 ///
-/// 用于优化GC扫描：只扫描实际使用的栈区域，而不是整个64KB虚拟栈
+/// Karte 虚拟栈从高地址 `stack_end` 向低地址 `stack_start` 增长。
+/// JIT 在 GC 安全点直接写入实时 `vm_sp`，使 GC 仅扫描活跃区间 `[vm_sp, stack_end)`，
+/// 避免每次 GC 全量扫描 512KB。
 thread_local! {
-    static CURRENT_VIRTUAL_STACK_TOP: Cell<*const u8> = Cell::new(ptr::null());
+    static CURRENT_VIRTUAL_STACK_TOP: Cell<*const u8> = const { Cell::new(ptr::null()) };
+    /// 最近一次虚拟栈扫描的 `(bytes_scanned, roots_found)` 统计（供基准与单测验证）
+    static LAST_VSTACK_SCAN_STATS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// 返回当前线程 `CURRENT_VIRTUAL_STACK_TOP` 槽位指针（供 JIT 直接通过单条 `STR`/`MOV` 更新 `vm_sp`）
+#[inline(always)]
+pub fn virtual_stack_top_slot_ptr() -> *mut *const u8 {
+    CURRENT_VIRTUAL_STACK_TOP.with(|top| top.as_ptr())
 }
 
 /// 更新当前虚拟栈顶指针
 ///
-/// 在FFI函数入口处调用，传入当前的r6寄存器值（虚拟SP）
+/// 在 FFI 函数入口或 JIT 安全点传入当前的虚拟栈指针 `vm_sp`
 ///
 /// # Safety
 ///
-/// stack_top 必须是有效的虚拟栈指针
+/// `stack_top` 必须是有效的虚拟栈指针或 null（null 表示回退到全量扫描）
+#[inline(always)]
 pub unsafe fn update_virtual_stack_top(stack_top: *const u8) {
     CURRENT_VIRTUAL_STACK_TOP.with(|top| {
         top.set(stack_top);
-        log::trace!("Virtual stack top updated to: {:p}", stack_top);
     });
+}
+
+/// 重置当前线程的虚拟栈顶指针为 null（在退出 JIT 执行上下文时调用）
+#[inline(always)]
+pub fn reset_virtual_stack_top() {
+    CURRENT_VIRTUAL_STACK_TOP.with(|top| top.set(ptr::null()));
+}
+
+/// 返回最近一次虚拟栈扫描的 `(bytes_scanned, roots_found)`
+pub fn last_virtual_stack_scan_stats() -> (usize, usize) {
+    LAST_VSTACK_SCAN_STATS.with(|s| s.get())
 }
 
 /// Karte 虚拟栈保守扫描器
 ///
-/// 这个函数遍历虚拟栈区间中的所有 8 字节字，并使用启发式方法
-/// 识别可能的堆指针。
-///
-/// 🔧 优化：使用thread-local的栈顶指针，只扫描实际使用的区域
+/// 1. 若实时 `vm_sp` 落在 `[stack_start, stack_end]` 内，仅扫描活跃区 `[vm_sp, stack_end)`；
+///    若 `vm_sp` 为空或落在外部（如 Fiber 栈执行期间），安全回退至 `[stack_start, stack_end)`。
+/// 2. 逐字使用 `value >= 0x1000 && (value & 7) == 0 && immix::is_in_immix_heap(value)` 过滤，
+///    彻底消除小整数（8, 16, 24...）与非堆指针产生的伪根，且热路径零日志输出。
 ///
 /// # Safety
 ///
@@ -222,46 +217,27 @@ unsafe fn karte_virtual_stack_scanner(
 ) -> Vec<*mut u8> {
     let mut roots = Vec::new();
 
-    // 🔧 修复：始终扫描完整虚拟栈区间
-    // current_top 是通过 update_virtual_stack_top 设置的，但 gc_safepoint 中
-    // 传入的是 C 系统栈指针（immix::current_sp()），不是 Karte 虚拟栈的 vm_sp。
-    // 这导致扫描只覆盖虚拟栈的一小部分，遗漏了很多 GC 根指针。
-    // 安全起见，始终扫描完整区间。
-    let scan_start = stack_start;
+    let cur_top = CURRENT_VIRTUAL_STACK_TOP.with(|top| top.get());
+    let scan_start = if !cur_top.is_null() && cur_top >= stack_start && cur_top <= stack_end {
+        let aligned = (cur_top as usize) & !7;
+        aligned.max(stack_start as usize) as *const u8
+    } else {
+        stack_start
+    };
 
-    // 按 8 字节对齐遍历栈区间
-    let mut current = scan_start as *const u64;
-    let end = stack_end as *const u64;
-
-    log::debug!(
-        "=== Virtual Stack Scanner START: scanning {:p} - {:p} ({} bytes) ===",
-        scan_start,
-        stack_end,
-        stack_end as usize - scan_start as usize
-    );
+    let mut current = ((scan_start as usize + 7) & !7) as *const u64;
+    let end = ((stack_end as usize) & !7) as *const u64;
 
     while current < end {
         let value = *current;
-
-        // 启发式检查：可能是指针吗？
-        if value != 0 && value % 8 == 0 {
-            // 检查是否在用户空间地址范围内
-            // 避免内核地址 (> 0x0000_7fff_ffff_ffff) 和明显无效地址 (< 0x1000)
-            if (value as isize) > 0 && value < 0x0000_FFFF_FFFF_FFFF {
-                // 🔧 修复：返回栈位置的地址（指向对象指针的指针），而不是对象指针本身
-                // mark_ptr 期望接收指向对象指针的指针，它会解引用获取实际的对象指针
-                log::debug!("  [ROOT] stack_loc={:p} -> heap_ptr=0x{:X}", current, value);
-                roots.push(current as *mut u8);
-            }
+        if value >= 0x1000 && (value & 7) == 0 && immix::is_in_immix_heap(value as *mut u8) {
+            roots.push(current as *mut u8);
         }
-
         current = current.add(1);
     }
 
-    log::debug!(
-        "=== Virtual Stack Scanner END: found {} roots ===",
-        roots.len()
-    );
+    let bytes_scanned = (end as usize).saturating_sub(scan_start as usize);
+    LAST_VSTACK_SCAN_STATS.with(|s| s.set((bytes_scanned, roots.len())));
 
     roots
 }
@@ -287,7 +263,7 @@ unsafe fn karte_virtual_stack_scanner(
 ///     register_virtual_stack_range(stack_start, stack_end);
 /// }
 /// ```
-pub unsafe fn register_virtual_stack_range(stack_start: *const u8, stack_end: *const u8) {
+pub unsafe fn register_virtual_stack_range(stack_start: *const u8, stack_end: *const u8) -> u64 {
     log::info!(
         "Registering Karte virtual stack as GC root: {:p} - {:p} ({} bytes)",
         stack_start,
@@ -297,7 +273,207 @@ pub unsafe fn register_virtual_stack_range(stack_start: *const u8, stack_end: *c
 
     // 调用 Immix 的自定义扫描器注册 API
     // 这会在每次 GC mark 阶段调用我们的虚拟栈扫描器
-    immix::register_custom_stack_scanner(karte_virtual_stack_scanner, stack_start, stack_end);
+    immix::register_custom_stack_scanner(karte_virtual_stack_scanner, stack_start, stack_end)
+}
+
+/// 注销此前通过 `register_virtual_stack_range` 注册的虚拟栈扫描器
+///
+/// 必须在虚拟栈内存被释放前调用，避免 GC 扫描已释放的栈内存（Use-After-Free）。
+pub fn unregister_virtual_stack_range(scanner_id: u64) -> bool {
+    let removed = immix::unregister_custom_stack_scanner(scanner_id);
+    log::info!(
+        "Unregistered Karte virtual stack GC scanner id={}: removed={}",
+        scanner_id,
+        removed
+    );
+    removed
+}
+
+/// 返回当前线程已注册的虚拟栈扫描器数量
+pub fn registered_virtual_stack_count() -> usize {
+    immix::custom_stack_scanner_count()
+}
+
+/// 活跃 Fiber 栈扫描元数据
+#[derive(Debug, Clone, Copy)]
+struct FiberScannerMeta {
+    usable_base: *const u8,
+    stack_top: *const u8,
+    regs_scanner_id: Option<u64>,
+}
+
+thread_local! {
+    static ACTIVE_FIBER_SCANNERS: RefCell<HashMap<u64, FiberScannerMeta>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 精确扫描单个连续 8 字节对齐内存区间 `[scan_start, scan_end)` 中的潜在堆指针根
+unsafe fn scan_aligned_word_range(scan_start: *const u8, scan_end: *const u8) -> Vec<*mut u8> {
+    let mut roots = Vec::new();
+    let start_addr = (scan_start as usize + 7) & !7;
+    let end_addr = (scan_end as usize) & !7;
+    if start_addr >= end_addr {
+        return roots;
+    }
+
+    let mut current = start_addr as *const u64;
+    let end = end_addr as *const u64;
+    while current < end {
+        let value = *current;
+        if value >= 0x1000 && (value & 7) == 0 && immix::is_in_immix_heap(value as *mut u8) {
+            roots.push(current as *mut u8);
+        }
+        current = current.add(1);
+    }
+    roots
+}
+
+/// Fiber 栈精确扫描器：
+/// - 若当前线程正在此 Fiber 栈上执行（`immix::current_sp()` 落在该栈区间内），
+///   仅扫描 `[current_sp, stack_top)`；
+/// - 若该 Fiber 已挂起，仅扫描注册/更新后的 `[saved_sp, stack_top)`；
+/// 绝不触碰 `sp` 以下未初始化栈区或 `PROT_NONE` guard page。
+unsafe fn karte_fiber_stack_scanner(stack_start: *const u8, stack_end: *const u8) -> Vec<*mut u8> {
+    let start_addr = stack_start as usize;
+    let end_addr = stack_end as usize;
+    if start_addr >= end_addr {
+        return Vec::new();
+    }
+
+    let cur_sp = immix::current_sp() as usize;
+    let effective_start = if cur_sp >= start_addr && cur_sp <= end_addr {
+        cur_sp as *const u8
+    } else {
+        stack_start
+    };
+
+    scan_aligned_word_range(effective_start, stack_end)
+}
+
+/// 注册一段固定 8 字节对齐内存区间作为精确 GC 根槽位（如线程本地 Evidence Stack）。
+///
+/// # Safety
+///
+/// 调用者必须确保 `[start, end)` 在对应扫描器注销或线程退出前始终有效且 8 字节对齐。
+pub unsafe fn register_root_word_range(start: *const u8, end: *const u8) -> u64 {
+    immix::register_custom_stack_scanner(scan_aligned_word_range, start, end)
+}
+
+/// 注册一个活跃 Fiber 栈区间到 GC，只扫描 `[current_sp, stack_top]` 内的活跃帧。
+///
+/// # Safety
+/// - `usable_base <= current_sp <= stack_top` 必须为有效可读内存（不含 guard page）。
+/// - 必须在 Fiber 栈被回收/归还 `FiberPool` 或 `munmap` 之前调用 `unregister_fiber_stack_range`。
+pub unsafe fn register_fiber_stack_range(
+    usable_base: *const u8,
+    stack_top: *const u8,
+    current_sp: *const u8,
+) -> u64 {
+    let clamped_sp = clamp_fiber_sp(usable_base, stack_top, current_sp);
+    let scanner_id =
+        immix::register_custom_stack_scanner(karte_fiber_stack_scanner, clamped_sp, stack_top);
+    if scanner_id != 0 {
+        ACTIVE_FIBER_SCANNERS.with(|map| {
+            map.borrow_mut().insert(
+                scanner_id,
+                FiberScannerMeta {
+                    usable_base,
+                    stack_top,
+                    regs_scanner_id: None,
+                },
+            );
+        });
+    }
+    scanner_id
+}
+
+#[inline]
+fn clamp_fiber_sp(usable_base: *const u8, stack_top: *const u8, sp: *const u8) -> *const u8 {
+    let lo = usable_base as usize;
+    let hi = stack_top as usize;
+    let clamped = (sp as usize).clamp(lo, hi);
+    clamped as *const u8
+}
+
+/// 动态更新活跃/挂起 Fiber 栈的当前栈顶 `current_sp`，使 GC 仅扫描 `[current_sp, stack_top]`。
+///
+/// 传 `usable_base`（或调用 `mark_fiber_running`）表示 Fiber 正在运行中，扫描器将在 GC 时
+/// 动态用 `immix::current_sp()` 收窄到实际实时栈指针。
+///
+/// # Safety
+/// `current_sp` 必须指向该 Fiber 栈上的有效位置（越界将被夹紧到 `[usable_base, stack_top]`）。
+pub unsafe fn update_fiber_stack_sp(scanner_id: u64, current_sp: *const u8) -> bool {
+    ACTIVE_FIBER_SCANNERS
+        .try_with(|map| {
+            let borrowed = map.borrow();
+            let Some(meta) = borrowed.get(&scanner_id) else {
+                return false;
+            };
+            let clamped = clamp_fiber_sp(meta.usable_base, meta.stack_top, current_sp);
+            immix::update_custom_stack_scanner_range(scanner_id, clamped, meta.stack_top)
+        })
+        .unwrap_or(false)
+}
+
+/// 更新挂起 Fiber 保存的 callee-saved 寄存器扫描范围；传入空指针或空区间时清除（用于 Fiber 恢复运行时）。
+///
+/// # Safety
+/// 当 `regs_start < regs_end` 且非空时，该内存区域必须在下次清除或 `unregister_fiber_stack_range` 前保持有效。
+pub unsafe fn set_fiber_context_regs_range(
+    scanner_id: u64,
+    regs_start: *const u8,
+    regs_end: *const u8,
+) -> bool {
+    ACTIVE_FIBER_SCANNERS
+        .try_with(|map| {
+            let mut borrowed = map.borrow_mut();
+            let Some(meta) = borrowed.get_mut(&scanner_id) else {
+                return false;
+            };
+            let has_range = !regs_start.is_null() && (regs_start as usize) < (regs_end as usize);
+            match (meta.regs_scanner_id, has_range) {
+                (Some(reg_id), true) => {
+                    immix::update_custom_stack_scanner_range(reg_id, regs_start, regs_end)
+                }
+                (None, true) => {
+                    let reg_id = immix::register_custom_stack_scanner(
+                        scan_aligned_word_range,
+                        regs_start,
+                        regs_end,
+                    );
+                    if reg_id != 0 {
+                        meta.regs_scanner_id = Some(reg_id);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (Some(reg_id), false) => {
+                    meta.regs_scanner_id = None;
+                    immix::unregister_custom_stack_scanner(reg_id)
+                }
+                (None, false) => true,
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// 注销 Fiber 栈及其保存寄存器的 GC 扫描器（Drop 安全，不会在线程退出时 panic）。
+pub fn unregister_fiber_stack_range(scanner_id: u64) -> bool {
+    let regs_id = ACTIVE_FIBER_SCANNERS
+        .try_with(|map| map.borrow_mut().remove(&scanner_id).and_then(|m| m.regs_scanner_id))
+        .unwrap_or(None);
+    if let Some(reg_id) = regs_id {
+        immix::unregister_custom_stack_scanner(reg_id);
+    }
+    immix::unregister_custom_stack_scanner(scanner_id)
+}
+
+/// 返回当前线程注册的活跃 Fiber 栈数量
+pub fn active_fiber_stack_count() -> usize {
+    ACTIVE_FIBER_SCANNERS
+        .try_with(|map| map.borrow().len())
+        .unwrap_or(0)
 }
 
 /// 注册全局根对象
@@ -322,5 +498,86 @@ mod tests {
         assert_eq!(u8::from(ObjectType::Trait), 1);
         assert_eq!(u8::from(ObjectType::Pointer), 3);
         assert_eq!(u8::from(ObjectType::Conservative), 4);
+    }
+
+    #[test]
+    fn test_virtual_stack_register_and_unregister() {
+        unsafe {
+            initialize_gc();
+        }
+        let before = registered_virtual_stack_count();
+        let stack: Vec<i64> = vec![0; 1024];
+        let start = stack.as_ptr() as *const u8;
+        let end = unsafe { start.add(stack.len() * std::mem::size_of::<i64>()) };
+
+        let handle = unsafe { register_virtual_stack_range(start, end) };
+        assert_ne!(handle, 0);
+        assert_eq!(registered_virtual_stack_count(), before + 1);
+
+        assert!(unregister_virtual_stack_range(handle));
+        assert_eq!(registered_virtual_stack_count(), before);
+        // 重复注销应返回 false 且不 panic
+        assert!(!unregister_virtual_stack_range(handle));
+
+        // 释放虚拟栈后触发 GC，确认无悬空扫描器
+        drop(stack);
+        unsafe {
+            gc_trigger_collect();
+        }
+    }
+
+    #[test]
+    fn test_fiber_stack_dynamic_sp_and_unregister() {
+        unsafe {
+            initialize_gc();
+        }
+        let before_total = registered_virtual_stack_count();
+        let before_fibers = active_fiber_stack_count();
+
+        let mut stack_buf: Vec<u64> = vec![0; 512];
+        let usable_base = stack_buf.as_ptr() as *const u8;
+        let stack_top = unsafe { usable_base.add(stack_buf.len() * std::mem::size_of::<u64>()) };
+
+        // 模拟 Fiber 挂起在栈的中部位置
+        let mid_sp = unsafe { usable_base.add(256 * std::mem::size_of::<u64>()) };
+        let handle = unsafe { register_fiber_stack_range(usable_base, stack_top, mid_sp) };
+        assert_ne!(handle, 0);
+        assert_eq!(active_fiber_stack_count(), before_fibers + 1);
+        assert_eq!(registered_virtual_stack_count(), before_total + 1);
+
+        // 在活跃区 [mid_sp, stack_top) 内写入一个 GC 对象指针
+        let obj = unsafe { gc_alloc(64, ObjectType::Conservative) };
+        assert!(!obj.is_null());
+        stack_buf[300] = obj as u64;
+
+        // 注册 saved callee-saved registers 区域并写入另一个 GC 对象指针
+        let mut saved_regs: [u64; 10] = [0; 10];
+        let obj_in_reg = unsafe { gc_alloc(64, ObjectType::Conservative) };
+        assert!(!obj_in_reg.is_null());
+        saved_regs[0] = obj_in_reg as u64;
+        let regs_start = saved_regs.as_ptr() as *const u8;
+        let regs_end = unsafe { regs_start.add(std::mem::size_of_val(&saved_regs)) };
+        assert!(unsafe { set_fiber_context_regs_range(handle, regs_start, regs_end) });
+
+        // 触发 GC：活跃栈与寄存器中的根应安全存活
+        unsafe {
+            gc_trigger_collect();
+        }
+        assert_ne!(stack_buf[300], 0);
+        assert_ne!(saved_regs[0], 0);
+
+        // 动态更新 SP 更靠近 stack_top，并清除 regs 扫描
+        let higher_sp = unsafe { usable_base.add(400 * std::mem::size_of::<u64>()) };
+        assert!(unsafe { update_fiber_stack_sp(handle, higher_sp) });
+        assert!(unsafe { set_fiber_context_regs_range(handle, ptr::null(), ptr::null()) });
+
+        // 注销并释放缓冲区后触发 GC，确认无悬空扫描器
+        assert!(unregister_fiber_stack_range(handle));
+        assert_eq!(active_fiber_stack_count(), before_fibers);
+        assert_eq!(registered_virtual_stack_count(), before_total);
+        drop(stack_buf);
+        unsafe {
+            gc_trigger_collect();
+        }
     }
 }

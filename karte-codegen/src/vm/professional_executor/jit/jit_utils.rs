@@ -49,3 +49,8 @@ pub fn is_entry_function(name: &str, program: &LirProgram) -> bool {
 
     name == "main" || name == karte_mir::lower::SCRIPT_ENTRY_POINT
 }
+
+/// 判断给定函数名是否为 One-shot Fiber body 入口函数（由 `karte_rt_fiber_create` 按 C ABI 调用）
+pub fn is_fiber_entry_function(name: &str) -> bool {
+    name.starts_with("__fiber_body_") || name.contains("::__fiber_body_")
+}

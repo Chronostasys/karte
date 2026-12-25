@@ -1,5 +1,6 @@
 // Karte VS Code 扩展入口点
 
+import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as vscode from 'vscode';
@@ -44,8 +45,15 @@ function findServerPath(): string | null {
     }
   }
 
-  // 3. 尝试 PATH 中的命令
-  outputChannel.appendLine('Server not found in workspace, will try PATH');
+  // 3. 回退到 ~/.cargo/bin/karte-lsp-server（macOS Finder/Dock 启动的 VS Code 通常不在 PATH 中包含 ~/.cargo/bin）
+  const cargoBinServer = path.join(os.homedir(), '.cargo', 'bin', 'karte-lsp-server');
+  if (fs.existsSync(cargoBinServer)) {
+    outputChannel.appendLine(`Found server in cargo bin: ${cargoBinServer}`);
+    return cargoBinServer;
+  }
+
+  // 4. 尝试 PATH 中的命令
+  outputChannel.appendLine('Server not found in workspace or ~/.cargo/bin, will try PATH');
   return 'karte-lsp-server';
 }
 
@@ -53,13 +61,13 @@ export function activate(context: vscode.ExtensionContext) {
   // 创建输出通道
   outputChannel = vscode.window.createOutputChannel('Karte Language Server');
   outputChannel.appendLine('Karte language support is activating...');
-  outputChannel.show(true);
 
   // 查找服务器路径
   const serverPath = findServerPath();
   if (!serverPath) {
     const message = 'Could not find karte-lsp-server. Please build it or configure the path.';
     outputChannel.appendLine(`ERROR: ${message}`);
+    outputChannel.show(true);
     vscode.window.showErrorMessage(message);
     return;
   }
@@ -73,7 +81,7 @@ export function activate(context: vscode.ExtensionContext) {
     options: {
       env: {
         ...process.env,
-        RUST_LOG: 'debug', // 启用 Rust 日志
+        RUST_LOG: process.env.RUST_LOG || 'info',
       },
     },
   };
@@ -106,7 +114,65 @@ export function activate(context: vscode.ExtensionContext) {
     },
     (error) => {
       outputChannel.appendLine(`✗ Failed to start LSP client: ${error}`);
+      outputChannel.show(true);
       vscode.window.showErrorMessage(`Failed to start Karte LSP: ${error.message}`);
+    }
+  );
+
+  // 注册命令：将 LSP CodeLens 传入的纯 JSON 参数转换为真正的 vscode.Uri / Position / Location[] 后调用内置 showReferences
+  const showReferencesCommand = vscode.commands.registerCommand(
+    'karte.showReferences',
+    async (
+      uriArg: string | vscode.Uri,
+      posArg: { line: number; character: number } | vscode.Position,
+      locationsArg?: Array<{
+        uri: string | vscode.Uri;
+        range: {
+          start: { line: number; character: number } | vscode.Position;
+          end: { line: number; character: number } | vscode.Position;
+        };
+      }>
+    ) => {
+      if (!uriArg) {
+        return;
+      }
+      const uri =
+        uriArg instanceof vscode.Uri ? uriArg : vscode.Uri.parse(String(uriArg));
+      const position =
+        posArg instanceof vscode.Position
+          ? posArg
+          : new vscode.Position(posArg?.line ?? 0, posArg?.character ?? 0);
+      const vscodeLocations = Array.isArray(locationsArg)
+        ? locationsArg
+            .filter((loc) => loc && loc.uri && loc.range)
+            .map((loc) => {
+              const locUri =
+                loc.uri instanceof vscode.Uri
+                  ? loc.uri
+                  : vscode.Uri.parse(String(loc.uri));
+              const start =
+                loc.range.start instanceof vscode.Position
+                  ? loc.range.start
+                  : new vscode.Position(
+                      loc.range.start.line,
+                      loc.range.start.character
+                    );
+              const end =
+                loc.range.end instanceof vscode.Position
+                  ? loc.range.end
+                  : new vscode.Position(
+                      loc.range.end.line,
+                      loc.range.end.character
+                    );
+              return new vscode.Location(locUri, new vscode.Range(start, end));
+            })
+        : [];
+      await vscode.commands.executeCommand(
+        'editor.action.showReferences',
+        uri,
+        position,
+        vscodeLocations
+      );
     }
   );
 
@@ -124,6 +190,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
   );
 
+  context.subscriptions.push(showReferencesCommand);
   context.subscriptions.push(restartCommand);
   context.subscriptions.push(outputChannel);
 }

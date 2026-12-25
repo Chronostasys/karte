@@ -187,12 +187,12 @@ impl TaggedUnionManager {
     ) -> Vec<Instruction> {
         let mut instructions = Vec::new();
 
-        // 1. 分配Tagged Union结构体内存 (16字节)
+        // 1. 在 GC 堆上分配 Tagged Union 结构体内存 (16字节)，避免返回或跨帧保存时产生悬垂栈指针
         instructions.push(Instruction::Alloc {
             dst: dst_register,
             size: self.layout.total_size,
             alignment: self.layout.alignment,
-            allocation_type: AllocationType::Stack,
+            allocation_type: AllocationType::Heap,
             span,
         });
 

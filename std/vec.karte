@@ -1,0 +1,349 @@
+module std.vec
+
+// Encapsulated generic dynamic array backed by a 24-byte GC header:
+//   hdr + 0:  buf pointer (cap * 8 bytes)
+//   hdr + 8:  len (number of live elements)
+//   hdr + 16: cap (allocated slot capacity, >= 4)
+struct Vec<T> {
+    hdr: number,
+    _marker: Option<T>,
+}
+
+struct IntVec {
+    hdr: number,
+    _keep: Option<number>,
+}
+
+fn _vec_new_hdr(cap: number) -> number {
+    let actual_cap = if cap < 4 { 4 } else { cap };
+    let hdr = gc_alloc(24);
+    let buf = gc_alloc(actual_cap * 8);
+    mem_store64(hdr, buf);
+    mem_store64(hdr + 8, 0);
+    mem_store64(hdr + 16, actual_cap);
+    hdr
+}
+
+fn _vec_grow(hdr: number, min_cap: number) -> () {
+    let old_buf = mem_load64(hdr);
+    let alen = mem_load64(hdr + 8);
+    let old_cap = mem_load64(hdr + 16);
+    let mut new_cap = if old_cap < 4 { 4 } else { old_cap * 2 };
+    while new_cap < min_cap {
+        new_cap = new_cap * 2;
+    }
+    let new_buf = gc_alloc(new_cap * 8);
+    let mut i = 0;
+    while i < alen {
+        mem_store64(new_buf + i * 8, mem_load64(old_buf + i * 8));
+        i = i + 1;
+    }
+    mem_store64(hdr, new_buf);
+    mem_store64(hdr + 16, new_cap);
+}
+
+fn vec_with_capacity<T>(cap: number) -> Vec<T> {
+    Vec { hdr: _vec_new_hdr(cap), _marker: None }
+}
+
+fn vec_new<T>() -> Vec<T> {
+    vec_with_capacity(8)
+}
+
+fn vec_len<T>(v: Vec<T>) -> number {
+    mem_load64(v.hdr + 8)
+}
+
+fn vec_cap<T>(v: Vec<T>) -> number {
+    mem_load64(v.hdr + 16)
+}
+
+fn vec_is_empty<T>(v: Vec<T>) -> bool {
+    mem_load64(v.hdr + 8) == 0
+}
+
+fn vec_push<T>(v: Vec<T>, item: T) -> () {
+    let alen = mem_load64(v.hdr + 8);
+    let cap = mem_load64(v.hdr + 16);
+    if alen >= cap {
+        _vec_grow(v.hdr, alen + 1);
+    }
+    let buf = mem_load64(v.hdr);
+    mem_store64(buf + alen * 8, unsafe_cast(item));
+    mem_store64(v.hdr + 8, alen + 1);
+}
+
+fn vec_pop<T>(v: Vec<T>) -> Option<T> {
+    let alen = mem_load64(v.hdr + 8);
+    if alen <= 0 {
+        return None;
+    }
+    let last_idx = alen - 1;
+    let buf = mem_load64(v.hdr);
+    let item: T = unsafe_cast(mem_load64(buf + last_idx * 8));
+    mem_store64(buf + last_idx * 8, 0);
+    mem_store64(v.hdr + 8, last_idx);
+    Some(item)
+}
+
+fn vec_get<T>(v: Vec<T>, idx: number) -> Option<T> {
+    let alen = mem_load64(v.hdr + 8);
+    if idx < 0 || idx >= alen {
+        return None;
+    }
+    let buf = mem_load64(v.hdr);
+    Some(unsafe_cast(mem_load64(buf + idx * 8)))
+}
+
+fn vec_set<T>(v: Vec<T>, idx: number, item: T) -> bool {
+    let alen = mem_load64(v.hdr + 8);
+    if idx < 0 || idx >= alen {
+        return false;
+    }
+    let buf = mem_load64(v.hdr);
+    mem_store64(buf + idx * 8, unsafe_cast(item));
+    true
+}
+
+fn vec_insert<T>(v: Vec<T>, idx: number, item: T) -> bool {
+    let alen = mem_load64(v.hdr + 8);
+    if idx < 0 || idx > alen {
+        return false;
+    }
+    let cap = mem_load64(v.hdr + 16);
+    if alen >= cap {
+        _vec_grow(v.hdr, alen + 1);
+    }
+    let buf = mem_load64(v.hdr);
+    let mut i = alen;
+    while i > idx {
+        mem_store64(buf + i * 8, mem_load64(buf + (i - 1) * 8));
+        i = i - 1;
+    }
+    mem_store64(buf + idx * 8, unsafe_cast(item));
+    mem_store64(v.hdr + 8, alen + 1);
+    true
+}
+
+fn vec_remove<T>(v: Vec<T>, idx: number) -> Option<T> {
+    let alen = mem_load64(v.hdr + 8);
+    if idx < 0 || idx >= alen {
+        return None;
+    }
+    let buf = mem_load64(v.hdr);
+    let removed: T = unsafe_cast(mem_load64(buf + idx * 8));
+    let mut i = idx;
+    while i < alen - 1 {
+        mem_store64(buf + i * 8, mem_load64(buf + (i + 1) * 8));
+        i = i + 1;
+    }
+    mem_store64(buf + (alen - 1) * 8, 0);
+    mem_store64(v.hdr + 8, alen - 1);
+    Some(removed)
+}
+
+fn vec_clear<T>(v: Vec<T>) -> () {
+    let alen = mem_load64(v.hdr + 8);
+    let buf = mem_load64(v.hdr);
+    let mut i = 0;
+    while i < alen {
+        mem_store64(buf + i * 8, 0);
+        i = i + 1;
+    }
+    mem_store64(v.hdr + 8, 0);
+}
+
+fn vec_map<T, U>(v: Vec<T>, f: fn(T) -> U) -> Vec<U> {
+    let alen = mem_load64(v.hdr + 8);
+    let out: Vec<U> = vec_with_capacity(if alen > 4 { alen } else { 4 });
+    let buf = mem_load64(v.hdr);
+    let mut i = 0;
+    while i < alen {
+        let item: T = unsafe_cast(mem_load64(buf + i * 8));
+        vec_push(out, f(item));
+        i = i + 1;
+    }
+    out
+}
+
+fn vec_filter<T>(v: Vec<T>, pred: fn(T) -> bool) -> Vec<T> {
+    let alen = mem_load64(v.hdr + 8);
+    let out: Vec<T> = vec_with_capacity(if alen > 4 { alen } else { 4 });
+    let buf = mem_load64(v.hdr);
+    let mut i = 0;
+    while i < alen {
+        let item: T = unsafe_cast(mem_load64(buf + i * 8));
+        if pred(item) {
+            vec_push(out, item);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn vec_fold<T, A>(v: Vec<T>, init: A, f: fn(A, T) -> A) -> A {
+    let alen = mem_load64(v.hdr + 8);
+    let buf = mem_load64(v.hdr);
+    let mut acc = init;
+    let mut i = 0;
+    while i < alen {
+        let item: T = unsafe_cast(mem_load64(buf + i * 8));
+        acc = f(acc, item);
+        i = i + 1;
+    }
+    acc
+}
+
+// ============================================================================
+// Concrete IntVec (number elements — works seamlessly across module boundaries)
+// ============================================================================
+
+fn intvec_with_capacity(cap: number) -> IntVec {
+    IntVec { hdr: _vec_new_hdr(cap), _keep: None }
+}
+
+fn intvec_new() -> IntVec {
+    intvec_with_capacity(8)
+}
+
+fn intvec_len(v: IntVec) -> number {
+    mem_load64(v.hdr + 8)
+}
+
+fn intvec_cap(v: IntVec) -> number {
+    mem_load64(v.hdr + 16)
+}
+
+fn intvec_is_empty(v: IntVec) -> bool {
+    mem_load64(v.hdr + 8) == 0
+}
+
+fn intvec_push(v: IntVec, item: number) -> () {
+    let alen = mem_load64(v.hdr + 8);
+    let cap = mem_load64(v.hdr + 16);
+    if alen >= cap {
+        _vec_grow(v.hdr, alen + 1);
+    }
+    let buf = mem_load64(v.hdr);
+    mem_store64(buf + alen * 8, item);
+    mem_store64(v.hdr + 8, alen + 1);
+}
+
+fn intvec_pop(v: IntVec) -> Option<number> {
+    let alen = mem_load64(v.hdr + 8);
+    if alen <= 0 {
+        return None;
+    }
+    let last_idx = alen - 1;
+    let buf = mem_load64(v.hdr);
+    let item = mem_load64(buf + last_idx * 8);
+    mem_store64(buf + last_idx * 8, 0);
+    mem_store64(v.hdr + 8, last_idx);
+    Some(item)
+}
+
+fn intvec_get(v: IntVec, idx: number) -> Option<number> {
+    let alen = mem_load64(v.hdr + 8);
+    if idx < 0 || idx >= alen {
+        return None;
+    }
+    let buf = mem_load64(v.hdr);
+    Some(mem_load64(buf + idx * 8))
+}
+
+fn intvec_set(v: IntVec, idx: number, item: number) -> bool {
+    let alen = mem_load64(v.hdr + 8);
+    if idx < 0 || idx >= alen {
+        return false;
+    }
+    let buf = mem_load64(v.hdr);
+    mem_store64(buf + idx * 8, item);
+    true
+}
+
+fn intvec_insert(v: IntVec, idx: number, item: number) -> bool {
+    let alen = mem_load64(v.hdr + 8);
+    if idx < 0 || idx > alen {
+        return false;
+    }
+    let cap = mem_load64(v.hdr + 16);
+    if alen >= cap {
+        _vec_grow(v.hdr, alen + 1);
+    }
+    let buf = mem_load64(v.hdr);
+    let mut i = alen;
+    while i > idx {
+        mem_store64(buf + i * 8, mem_load64(buf + (i - 1) * 8));
+        i = i - 1;
+    }
+    mem_store64(buf + idx * 8, item);
+    mem_store64(v.hdr + 8, alen + 1);
+    true
+}
+
+fn intvec_remove(v: IntVec, idx: number) -> Option<number> {
+    let alen = mem_load64(v.hdr + 8);
+    if idx < 0 || idx >= alen {
+        return None;
+    }
+    let buf = mem_load64(v.hdr);
+    let removed = mem_load64(buf + idx * 8);
+    let mut i = idx;
+    while i < alen - 1 {
+        mem_store64(buf + i * 8, mem_load64(buf + (i + 1) * 8));
+        i = i + 1;
+    }
+    mem_store64(buf + (alen - 1) * 8, 0);
+    mem_store64(v.hdr + 8, alen - 1);
+    Some(removed)
+}
+
+fn intvec_clear(v: IntVec) -> () {
+    let alen = mem_load64(v.hdr + 8);
+    let buf = mem_load64(v.hdr);
+    let mut i = 0;
+    while i < alen {
+        mem_store64(buf + i * 8, 0);
+        i = i + 1;
+    }
+    mem_store64(v.hdr + 8, 0);
+}
+
+fn intvec_map(v: IntVec, f: fn(number) -> number) -> IntVec {
+    let alen = mem_load64(v.hdr + 8);
+    let out = intvec_with_capacity(if alen > 4 { alen } else { 4 });
+    let buf = mem_load64(v.hdr);
+    let mut i = 0;
+    while i < alen {
+        intvec_push(out, f(mem_load64(buf + i * 8)));
+        i = i + 1;
+    }
+    out
+}
+
+fn intvec_filter(v: IntVec, pred: fn(number) -> bool) -> IntVec {
+    let alen = mem_load64(v.hdr + 8);
+    let out = intvec_with_capacity(if alen > 4 { alen } else { 4 });
+    let buf = mem_load64(v.hdr);
+    let mut i = 0;
+    while i < alen {
+        let item = mem_load64(buf + i * 8);
+        if pred(item) {
+            intvec_push(out, item);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn intvec_fold(v: IntVec, init: number, f: fn(number, number) -> number) -> number {
+    let alen = mem_load64(v.hdr + 8);
+    let buf = mem_load64(v.hdr);
+    let mut acc = init;
+    let mut i = 0;
+    while i < alen {
+        acc = f(acc, mem_load64(buf + i * 8));
+        i = i + 1;
+    }
+    acc
+}

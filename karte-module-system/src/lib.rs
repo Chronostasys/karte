@@ -59,6 +59,9 @@ pub struct ModuleMetadata {
     pub source_fingerprint: u64,
     /// Hash of the manifest contents that produced this metadata
     pub manifest_hash: u64,
+    /// 是否属于外部依赖包（如自动注入的 `std.*` 标准库）；
+    /// 外部依赖在构建用户项目时会抑制非 Error 级别警告（类比 Cargo `--cap-lints allow`）。
+    pub is_external: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +264,7 @@ impl ModuleGraph {
                     dependencies,
                     source_fingerprint: fingerprint,
                     manifest_hash,
+                    is_external: false,
                 },
             );
         }
@@ -288,6 +292,7 @@ impl ModuleGraph {
             dependencies: Vec::new(),
             source_fingerprint: fingerprint,
             manifest_hash: fingerprint,
+            is_external: false,
         };
 
         let mut nodes = HashMap::new();
@@ -557,6 +562,7 @@ fn inject_prelude_module(
                     dependencies: Vec::new(),
                     source_fingerprint: fingerprint,
                     manifest_hash: fingerprint,
+                    is_external: true,
                 },
             );
         }
@@ -629,30 +635,253 @@ fn inject_prelude_module(
                 dependencies,
                 source_fingerprint: fingerprint,
                 manifest_hash: std_manifest_hash,
+                is_external: true,
             },
         );
         std_module_ids.push(id);
     }
 
-    // 3. 将所有 std 模块自动添加为所有非 std 模块的依赖
-    //    这样用户可以 import std.core、std.prelude 等任何 std 子模块
-    let all_std_ids: Vec<ModuleId> = std_module_ids.clone();
+    // 3. 仅按需绑定实际用到的 `std.*` 模块（绝不把所有 12 个 std 子模块强塞给每个用户模块！）：
+    //    - 解析每个非 std 模块的源码，添加其显式 `import std.xxx` 引用的标准库模块；
+    //    - 仅当模块显式导入/依赖 `std.prelude`，或调用了未在本地定义/导入的 `std.prelude` 符号
+    //      （例如 `test_std` 中免导入调用 `gcd`/`println`）时，才注入 `std.prelude` 及其直接依赖。
+    let available_std: HashSet<String> = std_module_ids
+        .iter()
+        .map(|id| id.as_str().to_string())
+        .collect();
+    let prelude_id = ModuleId::new(PRELUDE_DEFAULT_ID);
+    let prelude_symbols = nodes
+        .get(&prelude_id)
+        .map(|meta| extract_prelude_exported_symbols(&meta.sources))
+        .unwrap_or_default();
+    let prelude_direct_deps: Vec<ModuleId> = nodes
+        .get(&prelude_id)
+        .map(|meta| meta.dependencies.clone())
+        .unwrap_or_default();
+
     let module_ids: Vec<ModuleId> = nodes.keys().cloned().collect();
     for mid in module_ids {
-        // 不修改 std 模块自身的依赖
         if mid.as_str().starts_with("std.") {
             continue;
         }
+        let Some(sources) = nodes.get(&mid).map(|m| m.sources.clone()) else {
+            continue;
+        };
+        let (explicit_std_deps, needs_prelude_from_source) =
+            scan_module_std_usage(&sources, &available_std, &prelude_symbols);
+
         if let Some(meta) = nodes.get_mut(&mid) {
-            for std_id in &all_std_ids {
-                if !meta.dependencies.contains(std_id) {
-                    meta.dependencies.push(std_id.clone());
+            for dep_name in explicit_std_deps {
+                let dep_id = ModuleId::new(dep_name);
+                if !meta.dependencies.contains(&dep_id) {
+                    meta.dependencies.push(dep_id);
+                }
+            }
+            let wants_prelude =
+                needs_prelude_from_source || meta.dependencies.contains(&prelude_id);
+            if wants_prelude && nodes_contains_prelude(&available_std) {
+                if !meta.dependencies.contains(&prelude_id) {
+                    meta.dependencies.push(prelude_id.clone());
+                }
+                for pdep in &prelude_direct_deps {
+                    if !meta.dependencies.contains(pdep) {
+                        meta.dependencies.push(pdep.clone());
+                    }
                 }
             }
         }
     }
 
     Ok(())
+}
+
+fn nodes_contains_prelude(available_std: &HashSet<String>) -> bool {
+    available_std.contains(PRELUDE_DEFAULT_ID)
+}
+
+/// 从 `std/prelude.karte` 的 `import mod::{sym1, sym2, ...}` 语句中提取全部 prelude 导出符号名
+fn extract_prelude_exported_symbols(sources: &[PathBuf]) -> HashSet<String> {
+    use karte_lexer::{tokenize, Token};
+    let mut symbols = HashSet::new();
+    for path in sources {
+        let Ok(src) = fs::read_to_string(path) else {
+            continue;
+        };
+        let (tokens, _) = tokenize(&src);
+        let mut i = 0;
+        while i < tokens.len() {
+            if matches!(&tokens[i].token, Token::Identifier(s) if s == "import") {
+                i += 1;
+                // 跳过模块路径直到 `::` 或 `;` / 下一个声明
+                while i < tokens.len() {
+                    match &tokens[i].token {
+                        Token::DoubleColon => {
+                            i += 1;
+                            if i < tokens.len() && matches!(tokens[i].token, Token::LeftBrace) {
+                                i += 1;
+                                while i < tokens.len()
+                                    && !matches!(tokens[i].token, Token::RightBrace)
+                                {
+                                    if let Token::Identifier(sym) = &tokens[i].token {
+                                        if sym != "as" {
+                                            symbols.insert(sym.clone());
+                                        }
+                                    }
+                                    i += 1;
+                                }
+                            } else if let Some(tok) = tokens.get(i) {
+                                if let Token::Identifier(sym) = &tok.token {
+                                    symbols.insert(sym.clone());
+                                }
+                            }
+                            break;
+                        }
+                        Token::Semicolon => break,
+                        Token::Identifier(kw) if kw == "fn" || kw == "struct" || kw == "enum" => {
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    symbols
+}
+
+/// 扫描模块的源码 token，精确识别：
+/// 1. 显式 `import std.xxx` 引用到的标准库模块列表；
+/// 2. 是否存在对未在本地定义/导入的 `std.prelude` 函数的隐式调用。
+fn scan_module_std_usage(
+    sources: &[PathBuf],
+    available_std: &HashSet<String>,
+    prelude_symbols: &HashSet<String>,
+) -> (Vec<String>, bool) {
+    use karte_lexer::{tokenize, Token};
+
+    const COMPILER_BUILTINS: &[&str] = &[
+        "abs",
+        "min",
+        "max",
+        "clamp",
+        "trim",
+        "len",
+        "print",
+        "to_string",
+        "char_to_string",
+        "sqrt",
+    ];
+
+    let mut explicit_std_deps: Vec<String> = Vec::new();
+    let mut local_defined_or_imported: HashSet<String> = HashSet::new();
+    let mut called_idents: HashSet<String> = HashSet::new();
+
+    for path in sources {
+        let Ok(src) = fs::read_to_string(path) else {
+            continue;
+        };
+        let (tokens, _) = tokenize(&src);
+        let mut i = 0;
+        while i < tokens.len() {
+            match &tokens[i].token {
+                Token::Identifier(kw) if kw == "import" => {
+                    i += 1;
+                    // 读取 `seg1 (. seg2)*`
+                    let mut segs: Vec<String> = Vec::new();
+                    while i < tokens.len() {
+                        if let Token::Identifier(seg) = &tokens[i].token {
+                            segs.push(seg.clone());
+                            i += 1;
+                            if i < tokens.len() && matches!(tokens[i].token, Token::Dot) {
+                                i += 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let full_path = segs.join(".");
+                    let has_double_colon =
+                        i < tokens.len() && matches!(tokens[i].token, Token::DoubleColon);
+
+                    if has_double_colon {
+                        if available_std.contains(&full_path)
+                            && !explicit_std_deps.contains(&full_path)
+                        {
+                            explicit_std_deps.push(full_path);
+                        }
+                        i += 1; // skip `::`
+                        if i < tokens.len() && matches!(tokens[i].token, Token::LeftBrace) {
+                            i += 1;
+                            while i < tokens.len() && !matches!(tokens[i].token, Token::RightBrace)
+                            {
+                                if let Token::Identifier(sym) = &tokens[i].token {
+                                    if sym != "as" {
+                                        local_defined_or_imported.insert(sym.clone());
+                                    }
+                                }
+                                i += 1;
+                            }
+                        } else if let Some(tok) = tokens.get(i) {
+                            if let Token::Identifier(sym) = &tok.token {
+                                local_defined_or_imported.insert(sym.clone());
+                            }
+                        }
+                    } else if !segs.is_empty() {
+                        if available_std.contains(&full_path) {
+                            if !explicit_std_deps.contains(&full_path) {
+                                explicit_std_deps.push(full_path);
+                            }
+                        } else if segs.len() >= 2 {
+                            // 支持 `import std.io.println;` 形式
+                            let parent_path = segs[..segs.len() - 1].join(".");
+                            if available_std.contains(&parent_path)
+                                && !explicit_std_deps.contains(&parent_path)
+                            {
+                                explicit_std_deps.push(parent_path);
+                            }
+                            if let Some(last) = segs.last() {
+                                local_defined_or_imported.insert(last.clone());
+                            }
+                        }
+                    }
+                }
+                Token::Identifier(kw) if kw == "fn" => {
+                    if let Some(next) = tokens.get(i + 1) {
+                        if let Token::Identifier(fn_name) = &next.token {
+                            local_defined_or_imported.insert(fn_name.clone());
+                        }
+                    }
+                }
+                Token::Identifier(name) => {
+                    // 仅识别独立函数调用 `<name>(`，排除 `obj.name(`、`mod::name(` 与 `fn name(`
+                    let followed_by_lparen =
+                        matches!(tokens.get(i + 1).map(|t| &t.token), Some(Token::LeftParen));
+                    let preceded_by_qualifier = i > 0
+                        && matches!(
+                            &tokens[i - 1].token,
+                            Token::Dot | Token::DoubleColon
+                        );
+                    let preceded_by_fn = i > 0
+                        && matches!(&tokens[i - 1].token, Token::Identifier(prev) if prev == "fn");
+                    if followed_by_lparen && !preceded_by_qualifier && !preceded_by_fn {
+                        called_idents.insert(name.clone());
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    let needs_prelude = explicit_std_deps.iter().any(|d| d == PRELUDE_DEFAULT_ID)
+        || called_idents.iter().any(|ident| {
+            prelude_symbols.contains(ident)
+                && !local_defined_or_imported.contains(ident)
+                && !COMPILER_BUILTINS.contains(&ident.as_str())
+        });
+
+    (explicit_std_deps, needs_prelude)
 }
 
 fn prelude_env_config() -> Option<(ModuleId, PathBuf)> {
@@ -837,5 +1066,85 @@ deps = ["helper"]
         );
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raytracer_plan_excludes_unreachable_std_euler_and_marks_std_external() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let raytracer_entry = repo_root.join("examples/raytracer/src/main.karte");
+        if !raytracer_entry.exists() {
+            return;
+        }
+        let graph = ModuleGraph::load_for_entry(&raytracer_entry).unwrap();
+        let plan = graph.plan_for_entry(&raytracer_entry).unwrap();
+        let names: Vec<&str> = plan.sequence.iter().map(|m| m.as_str()).collect();
+
+        assert!(
+            !names.contains(&"std.euler"),
+            "unreachable std.euler must NOT be compiled for raytracer, got: {:?}",
+            names
+        );
+        assert!(
+            !names.contains(&"std.hashmap") && !names.contains(&"std.vec"),
+            "unused std modules must NOT be compiled for raytracer, got: {:?}",
+            names
+        );
+        assert!(
+            names.contains(&"std.io") && names.contains(&"std.string"),
+            "imported std.io and std.string must be in raytracer plan, got: {:?}",
+            names
+        );
+        assert!(
+            graph.metadata(&ModuleId::new("std.io")).unwrap().is_external,
+            "injected std.io must be marked is_external = true"
+        );
+        assert!(
+            !graph.metadata(&ModuleId::new("main")).unwrap().is_external,
+            "user entry module must be marked is_external = false"
+        );
+    }
+
+    #[test]
+    fn test_std_implicit_prelude_pulls_core_without_euler_and_test_project_stays_minimal() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+
+        let test_std_entry = repo_root.join("test_std/src/main.karte");
+        if test_std_entry.exists() {
+            let graph = ModuleGraph::load_for_entry(&test_std_entry).unwrap();
+            let plan = graph.plan_for_entry(&test_std_entry).unwrap();
+            let names: Vec<&str> = plan.sequence.iter().map(|m| m.as_str()).collect();
+            assert!(
+                names.contains(&"std.prelude") && names.contains(&"std.core"),
+                "test_std implicit prelude calls must include std.prelude & std.core: {:?}",
+                names
+            );
+            assert!(
+                !names.contains(&"std.euler"),
+                "test_std must NOT pull in unreachable std.euler: {:?}",
+                names
+            );
+        }
+
+        let test_proj_entry = repo_root.join("test_project/src/main.karte");
+        if test_proj_entry.exists() {
+            let graph = ModuleGraph::load_for_entry(&test_proj_entry).unwrap();
+            let plan = graph.plan_for_entry(&test_proj_entry).unwrap();
+            let names: Vec<&str> = plan.sequence.iter().map(|m| m.as_str()).collect();
+            assert_eq!(
+                names.len(),
+                3,
+                "test_project should compile only utils.sub + utils + main, got: {:?}",
+                names
+            );
+            assert!(
+                !names.iter().any(|n| n.starts_with("std.")),
+                "test_project uses no std modules and must not pull any std.* in: {:?}",
+                names
+            );
+        }
     }
 }

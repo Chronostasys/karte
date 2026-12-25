@@ -1,79 +1,97 @@
-//! GPU 张量管理
+//! GPU & CPU tensor helpers.
 //!
-//! GpuTensor 表示 GPU 显存中的一块数据。
-//! 底层通过 CUDA Driver API 的 cuMemAlloc/cuMemFree 管理。
+//! `GpuTensor` owns a real RAII `CudaBuffer` (freed automatically via `cuMemFree_v2` on `Drop`),
+//! degrading gracefully to `None` when no CUDA GPU is available.
 
-use crate::ffi;
+use std::fmt;
 
-/// GPU 张量 — 存储在 GPU 全局内存中的多维数组
-#[derive(Debug)]
+use crate::cuda_runtime::{CudaBuffer, CudaRuntime};
+
+/// Multi-dimensional tensor stored in CUDA global device memory with RAII cleanup.
 pub struct GpuTensor {
-    /// GPU 设备地址
+    /// Device virtual address (`CUdeviceptr`).
     pub device_ptr: u64,
-    /// 元素类型大小（字节）
+    /// Size of each element in bytes.
     pub elem_size: usize,
-    /// 形状（各维度大小）
+    /// Tensor dimensions.
     pub shape: Vec<usize>,
-    /// 总字节数
+    /// Total allocated byte size.
     pub nbytes: usize,
+    /// Underlying RAII CUDA allocation (automatically calls `cuMemFree_v2` on Drop).
+    buffer: Option<CudaBuffer>,
+}
+
+impl fmt::Debug for GpuTensor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuTensor")
+            .field("device_ptr", &self.device_ptr)
+            .field("elem_size", &self.elem_size)
+            .field("shape", &self.shape)
+            .field("nbytes", &self.nbytes)
+            .finish()
+    }
 }
 
 impl GpuTensor {
-    /// 在 GPU 上分配零初始化的张量
+    /// Allocate a zero-initialized tensor on CUDA device 0.
+    /// Returns `None` if `nbytes == 0` or no CUDA GPU is available.
     pub fn zeros(elem_size: usize, shape: &[usize]) -> Option<Self> {
-        let nbytes: usize = shape.iter().product::<usize>() * elem_size;
-        if nbytes == 0 {
+        let nbytes: usize = shape.iter().try_fold(elem_size, |acc, &d| acc.checked_mul(d))?;
+        if nbytes == 0 || shape.is_empty() {
             return None;
         }
-
-        // 在实际实现中调用 cuMemAlloc
-        // 目前返回 None 表示无 GPU 支持
-        if !ffi::is_cuda_available() {
-            return None;
-        }
-
-        // GPU 分配逻辑占位
-        // let device_ptr = unsafe { cu_mem_alloc(nbytes as u64) };
-        None
+        let rt = CudaRuntime::new();
+        let buffer = rt.alloc_buffer(nbytes).ok()?;
+        let zeros = vec![0u8; nbytes];
+        buffer.copy_from_host(&zeros).ok()?;
+        let device_ptr = buffer.device_ptr();
+        Some(Self {
+            device_ptr,
+            elem_size,
+            shape: shape.to_vec(),
+            nbytes,
+            buffer: Some(buffer),
+        })
     }
 
-    /// 从 host 数据创建 GPU 张量（Host → Device 拷贝）
+    /// Allocate a GPU tensor and upload `data` via `cuMemcpyHtoD_v2`.
     pub fn from_host(data: &[u8], elem_size: usize, shape: &[usize]) -> Option<Self> {
-        let tensor = Self::zeros(elem_size, shape)?;
-        // 在实际实现中调用 cuMemcpyHtoD
-        // unsafe { cu_memcpy_h2d(tensor.device_ptr, data.as_ptr(), data.len()); }
-        Some(tensor)
+        let nbytes: usize = shape.iter().try_fold(elem_size, |acc, &d| acc.checked_mul(d))?;
+        if nbytes == 0 || shape.is_empty() || data.len() != nbytes {
+            return None;
+        }
+        let rt = CudaRuntime::new();
+        let buffer = rt.alloc_buffer(nbytes).ok()?;
+        buffer.copy_from_host(data).ok()?;
+        let device_ptr = buffer.device_ptr();
+        Some(Self {
+            device_ptr,
+            elem_size,
+            shape: shape.to_vec(),
+            nbytes,
+            buffer: Some(buffer),
+        })
     }
 
-    /// 将 GPU 张量数据拷贝回 host（Device → Host 拷贝）
+    /// Copy the GPU tensor contents back to host memory via `cuMemcpyDtoH_v2`.
     pub fn to_host(&self) -> Vec<u8> {
         let mut buf = vec![0u8; self.nbytes];
-        // 在实际实现中调用 cuMemcpyDtoH
-        // unsafe { cu_memcpy_d2h(buf.as_mut_ptr(), self.device_ptr, self.nbytes); }
+        if let Some(ref cuda_buf) = self.buffer {
+            let _ = cuda_buf.copy_to_host(&mut buf);
+        }
         buf
     }
 
-    /// 元素总数
+    /// Total number of elements in the tensor.
     pub fn num_elements(&self) -> usize {
         self.shape.iter().product()
     }
 }
 
-impl Drop for GpuTensor {
-    fn drop(&mut self) {
-        if self.device_ptr != 0 {
-            // 在实际实现中调用 cuMemFree
-            // unsafe { cu_mem_free(self.device_ptr); }
-        }
-    }
-}
-
-/// CPU 回退张量 — 在无 GPU 时用于模拟执行
+/// CPU fallback tensor for host-side testing and simulation.
 #[derive(Debug, Clone)]
 pub struct CpuTensor {
-    /// 数据存储（i64 数组，底层可以是任意类型）
     pub data: Vec<i64>,
-    /// 形状
     pub shape: Vec<usize>,
 }
 
@@ -97,7 +115,7 @@ impl CpuTensor {
         self.data.len()
     }
 
-    /// 计算多维索引到一维偏移
+    /// Compute row-major flat index from multi-dimensional indices.
     pub fn offset(&self, indices: &[usize]) -> usize {
         let mut offset = 0;
         for (i, &idx) in indices.iter().enumerate() {
@@ -106,12 +124,10 @@ impl CpuTensor {
         offset
     }
 
-    /// 获取元素
     pub fn get(&self, indices: &[usize]) -> i64 {
         self.data[self.offset(indices)]
     }
 
-    /// 设置元素
     pub fn set(&mut self, indices: &[usize], value: i64) {
         let off = self.offset(indices);
         self.data[off] = value;

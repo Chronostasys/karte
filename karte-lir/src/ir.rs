@@ -66,8 +66,10 @@ pub enum ComparisonCondition {
 pub enum AllocationType {
     /// 栈分配
     Stack,
-    /// 堆分配
+    /// 堆分配（保守扫描）
     Heap,
+    /// 堆分配（无指针原子对象：`ObjectType::Atomic`，GC 跳过内部扫描）
+    HeapAtomic,
     /// 静态分配
     Static,
 }
@@ -876,6 +878,281 @@ pub enum Instruction {
         incoming: Vec<(LabelId, Operand)>,
         span: Span,
     },
+
+    // ==================== 硬件 IEEE-754 浮点指令 ====================
+    /// 浮点加法：fadd dst, src1, src2 (is_f32: false=f64, true=f32)
+    #[ir_codec(token = "fadd")]
+    FloatAdd {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        src1: Operand,
+        #[ir_codec(args)]
+        src2: Operand,
+        #[ir_codec(args)]
+        is_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 浮点减法：fsub dst, src1, src2
+    #[ir_codec(token = "fsub")]
+    FloatSub {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        src1: Operand,
+        #[ir_codec(args)]
+        src2: Operand,
+        #[ir_codec(args)]
+        is_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 浮点乘法：fmul dst, src1, src2
+    #[ir_codec(token = "fmul")]
+    FloatMul {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        src1: Operand,
+        #[ir_codec(args)]
+        src2: Operand,
+        #[ir_codec(args)]
+        is_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 浮点除法：fdiv dst, src1, src2
+    #[ir_codec(token = "fdiv")]
+    FloatDiv {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        src1: Operand,
+        #[ir_codec(args)]
+        src2: Operand,
+        #[ir_codec(args)]
+        is_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 浮点取负：fneg dst, src
+    #[ir_codec(token = "fneg")]
+    FloatNeg {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        src: Operand,
+        #[ir_codec(args)]
+        is_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 硬件浮点平方根：fsqrt dst, src (AArch64 FSQRT / x86_64 SQRTSD / RISC-V FSQRT.D)
+    #[ir_codec(token = "fsqrt")]
+    FloatSqrt {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        src: Operand,
+        #[ir_codec(args)]
+        is_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 浮点比较并设置布尔值 (0/1)
+    #[ir_codec(token = "fcmp_set")]
+    FloatCompareSet {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        condition: ComparisonCondition,
+        #[ir_codec(args)]
+        src1: Operand,
+        #[ir_codec(args)]
+        src2: Operand,
+        #[ir_codec(args)]
+        is_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 融合浮点比较与条件跳转：fbranch cond, negate, src1, src2, target, is_f32
+    ///
+    /// 语义：当 `negate == false` 时若 `(src1 <condition> src2)` 为真则跳转到 `target`；
+    /// 当 `negate == true` 时若 `!(src1 <condition> src2)` 为真（含 IEEE-754 NaN 语义）则跳转到 `target`。
+    #[ir_codec(token = "fbranch")]
+    FloatBranch {
+        #[ir_codec(args)]
+        condition: ComparisonCondition,
+        #[ir_codec(args)]
+        negate: bool,
+        #[ir_codec(args)]
+        src1: Operand,
+        #[ir_codec(args)]
+        src2: Operand,
+        #[ir_codec(args)]
+        target: LabelId,
+        #[ir_codec(args)]
+        is_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 有符号 64 位整数转浮点 (SCVTF / CVTSI2SD)
+    #[ir_codec(token = "itof")]
+    IntToFloat {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        src: Operand,
+        #[ir_codec(args)]
+        to_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 浮点截断转有符号 64 位整数 (FCVTZS / CVTTSD2SI)
+    #[ir_codec(token = "ftoi")]
+    FloatToInt {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        src: Operand,
+        #[ir_codec(args)]
+        from_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    /// 浮点精度转换 (f32 <-> f64)
+    #[ir_codec(token = "fcast")]
+    FloatCast {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        src: Operand,
+        #[ir_codec(args)]
+        from_f32: bool,
+        #[ir_codec(args)]
+        to_f32: bool,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    // ==================== One-shot Fiber 运行时指令 ====================
+    #[ir_codec(token = "fiber_create")]
+    FiberCreate {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        entry_fn: Register,
+        #[ir_codec(args)]
+        arg: Register,
+        #[ir_codec(args)]
+        stack_size: usize,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    #[ir_codec(token = "fiber_enter")]
+    FiberEnter {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        handle: Register,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    #[ir_codec(token = "fiber_suspend")]
+    FiberSuspend {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        tag: Register,
+        #[ir_codec(args)]
+        payload: Register,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    #[ir_codec(token = "fiber_resume")]
+    FiberResume {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        handle: Register,
+        #[ir_codec(args)]
+        value: Register,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    #[ir_codec(token = "fiber_abort")]
+    FiberAbort {
+        #[ir_codec(args)]
+        handle: Register,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    #[ir_codec(token = "fiber_destroy")]
+    FiberDestroy {
+        #[ir_codec(args)]
+        handle: Register,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    #[ir_codec(token = "fiber_result")]
+    FiberResult {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        handle: Register,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    #[ir_codec(token = "fiber_suspend_tag")]
+    FiberSuspendTag {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        handle: Register,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    #[ir_codec(token = "fiber_suspend_payload")]
+    FiberSuspendPayload {
+        #[ir_codec(args)]
+        dst: Register,
+        #[ir_codec(args)]
+        handle: Register,
+        #[ir_codec(skip)]
+        span: Span,
+    },
+
+    // ==================== 通用外部运行时 C FFI 调用（Wave 8 Syslib / StringBuilder） ====================
+    #[ir_codec(token = "extern_call")]
+    ExternCall {
+        #[ir_codec(args)]
+        name: String,
+        #[ir_codec(args)]
+        args: Vec<Register>,
+        #[ir_codec(args)]
+        result: Option<Register>,
+        #[ir_codec(skip)]
+        span: Span,
+    },
 }
 
 // 🔧 新增：指令唯一ID系统
@@ -913,6 +1190,23 @@ impl Instruction {
             | Instruction::ShiftRight { dst, .. }
             | Instruction::BitNot { dst, .. }
             | Instruction::IntCast { dst, .. }
+            | Instruction::FloatAdd { dst, .. }
+            | Instruction::FloatSub { dst, .. }
+            | Instruction::FloatMul { dst, .. }
+            | Instruction::FloatDiv { dst, .. }
+            | Instruction::FloatNeg { dst, .. }
+            | Instruction::FloatSqrt { dst, .. }
+            | Instruction::FloatCompareSet { dst, .. }
+            | Instruction::IntToFloat { dst, .. }
+            | Instruction::FloatToInt { dst, .. }
+            | Instruction::FloatCast { dst, .. }
+            | Instruction::FiberCreate { dst, .. }
+            | Instruction::FiberEnter { dst, .. }
+            | Instruction::FiberSuspend { dst, .. }
+            | Instruction::FiberResume { dst, .. }
+            | Instruction::FiberResult { dst, .. }
+            | Instruction::FiberSuspendTag { dst, .. }
+            | Instruction::FiberSuspendPayload { dst, .. }
             | Instruction::Load64 { dst, .. }
             | Instruction::Load32 { dst, .. }
             | Instruction::Load8 { dst, .. }
@@ -937,7 +1231,9 @@ impl Instruction {
             | Instruction::MemLoad64 { dst, .. } => Some(*dst),
             | Instruction::ToString { dst, .. } => Some(*dst),
             Instruction::LoadPair { dst1, .. } => Some(*dst1),
-            Instruction::Call { result, .. } | Instruction::CallIndirect { result, .. } => *result,
+            Instruction::Call { result, .. }
+            | Instruction::CallIndirect { result, .. }
+            | Instruction::ExternCall { result, .. } => *result,
             Instruction::Phi { dst, .. } => Some(*dst),
             Instruction::LoadGlobal { dst, .. } => Some(*dst),
             // EffectPerform 的 result 是定义寄存器（如果存在）
@@ -962,6 +1258,23 @@ impl Instruction {
             | Instruction::ShiftRight { dst, .. }
             | Instruction::BitNot { dst, .. }
             | Instruction::IntCast { dst, .. }
+            | Instruction::FloatAdd { dst, .. }
+            | Instruction::FloatSub { dst, .. }
+            | Instruction::FloatMul { dst, .. }
+            | Instruction::FloatDiv { dst, .. }
+            | Instruction::FloatNeg { dst, .. }
+            | Instruction::FloatSqrt { dst, .. }
+            | Instruction::FloatCompareSet { dst, .. }
+            | Instruction::IntToFloat { dst, .. }
+            | Instruction::FloatToInt { dst, .. }
+            | Instruction::FloatCast { dst, .. }
+            | Instruction::FiberCreate { dst, .. }
+            | Instruction::FiberEnter { dst, .. }
+            | Instruction::FiberSuspend { dst, .. }
+            | Instruction::FiberResume { dst, .. }
+            | Instruction::FiberResult { dst, .. }
+            | Instruction::FiberSuspendTag { dst, .. }
+            | Instruction::FiberSuspendPayload { dst, .. }
             | Instruction::Load64 { dst, .. }
             | Instruction::Load32 { dst, .. }
             | Instruction::Load8 { dst, .. }
@@ -1007,7 +1320,9 @@ impl Instruction {
                     *dst2 = new_reg;
                 }
             }
-            Instruction::Call { result, .. } | Instruction::CallIndirect { result, .. } => {
+            Instruction::Call { result, .. }
+            | Instruction::CallIndirect { result, .. }
+            | Instruction::ExternCall { result, .. } => {
                 if let Some(ref mut res) = result {
                     if *res == old_reg {
                         *res = new_reg;
@@ -1055,8 +1370,45 @@ impl Instruction {
             Instruction::BitNot { src, .. } => {
                 self.add_operand_registers(src, &mut used);
             }
-            Instruction::IntCast { src, .. } => {
+            Instruction::IntCast { src, .. }
+            | Instruction::FloatNeg { src, .. }
+            | Instruction::FloatSqrt { src, .. }
+            | Instruction::IntToFloat { src, .. }
+            | Instruction::FloatToInt { src, .. }
+            | Instruction::FloatCast { src, .. } => {
                 self.add_operand_registers(src, &mut used);
+            }
+            Instruction::FloatAdd { src1, src2, .. }
+            | Instruction::FloatSub { src1, src2, .. }
+            | Instruction::FloatMul { src1, src2, .. }
+            | Instruction::FloatDiv { src1, src2, .. }
+            | Instruction::FloatCompareSet { src1, src2, .. }
+            | Instruction::FloatBranch { src1, src2, .. } => {
+                self.add_operand_registers(src1, &mut used);
+                self.add_operand_registers(src2, &mut used);
+            }
+            Instruction::FiberCreate { entry_fn, arg, .. } => {
+                used.push(*entry_fn);
+                used.push(*arg);
+            }
+            Instruction::FiberEnter { handle, .. }
+            | Instruction::FiberAbort { handle, .. }
+            | Instruction::FiberDestroy { handle, .. }
+            | Instruction::FiberResult { handle, .. }
+            | Instruction::FiberSuspendTag { handle, .. }
+            | Instruction::FiberSuspendPayload { handle, .. } => {
+                used.push(*handle);
+            }
+            Instruction::FiberSuspend { tag, payload, .. } => {
+                used.push(*tag);
+                used.push(*payload);
+            }
+            Instruction::FiberResume { handle, value, .. } => {
+                used.push(*handle);
+                used.push(*value);
+            }
+            Instruction::ExternCall { args, .. } => {
+                used.extend(args.iter().copied());
             }
             Instruction::Compare { src1, src2, .. } => {
                 self.add_operand_registers(src1, &mut used);
@@ -1285,13 +1637,110 @@ impl Instruction {
                 }
                 Self::replace_operand_register(src, old_reg, new_reg);
             }
-            Instruction::IntCast { dst, src, .. } => {
+            Instruction::IntCast { dst, src, .. }
+            | Instruction::FloatNeg { dst, src, .. }
+            | Instruction::FloatSqrt { dst, src, .. }
+            | Instruction::IntToFloat { dst, src, .. }
+            | Instruction::FloatToInt { dst, src, .. }
+            | Instruction::FloatCast { dst, src, .. } => {
                 if *dst == old_reg {
                     *dst = new_reg;
                 }
                 Self::replace_operand_register(src, old_reg, new_reg);
             }
-            Instruction::Compare { src1, src2, .. } => {
+            Instruction::FloatAdd {
+                dst, src1, src2, ..
+            }
+            | Instruction::FloatSub {
+                dst, src1, src2, ..
+            }
+            | Instruction::FloatMul {
+                dst, src1, src2, ..
+            }
+            | Instruction::FloatDiv {
+                dst, src1, src2, ..
+            }
+            | Instruction::FloatCompareSet {
+                dst, src1, src2, ..
+            } => {
+                if *dst == old_reg {
+                    *dst = new_reg;
+                }
+                Self::replace_operand_register(src1, old_reg, new_reg);
+                Self::replace_operand_register(src2, old_reg, new_reg);
+            }
+            Instruction::FiberCreate {
+                dst,
+                entry_fn,
+                arg,
+                ..
+            } => {
+                if *dst == old_reg {
+                    *dst = new_reg;
+                }
+                if *entry_fn == old_reg {
+                    *entry_fn = new_reg;
+                }
+                if *arg == old_reg {
+                    *arg = new_reg;
+                }
+            }
+            Instruction::FiberEnter { dst, handle, .. }
+            | Instruction::FiberResult { dst, handle, .. }
+            | Instruction::FiberSuspendTag { dst, handle, .. }
+            | Instruction::FiberSuspendPayload { dst, handle, .. } => {
+                if *dst == old_reg {
+                    *dst = new_reg;
+                }
+                if *handle == old_reg {
+                    *handle = new_reg;
+                }
+            }
+            Instruction::FiberSuspend {
+                dst, tag, payload, ..
+            } => {
+                if *dst == old_reg {
+                    *dst = new_reg;
+                }
+                if *tag == old_reg {
+                    *tag = new_reg;
+                }
+                if *payload == old_reg {
+                    *payload = new_reg;
+                }
+            }
+            Instruction::FiberResume {
+                dst, handle, value, ..
+            } => {
+                if *dst == old_reg {
+                    *dst = new_reg;
+                }
+                if *handle == old_reg {
+                    *handle = new_reg;
+                }
+                if *value == old_reg {
+                    *value = new_reg;
+                }
+            }
+            Instruction::FiberAbort { handle, .. } | Instruction::FiberDestroy { handle, .. } => {
+                if *handle == old_reg {
+                    *handle = new_reg;
+                }
+            }
+            Instruction::ExternCall { args, result, .. } => {
+                for arg in args.iter_mut() {
+                    if *arg == old_reg {
+                        *arg = new_reg;
+                    }
+                }
+                if let Some(ref mut res) = result {
+                    if *res == old_reg {
+                        *res = new_reg;
+                    }
+                }
+            }
+            Instruction::Compare { src1, src2, .. }
+            | Instruction::FloatBranch { src1, src2, .. } => {
                 Self::replace_operand_register(src1, old_reg, new_reg);
                 Self::replace_operand_register(src2, old_reg, new_reg);
             }
@@ -1773,7 +2222,8 @@ impl Instruction {
             Instruction::LoadGlobal { dst, .. } => {
                 defined.push(*dst);
             }
-            Instruction::Compare { src1, src2, .. } => {
+            Instruction::Compare { src1, src2, .. }
+            | Instruction::FloatBranch { src1, src2, .. } => {
                 if let Operand::Register { id } = src1 {
                     used.push(*id);
                 }
@@ -1850,6 +2300,79 @@ impl Instruction {
                 defined.push(*dst);
                 used.push(*left);
                 used.push(*right);
+            }
+            Instruction::FloatAdd {
+                dst, src1, src2, ..
+            }
+            | Instruction::FloatSub {
+                dst, src1, src2, ..
+            }
+            | Instruction::FloatMul {
+                dst, src1, src2, ..
+            }
+            | Instruction::FloatDiv {
+                dst, src1, src2, ..
+            }
+            | Instruction::FloatCompareSet {
+                dst, src1, src2, ..
+            } => {
+                defined.push(*dst);
+                if let Operand::Register { id } = src1 {
+                    used.push(*id);
+                }
+                if let Operand::Register { id } = src2 {
+                    used.push(*id);
+                }
+            }
+            Instruction::FloatNeg { dst, src, .. }
+            | Instruction::FloatSqrt { dst, src, .. }
+            | Instruction::IntToFloat { dst, src, .. }
+            | Instruction::FloatToInt { dst, src, .. }
+            | Instruction::FloatCast { dst, src, .. } => {
+                defined.push(*dst);
+                if let Operand::Register { id } = src {
+                    used.push(*id);
+                }
+            }
+            Instruction::FiberCreate {
+                dst,
+                entry_fn,
+                arg,
+                ..
+            } => {
+                defined.push(*dst);
+                used.push(*entry_fn);
+                used.push(*arg);
+            }
+            Instruction::FiberEnter { dst, handle, .. }
+            | Instruction::FiberResult { dst, handle, .. }
+            | Instruction::FiberSuspendTag { dst, handle, .. }
+            | Instruction::FiberSuspendPayload { dst, handle, .. } => {
+                defined.push(*dst);
+                used.push(*handle);
+            }
+            Instruction::FiberSuspend {
+                dst, tag, payload, ..
+            } => {
+                defined.push(*dst);
+                used.push(*tag);
+                used.push(*payload);
+            }
+            Instruction::FiberResume {
+                dst, handle, value, ..
+            } => {
+                defined.push(*dst);
+                used.push(*handle);
+                used.push(*value);
+            }
+            Instruction::FiberAbort { handle, .. } | Instruction::FiberDestroy { handle, .. } => {
+                used.push(*handle);
+            }
+            Instruction::ExternCall { args, result, .. } => {
+                if let Some(res) = result {
+                    defined.push(*res);
+                }
+                used.extend(args.iter().copied());
             }
             Instruction::StringEqual { dst, left, right, .. }
             | Instruction::StringCompare { dst, left, right, .. } => {
@@ -1980,6 +2503,102 @@ impl Instruction {
     }
 }
 
+/// 栈槽语义分类（替代脆弱的魔数虚拟寄存器 ID 区间）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StackSlotKind {
+    /// 函数局部栈变量（来自 MIR/LIR lowering）
+    Local,
+    /// 寄存器分配器创建的溢出槽（`slot_id`）
+    Spill(usize),
+    /// 寄存器分配器创建的临时物理寄存器保存槽
+    Scratch(PhysicalRegister),
+}
+
+/// 单个栈槽元数据
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackSlotEntry {
+    pub addr_reg: Register,
+    pub kind: StackSlotKind,
+    pub size: usize,
+    pub alignment: usize,
+    pub fp_offset: Option<i64>,
+}
+
+/// 函数的栈槽元数据表（由寄存器分配器与 `StackFrameLayoutPass` 共享）
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StackSlotTable {
+    entries: HashMap<Register, StackSlotEntry>,
+}
+
+impl StackSlotTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(
+        &mut self,
+        addr_reg: Register,
+        kind: StackSlotKind,
+        size: usize,
+        alignment: usize,
+    ) {
+        self.entries.insert(
+            addr_reg,
+            StackSlotEntry {
+                addr_reg,
+                kind,
+                size,
+                alignment,
+                fp_offset: None,
+            },
+        );
+    }
+
+    pub fn get(&self, addr_reg: &Register) -> Option<&StackSlotEntry> {
+        self.entries.get(addr_reg)
+    }
+
+    pub fn kind(&self, addr_reg: &Register) -> Option<StackSlotKind> {
+        self.entries.get(addr_reg).map(|e| e.kind)
+    }
+
+    pub fn set_fp_offset(&mut self, addr_reg: Register, fp_offset: i64, size: usize, alignment: usize) {
+        self.entries
+            .entry(addr_reg)
+            .and_modify(|e| {
+                e.fp_offset = Some(fp_offset);
+                e.size = size;
+                e.alignment = alignment;
+            })
+            .or_insert(StackSlotEntry {
+                addr_reg,
+                kind: StackSlotKind::Local,
+                size,
+                alignment,
+                fp_offset: Some(fp_offset),
+            });
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Register, &StackSlotEntry)> {
+        self.entries.iter()
+    }
+
+    pub fn spill_offset(&self, slot_id: usize) -> Option<i64> {
+        self.entries.values().find_map(|e| match e.kind {
+            StackSlotKind::Spill(id) if id == slot_id => e.fp_offset,
+            _ => None,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// LIR函数
 #[derive(Debug, Clone, PartialEq, IrCodec)]
 pub struct LirFunction {
@@ -2020,6 +2639,9 @@ pub struct LirFunction {
     /// key: spill slot_id, value: 相对 FP 的偏移（负数）
     #[ir_codec(skip)]
     pub spill_slot_offsets: HashMap<usize, i64>,
+    /// 栈槽语义表（显式区分 Local / Spill / Scratch，不再依赖魔数寄存器号）
+    #[ir_codec(skip)]
+    pub stack_slots: StackSlotTable,
 }
 
 impl LirFunction {
@@ -2038,6 +2660,7 @@ impl LirFunction {
             instruction_metadata: HashMap::new(),
             target_arch: None,
             spill_slot_offsets: HashMap::new(),
+            stack_slots: StackSlotTable::new(),
         }
     }
 
@@ -2231,7 +2854,10 @@ impl LirFunction {
             allocation_type, ..
         } = &instruction
         {
-            if *allocation_type != AllocationType::Heap {
+            if !matches!(
+                *allocation_type,
+                AllocationType::Heap | AllocationType::HeapAtomic
+            ) {
                 self.instructions.insert(1, instruction);
             } else {
                 self.instructions.push(instruction);

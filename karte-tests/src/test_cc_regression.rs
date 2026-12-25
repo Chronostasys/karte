@@ -11,7 +11,7 @@
 ///   - var_off 找不到变量时返回垃圾偏移
 ///   - for 循环未跳过 `(`
 ///   - 无大括号 if 语句
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod test_cc_regression {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;

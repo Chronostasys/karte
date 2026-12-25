@@ -1,6 +1,7 @@
 mod context;
 mod expr;
 mod helpers;
+mod match_compiler;
 mod stmt;
 /// HIR到MIR的lowering模块
 ///
@@ -16,7 +17,7 @@ mod stmt;
 mod types;
 
 // 重新导出公共类型和常量
-pub use types::{LoweringContext, LoweringOptions, SCRIPT_ENTRY_POINT};
+pub use types::{LoweringContext, LoweringOptions, RichLoweringOptions, SCRIPT_ENTRY_POINT};
 
 use crate::{MirProgram, Terminator};
 use helpers::maybe_retain_for_escape;
@@ -32,16 +33,41 @@ pub fn lower_expr_to_mir_with_options(
     expr: &Expr,
     options: LoweringOptions,
 ) -> Result<MirProgram, Vec<String>> {
-    let LoweringOptions {
-        known_functions,
-        module_context,
-        expr_types,
+    lower_expr_to_mir_with_rich_options(
+        expr,
+        RichLoweringOptions {
+            base: options,
+            expr_types_by_id: Default::default(),
+            handler_analyses: Default::default(),
+        },
+    )
+}
+
+/// 将HIR表达式转换为MIR（带稳定 `ExprId` 类型表与效应分析信息）
+pub fn lower_expr_to_mir_with_rich_options(
+    expr: &Expr,
+    options: RichLoweringOptions,
+) -> Result<MirProgram, Vec<String>> {
+    let RichLoweringOptions {
+        base:
+            LoweringOptions {
+                known_functions,
+                module_context,
+                expr_types,
+            },
+        expr_types_by_id,
+        handler_analyses,
     } = options;
     let mut program = MirProgram::new();
     let mut context = LoweringContext::new(&mut program);
     context.external_functions = known_functions;
     context.module_context = module_context.clone();
     context.expr_types = expr_types;
+    if !expr_types_by_id.is_empty() || !handler_analyses.is_empty() {
+        context.expr_id_index = Some(karte_hir::ExprIdIndex::build(expr));
+    }
+    context.expr_types_by_id = expr_types_by_id;
+    context.handler_analyses = handler_analyses;
 
     // 创建主函数
     context.start_function(SCRIPT_ENTRY_POINT.to_string(), vec![], vec![]);
@@ -69,6 +95,8 @@ pub fn lower_expr_to_mir_with_options(
         if let Some(module_ctx) = module_context {
             annotate_module_symbols(&mut program, &module_ctx);
         }
+        // 自动对泛型结构体与泛型函数执行单态化
+        crate::monomorphize::monomorphize_mir_program(&mut program);
         Ok(program)
     } else {
         Err(context.errors)

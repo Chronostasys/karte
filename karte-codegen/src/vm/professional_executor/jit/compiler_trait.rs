@@ -110,19 +110,23 @@ pub trait JitCompiler: std::fmt::Debug {
     // 构造 RuntimeCall → 调用 emit_runtime_call
     // 每个平台只需实现 emit_runtime_call 即可
 
-    /// 编译内存分配指令
+    /// 编译内存分配指令（支持保守堆对象与无指针 Atomic 堆对象）
     fn compile_alloc(
         &mut self,
         dst: &Register,
         size: usize,
-        alignment: usize,
+        _alignment: usize,
         allocation_type: &karte_lir::AllocationType,
         code_builder: &mut CodeBuilder,
         ctx: Option<RuntimeCallContext<'_>>,
     ) -> crate::Result<()> {
         match allocation_type {
             karte_lir::AllocationType::Heap => {
-                let call = RuntimeCall::alloc(size, alignment);
+                let call = RuntimeCall::alloc_typed(size, karte_gc::ObjectType::Conservative as u8);
+                self.emit_runtime_call(code_builder, call, Some(dst), ctx)
+            }
+            karte_lir::AllocationType::HeapAtomic => {
+                let call = RuntimeCall::alloc_typed(size, karte_gc::ObjectType::Atomic as u8);
                 self.emit_runtime_call(code_builder, call, Some(dst), ctx)
             }
             _ => Err(format!(
@@ -376,6 +380,123 @@ pub trait JitCompiler: std::fmt::Debug {
     ) -> crate::Result<()> {
         let call = RuntimeCall::print_bool(*value);
         self.emit_runtime_call(code_builder, call, None, ctx)
+    }
+
+    // ==================== One-shot Fiber 运行时委托 ====================
+    fn compile_fiber_create(
+        &mut self,
+        dst: &Register,
+        entry_fn: &Register,
+        arg: &Register,
+        stack_size: usize,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let call = RuntimeCall::fiber_create(*entry_fn, *arg, stack_size);
+        self.emit_runtime_call(code_builder, call, Some(dst), ctx)
+    }
+
+    fn compile_fiber_enter(
+        &mut self,
+        dst: &Register,
+        handle: &Register,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let call = RuntimeCall::fiber_enter(*handle);
+        self.emit_runtime_call(code_builder, call, Some(dst), ctx)
+    }
+
+    fn compile_fiber_suspend(
+        &mut self,
+        dst: &Register,
+        tag: &Register,
+        payload: &Register,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let call = RuntimeCall::fiber_suspend(*tag, *payload);
+        self.emit_runtime_call(code_builder, call, Some(dst), ctx)
+    }
+
+    fn compile_fiber_resume(
+        &mut self,
+        dst: &Register,
+        handle: &Register,
+        value: &Register,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let call = RuntimeCall::fiber_resume(*handle, *value);
+        self.emit_runtime_call(code_builder, call, Some(dst), ctx)
+    }
+
+    fn compile_fiber_abort(
+        &mut self,
+        handle: &Register,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let call = RuntimeCall::fiber_abort(*handle);
+        self.emit_runtime_call(code_builder, call, None, ctx)
+    }
+
+    fn compile_fiber_destroy(
+        &mut self,
+        handle: &Register,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let call = RuntimeCall::fiber_destroy(*handle);
+        self.emit_runtime_call(code_builder, call, None, ctx)
+    }
+
+    fn compile_fiber_result(
+        &mut self,
+        dst: &Register,
+        handle: &Register,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let call = RuntimeCall::fiber_result(*handle);
+        self.emit_runtime_call(code_builder, call, Some(dst), ctx)
+    }
+
+    fn compile_fiber_suspend_tag(
+        &mut self,
+        dst: &Register,
+        handle: &Register,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let call = RuntimeCall::fiber_suspend_tag(*handle);
+        self.emit_runtime_call(code_builder, call, Some(dst), ctx)
+    }
+
+    fn compile_fiber_suspend_payload(
+        &mut self,
+        dst: &Register,
+        handle: &Register,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let call = RuntimeCall::fiber_suspend_payload(*handle);
+        self.emit_runtime_call(code_builder, call, Some(dst), ctx)
+    }
+
+    /// 编译通用外部 C FFI 运行时调用（Wave 8 Syslib / StringBuilder）
+    fn compile_extern_call(
+        &mut self,
+        name: &str,
+        args: &[Register],
+        result: Option<&Register>,
+        code_builder: &mut CodeBuilder,
+        ctx: Option<RuntimeCallContext<'_>>,
+    ) -> crate::Result<()> {
+        let intrinsic = super::ffi::RuntimeIntrinsic::from_symbol_name(name)
+            .ok_or_else(|| format!("未知的外部运行时符号: {}", name))?;
+        let call = RuntimeCall::extern_call(intrinsic, args);
+        self.emit_runtime_call(code_builder, call, result, ctx)
     }
 
     /// 编译 panic 指令

@@ -1,7 +1,16 @@
 module std.list
 
-fn range(start: number, end: number) -> number {
-    start
+import std.vec::{IntVec, intvec_with_capacity, intvec_push}
+
+fn range(start: number, end: number) -> IntVec {
+    let count = if end > start { end - start } else { 0 };
+    let v = intvec_with_capacity(count);
+    let mut i = start;
+    while i < end {
+        intvec_push(v, i);
+        i = i + 1;
+    }
+    v
 }
 
 fn sum_range(start: number, end: number) -> number {
@@ -25,13 +34,17 @@ fn sum_squares(start: number, end: number) -> number {
 }
 
 fn sum_multiples_of(n: number, limit: number) -> number {
-    let s = 0;
-    let i = n;
-    while i < limit {
-        s = s + i;
-        i = i + n
-    };
-    s
+    if n <= 0 {
+        0
+    } else {
+        let s = 0;
+        let i = n;
+        while i < limit {
+            s = s + i;
+            i = i + n
+        };
+        s
+    }
 }
 
 fn sum_of_evens(start: number, end: number) -> number {
@@ -59,34 +72,46 @@ fn sum_of_odds(start: number, end: number) -> number {
 }
 
 fn count_multiples(n: number, limit: number) -> number {
-    (limit - 1) / n
+    if n <= 0 || limit <= 1 {
+        0
+    } else {
+        (limit - 1) / n
+    }
 }
 
 fn collatz_steps(n: number) -> number {
-    let x = n;
-    let steps = 0;
-    while x != 1 {
-        if x % 2 == 0 {
-            x = x / 2
-        } else {
-            x = 3 * x + 1
+    if n <= 1 {
+        0
+    } else {
+        let x = n;
+        let steps = 0;
+        while x != 1 {
+            if x % 2 == 0 {
+                x = x / 2
+            } else {
+                x = 3 * x + 1
+            };
+            steps = steps + 1
         };
-        steps = steps + 1
-    };
-    steps
+        steps
+    }
 }
 
 fn max_collatz(start: number, end: number) -> number {
-    let max_n = 0;
-    let max_steps = 0;
-    let i = start;
-    while i <= end {
-        let steps = collatz_steps(i);
-        if steps > max_steps {
-            max_steps = steps;
-            max_n = i
+    if start > end {
+        0
+    } else {
+        let max_n = start;
+        let max_steps = collatz_steps(start);
+        let i = start + 1;
+        while i <= end {
+            let steps = collatz_steps(i);
+            if steps > max_steps {
+                max_steps = steps;
+                max_n = i
+            };
+            i = i + 1
         };
-        i = i + 1
-    };
-    max_n
+        max_n
+    }
 }

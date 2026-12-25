@@ -1,6 +1,7 @@
+use super::instruction_info;
 use super::{AnalysisManager, AnalysisPass, AnalysisResult};
-use crate::{Instruction, LabelId, LirFunction, Operand, Register};
-use log::{debug, warn};
+use crate::{Instruction, LabelId, LirFunction, Register};
+use log::debug;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 
@@ -216,16 +217,19 @@ impl ControlFlowAnalysis {
                 | Instruction::JumpLess { .. }
                 | Instruction::JumpLessEqual { .. }
                 | Instruction::JumpGreater { .. }
-                | Instruction::JumpGreaterEqual { .. } => {
+                | Instruction::JumpGreaterEqual { .. }
+                | Instruction::FloatBranch { .. } => {
                     // 标记跳转目标为基本块开始（稍后处理）
                     // 跳转指令的下一条指令也是基本块开始
                     if i + 1 < function.instructions.len() {
                         is_leader[i + 1] = true;
                     }
                 }
-                // 返回指令的下一条指令是基本块开始
+                // 返回/不可达/间接跳转指令的下一条指令是基本块开始
                 Instruction::Return { .. }
-                | Instruction::Panic { .. } => {
+                | Instruction::Panic { .. }
+                | Instruction::JumpIndirect { .. }
+                | Instruction::JumpRegister { .. } => {
                     if i + 1 < function.instructions.len() {
                         is_leader[i + 1] = true;
                     }
@@ -283,7 +287,8 @@ impl ControlFlowAnalysis {
                 | Instruction::JumpLess { target, .. }
                 | Instruction::JumpLessEqual { target, .. }
                 | Instruction::JumpGreater { target, .. }
-                | Instruction::JumpGreaterEqual { target, .. } => {
+                | Instruction::JumpGreaterEqual { target, .. }
+                | Instruction::FloatBranch { target, .. } => {
                     // 跳转目标
                     if let Some(&target_block) = label_to_block.get(target) {
                         node.successors.push(target_block);
@@ -293,9 +298,11 @@ impl ControlFlowAnalysis {
                         node.successors.push(block_id + 1);
                     }
                 }
-                // 返回指令没有后继
+                // 返回/不可达/间接跳转指令没有 fallthrough 后继
                 Instruction::Return { .. }
-                | Instruction::Panic { .. } => {
+                | Instruction::Panic { .. }
+                | Instruction::JumpIndirect { .. }
+                | Instruction::JumpRegister { .. } => {
                     // 没有后继
                 }
                 // 其他指令：顺序执行到下一个基本块
@@ -418,236 +425,12 @@ impl DefUseAnalysis {
         })
     }
 
-    /// 分析单条指令的定义和使用
+    /// 分析单条指令的定义和使用（委托至权威的 `instruction_info` 模块）
     fn analyze_instruction(&self, instruction: &Instruction) -> (Vec<Register>, Vec<Register>) {
-        let mut defs = Vec::new();
-        let mut uses = Vec::new();
-
-        match instruction {
-            Instruction::Move { dst, src, .. } => {
-                defs.push(*dst);
-                self.analyze_operand_uses(src, &mut uses);
-            }
-            Instruction::Add {
-                dst, src1, src2, ..
-            }
-            | Instruction::Sub {
-                dst, src1, src2, ..
-            }
-            | Instruction::Mul {
-                dst, src1, src2, ..
-            }
-            | Instruction::Div {
-                dst, src1, src2, ..
-            }
-            | Instruction::Mod {
-                dst, src1, src2, ..
-            } => {
-                defs.push(*dst);
-                self.analyze_operand_uses(src1, &mut uses);
-                self.analyze_operand_uses(src2, &mut uses);
-            }
-            Instruction::Compare { src1, src2, .. } => {
-                self.analyze_operand_uses(src1, &mut uses);
-                self.analyze_operand_uses(src2, &mut uses);
-            }
-            Instruction::CompareSet { dst, src1, src2, .. } => {
-                defs.push(*dst);
-                self.analyze_operand_uses(src1, &mut uses);
-                self.analyze_operand_uses(src2, &mut uses);
-            }
-            Instruction::Load64 { dst, addr, .. } => {
-                defs.push(*dst);
-                uses.push(*addr);
-            }
-            Instruction::Store64 { addr, src, .. } => {
-                uses.push(*addr);
-                self.analyze_operand_uses(src, &mut uses);
-            }
-            Instruction::Call { args, result, .. } => {
-                // 参数寄存器被使用
-                for arg in args {
-                    uses.push(*arg);
-                }
-                // 结果寄存器被定义
-                if let Some(result_reg) = result {
-                    defs.push(*result_reg);
-                }
-            }
-            Instruction::CallIndirect {
-                function_register,
-                args,
-                result,
-                ..
-            } => {
-                // 函数寄存器被使用
-                uses.push(*function_register);
-                // 参数寄存器被使用
-                for arg in args {
-                    uses.push(*arg);
-                }
-                // 结果寄存器被定义
-                if let Some(result_reg) = result {
-                    defs.push(*result_reg);
-                }
-            }
-            Instruction::Return { value, .. } => {
-                if let Some(ret_reg) = value {
-                    uses.push(*ret_reg);
-                }
-            }
-            Instruction::Alloc { dst, .. } => {
-                // 🔧 修复：Alloc 指令定义 dst 寄存器
-                // 在降级后的 LIR 中，Alloc 明确定义了目标寄存器
-                defs.push(*dst);
-            }
-            Instruction::StringConcat { dst, left, right, .. } => {
-                defs.push(*dst);
-                uses.push(*left);
-                uses.push(*right);
-            }
-            Instruction::StringEqual { dst, left, right, .. } | Instruction::StringCompare { dst, left, right, .. } => {
-                defs.push(*dst);
-                uses.push(*left);
-                uses.push(*right);
-            }
-            Instruction::StringCharAt { dst, str_ptr, index, .. } => {
-                defs.push(*dst);
-                uses.push(*str_ptr);
-                uses.push(*index);
-            }
-            Instruction::StringSubstring { dst, str_ptr, start, length, .. } => {
-                defs.push(*dst);
-                uses.push(*str_ptr);
-                uses.push(*start);
-                uses.push(*length);
-            }
-            Instruction::StringContains { dst, str_ptr, char_code, .. } => {
-                defs.push(*dst);
-                uses.push(*str_ptr);
-                uses.push(*char_code);
-            }
-            Instruction::SplitCount { dst, str_ptr, separator, .. } => {
-                defs.push(*dst);
-                uses.push(*str_ptr);
-                uses.push(*separator);
-            }
-            Instruction::Trim { dst, str_ptr, .. } => {
-                defs.push(*dst);
-                uses.push(*str_ptr);
-            }
-            Instruction::CharToString { dst, value, .. } => {
-                defs.push(*dst);
-                uses.push(*value);
-            }
-            Instruction::ToString { dst, value, .. } => {
-                defs.push(*dst);
-                uses.push(*value);
-            }
-            Instruction::PrintString { ptr, .. } => {
-                uses.push(*ptr);
-            }
-            Instruction::PrintNumber { value, .. } => {
-                uses.push(*value);
-            }
-            Instruction::PrintBool { value, .. } => {
-                uses.push(*value);
-            }
-            Instruction::StructAlloc { dst, .. } => {
-                defs.push(*dst);
-            }
-            Instruction::StructFieldLoad {
-                dst, struct_addr, ..
-            } => {
-                defs.push(*dst);
-                uses.push(*struct_addr);
-            }
-            Instruction::StructFieldStore {
-                struct_addr, src, ..
-            } => {
-                uses.push(*struct_addr);
-                self.analyze_operand_uses(src, &mut uses);
-            }
-            Instruction::Phi { dst, incoming, .. } => {
-                defs.push(*dst);
-                // Phi指令使用来自不同前驱块的寄存器
-                for (_, operand) in incoming {
-                    self.analyze_operand_uses(operand, &mut uses);
-                }
-            }
-            // 跳转指令和标签不涉及寄存器定义/使用
-            Instruction::Jump { .. }
-            | Instruction::JumpEqual { .. }
-            | Instruction::JumpNotEqual { .. }
-            | Instruction::JumpLess { .. }
-            | Instruction::JumpLessEqual { .. }
-            | Instruction::JumpGreater { .. }
-            | Instruction::JumpGreaterEqual { .. }
-            | Instruction::Label { .. }
-            | Instruction::Nop { .. } => {
-                // 这些指令不涉及寄存器
-            }
-            // 间接跳转：使用函数指针寄存器（不定义任何寄存器）
-            Instruction::JumpIndirect { function_register, .. } => {
-                uses.push(*function_register);
-            }
-            // 寄存器跳转：使用目标寄存器
-            Instruction::JumpRegister { target_register, .. } => {
-                uses.push(*target_register);
-            }
-            // 函数调用：不直接涉及寄存器（参数传递已通过独立指令完成）
-            Instruction::Call { .. } => {
-                // Call 使用标签目标，不涉及寄存器操作数
-            }
-            // 间接调用：使用函数指针寄存器
-            Instruction::CallIndirect { function_register, args, arg_operands, result, .. } => {
-                uses.push(*function_register);
-                for arg in args {
-                    uses.push(*arg);
-                }
-                for op in arg_operands {
-                    self.analyze_operand_uses(op, &mut uses);
-                }
-                if let Some(dst) = result {
-                    defs.push(*dst);
-                }
-            }
-            // 返回指令：使用返回值寄存器
-            Instruction::Return { value, .. } => {
-                if let Some(reg) = value {
-                    uses.push(*reg);
-                }
-            }
-            // 其他指令类型：不需要 def/use 分析
-            _ => {
-                // 包括：算术指令（已上方处理）、Alloc/Free（已上方处理）、
-                // 位运算、比较、类型转换等（它们有自己的 match 分支）
-            }
-        }
-
-        (defs, uses)
-    }
-
-    /// 分析操作数的使用
-    fn analyze_operand_uses(&self, operand: &Operand, uses: &mut Vec<Register>) {
-        match operand {
-            Operand::Register { id } => {
-                uses.push(*id);
-            }
-            Operand::Memory { base, .. } => {
-                uses.push(*base);
-            }
-            Operand::Immediate { .. } => {
-                // 立即数不使用寄存器
-            }
-            Operand::Label { .. } => {
-                // 标签不使用寄存器
-            }
-            // 处理其他可能的操作数类型
-            _ => {
-                // 未知操作数类型，暂时不处理
-            }
-        }
+        (
+            instruction_info::defined_registers(instruction),
+            instruction_info::used_registers(instruction),
+        )
     }
 }
 
@@ -698,271 +481,243 @@ impl LivenessAnalysisPass {
         Self
     }
 
-    /// 执行活跃度分析
+    /// 执行活跃度分析（紧凑密集位图 `Vec<u64>` 实现，零循环内 HashSet 克隆）
     fn analyze_liveness(
         &self,
         function: &LirFunction,
         cfg: &ControlFlowGraph,
         def_use: &DefUseChains,
     ) -> crate::Result<LivenessAnalysis> {
-        debug!("🔍 开始活跃度分析");
+        debug!("🔍 开始密集位图活跃度分析");
 
-        // 第一阶段：计算块级的 use 和 def 集合
-        let (block_use, block_def) = self.compute_block_use_def(function, cfg, def_use)?;
+        // 0. 为函数中涉及的所有寄存器建立紧凑的稠密编号 [0..num_regs)
+        let mut reg_to_bit: HashMap<Register, usize> =
+            HashMap::with_capacity(def_use.definitions.len() + def_use.uses.len());
+        let mut bit_to_reg: Vec<Register> = Vec::with_capacity(reg_to_bit.capacity());
+        let mut intern = |reg: Register| -> usize {
+            if let Some(&idx) = reg_to_bit.get(&reg) {
+                idx
+            } else {
+                let idx = bit_to_reg.len();
+                reg_to_bit.insert(reg, idx);
+                bit_to_reg.push(reg);
+                idx
+            }
+        };
+        for &r in def_use.definitions.keys() {
+            intern(r);
+        }
+        for &r in def_use.uses.keys() {
+            intern(r);
+        }
 
-        // 第二阶段：迭代求解活跃度方程
-        let (live_in, live_out) =
-            self.compute_block_liveness(function, cfg, &block_use, &block_def)?;
+        let num_regs = bit_to_reg.len();
+        let words = num_regs.div_ceil(64);
+        let num_blocks = cfg.nodes.len();
 
-        // 第三阶段：计算指令级活跃度（同时构建反向索引）
-        let (live_at_instruction, register_live_instructions) =
-            self.compute_instruction_liveness(function, cfg, def_use, &live_out)?;
+        #[inline]
+        fn bit_set(bits: &mut [u64], idx: usize) {
+            bits[idx >> 6] |= 1u64 << (idx & 63);
+        }
+        #[inline]
+        fn bit_clear(bits: &mut [u64], idx: usize) {
+            bits[idx >> 6] &= !(1u64 << (idx & 63));
+        }
+        #[inline]
+        fn bit_contains(bits: &[u64], idx: usize) -> bool {
+            (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+        }
 
-        debug!("✅ 活跃度分析完成");
-        Ok(LivenessAnalysis {
-            live_in,
-            live_out,
-            live_at_instruction,
-            register_live_instructions,
-        })
-    }
+        // 建立 block_id -> dense node index 映射，避免循环内 HashMap 查找
+        let mut block_id_to_dense: HashMap<usize, usize> = HashMap::with_capacity(num_blocks);
+        for (dense_idx, node) in cfg.nodes.iter().enumerate() {
+            block_id_to_dense.insert(node.block_id, dense_idx);
+        }
 
-    /// 计算每个块的 use 和 def 集合
-    fn compute_block_use_def(
-        &self,
-        function: &LirFunction,
-        cfg: &ControlFlowGraph,
-        def_use: &DefUseChains,
-    ) -> crate::Result<
-        (
-            HashMap<usize, HashSet<Register>>,
-            HashMap<usize, HashSet<Register>>,
-        ),
-    > {
-        let mut block_use = HashMap::new();
-        let mut block_def = HashMap::new();
+        // 1. 计算每个基本块的 dense use / def 位图与 Phi 前驱边附加活跃位图
+        let mut block_use: Vec<Vec<u64>> = vec![vec![0u64; words]; num_blocks];
+        let mut block_def: Vec<Vec<u64>> = vec![vec![0u64; words]; num_blocks];
+        // phi_edge_use[pred_dense]：后继块 Phi 从 pred 边读取的寄存器集合
+        let mut phi_edge_use: Vec<Vec<u64>> = vec![vec![0u64; words]; num_blocks];
 
-        for node in &cfg.nodes {
-            let mut use_set = HashSet::new();
-            let mut def_set = HashSet::new();
-
+        for (b, node) in cfg.nodes.iter().enumerate() {
             let (start, end) = node.instruction_range;
+            let use_bits = &mut block_use[b];
+            let def_bits = &mut block_def[b];
+
             for instr_idx in start..end {
                 if instr_idx >= function.instructions.len() {
                     continue;
                 }
-
                 let instruction = &function.instructions[instr_idx];
 
-                // Phi 指令的特殊处理
-                if let Instruction::Phi { dst, .. } = instruction {
-                    // Phi 的 dst 在块入口就被定义
-                    def_set.insert(*dst);
-                    // Phi 的使用在后继块的 live_out 计算时处理
+                if let Instruction::Phi { dst, incoming, .. } = instruction {
+                    if let Some(&dst_bit) = reg_to_bit.get(dst) {
+                        bit_set(def_bits, dst_bit);
+                    }
+                    for (pred_label, operand) in incoming {
+                        if let Some(&pred_block_id) = cfg.label_to_block.get(pred_label) {
+                            if let Some(&pred_dense) = block_id_to_dense.get(&pred_block_id) {
+                                for reg in instruction_info::operand_registers(operand) {
+                                    if let Some(&bit) = reg_to_bit.get(&reg) {
+                                        bit_set(&mut phi_edge_use[pred_dense], bit);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
 
-                // 普通指令：先记录使用（在定义之前的使用）
                 if let Some(uses) = def_use.instruction_uses.get(&instr_idx) {
                     for &reg in uses {
-                        if !def_set.contains(&reg) {
-                            use_set.insert(reg);
+                        if let Some(&bit) = reg_to_bit.get(&reg) {
+                            if !bit_contains(def_bits, bit) {
+                                bit_set(use_bits, bit);
+                            }
                         }
                     }
                 }
-
-                // 然后记录定义
                 if let Some(defs) = def_use.instruction_defs.get(&instr_idx) {
                     for &reg in defs {
-                        def_set.insert(reg);
+                        if let Some(&bit) = reg_to_bit.get(&reg) {
+                            bit_set(def_bits, bit);
+                        }
                     }
                 }
             }
-
-            block_use.insert(node.block_id, use_set);
-            block_def.insert(node.block_id, def_set);
         }
 
-        Ok((block_use, block_def))
-    }
+        // 预解析后继的 dense 索引
+        let succs_dense: Vec<Vec<usize>> = cfg
+            .nodes
+            .iter()
+            .map(|node| {
+                node.successors
+                    .iter()
+                    .filter_map(|sid| block_id_to_dense.get(sid).copied())
+                    .collect()
+            })
+            .collect();
 
-    /// 迭代求解块级活跃度
-    fn compute_block_liveness(
-        &self,
-        function: &LirFunction,
-        cfg: &ControlFlowGraph,
-        block_use: &HashMap<usize, HashSet<Register>>,
-        block_def: &HashMap<usize, HashSet<Register>>,
-    ) -> crate::Result<
-        (
-            HashMap<usize, HashSet<Register>>,
-            HashMap<usize, HashSet<Register>>,
-        ),
-    > {
-        let mut live_in: HashMap<usize, HashSet<Register>> = HashMap::new();
-        let mut live_out: HashMap<usize, HashSet<Register>> = HashMap::new();
+        // 2. 纯位运算迭代不动点求解 block live_in / live_out
+        let mut live_in_bits: Vec<Vec<u64>> = vec![vec![0u64; words]; num_blocks];
+        let mut live_out_bits: Vec<Vec<u64>> = vec![vec![0u64; words]; num_blocks];
 
-        // 初始化
-        for node in &cfg.nodes {
-            live_in.insert(node.block_id, HashSet::new());
-            live_out.insert(node.block_id, HashSet::new());
-        }
-
-        // 迭代直到不动点
         let mut changed = true;
-        let mut iteration = 0;
+        let mut iteration = 0usize;
         while changed {
             changed = false;
             iteration += 1;
 
-            // 逆后序遍历以加速收敛
-            for node in cfg.nodes.iter().rev() {
-                let block_id = node.block_id;
-
-                // 计算 live_out：从后继块传播
-                let mut new_live_out = HashSet::new();
-                for &successor_id in &node.successors {
-                    if let Some(succ_live_in) = live_in.get(&successor_id) {
-                        // 标准传播：后继的 live_in
-                        new_live_out.extend(succ_live_in.iter().copied());
+            for b in (0..num_blocks).rev() {
+                for w in 0..words {
+                    let mut out_w = phi_edge_use[b][w];
+                    for &s in &succs_dense[b] {
+                        out_w |= live_in_bits[s][w];
                     }
-
-                    // Phi 指令的特殊处理：
-                    // 如果后继块 S 有 Phi 指令，检查从当前块来的操作数
-                    if let Some(successor_node) =
-                        cfg.get_node_by_id(successor_id)
-                    {
-                        self.add_phi_uses_from_predecessor(
-                            function,
-                            &mut new_live_out,
-                            successor_node,
-                            node,
-                            cfg,
-                        );
+                    let in_w = block_use[b][w] | (out_w & !block_def[b][w]);
+                    if out_w != live_out_bits[b][w] {
+                        live_out_bits[b][w] = out_w;
+                        changed = true;
                     }
-                }
-
-                // 计算 live_in = use[B] ∪ (live_out[B] - def[B])
-                let mut new_live_in = block_use.get(&block_id).cloned().unwrap_or_default();
-                let def_set = block_def.get(&block_id).cloned().unwrap_or_default();
-                let live_out_minus_def: HashSet<_> =
-                    new_live_out.difference(&def_set).copied().collect();
-                new_live_in.extend(live_out_minus_def);
-
-                // 检查是否有变化
-                if live_out.get(&block_id) != Some(&new_live_out) {
-                    live_out.insert(block_id, new_live_out);
-                    changed = true;
-                }
-                if live_in.get(&block_id) != Some(&new_live_in) {
-                    live_in.insert(block_id, new_live_in);
-                    changed = true;
+                    if in_w != live_in_bits[b][w] {
+                        live_in_bits[b][w] = in_w;
+                        changed = true;
+                    }
                 }
             }
         }
+        debug!("活跃度位图分析迭代次数: {}", iteration);
 
-        debug!("活跃度分析迭���次数: {}", iteration);
-        Ok((live_in, live_out))
-    }
+        // 3. 单趟反向扫描每个基本块，生成反向索引 register_live_instructions（零逐指令克隆）
+        let mut register_live_by_bit: Vec<Vec<usize>> = vec![Vec::new(); num_regs];
+        let mut current_live = vec![0u64; words];
 
-    /// 添加从 Phi 指令来的使用
-    fn add_phi_uses_from_predecessor(
-        &self,
-        function: &LirFunction,
-        live_out: &mut HashSet<Register>,
-        successor_node: &ControlFlowNode,
-        current_node: &ControlFlowNode,
-        cfg: &ControlFlowGraph,
-    ) {
-        let (start, end) = successor_node.instruction_range;
-
-        // 扫描后继块的 Phi 指令
-        for instr_idx in start..end {
-            if instr_idx >= function.instructions.len() {
-                break;
-            }
-
-            let instruction = &function.instructions[instr_idx];
-
-            // 只处理 Phi 指令
-            if let Instruction::Phi { incoming, .. } = instruction {
-                // 查找从当前块来的操作数
-                if let Some(current_label) = current_node.label {
-                    if let Some((_, operand)) =
-                        incoming.iter().find(|(label, _)| *label == current_label)
-                    {
-                        // 将该操作数添加到当前块的 live_out
-                        if let Operand::Register { id } = operand {
-                            live_out.insert(*id);
-                        }
-                    }
-                }
-            } else {
-                // Phi 指令应该在块的开始，一旦遇到非 Phi 指令就停止
-                break;
-            }
-        }
-    }
-
-    /// 计算指令级活跃度
-    fn compute_instruction_liveness(
-        &self,
-        function: &LirFunction,
-        cfg: &ControlFlowGraph,
-        def_use: &DefUseChains,
-        live_out: &HashMap<usize, HashSet<Register>>,
-    ) -> crate::Result<(HashMap<usize, HashSet<Register>>, HashMap<Register, Vec<usize>>)> {
-        // 不再逐指令 clone HashSet，只构建反向索引 register → 活跃指令列表
-        // live_at_instruction 留空（仅在测试中被引用）
-        let live_at_instruction = HashMap::new();
-        let mut register_live: HashMap<Register, Vec<usize>> = HashMap::new();
-
-        for node in &cfg.nodes {
+        for (b, node) in cfg.nodes.iter().enumerate() {
             let (start, end) = node.instruction_range;
-            let mut current_live = live_out.get(&node.block_id).cloned().unwrap_or_default();
+            current_live.copy_from_slice(&live_out_bits[b]);
 
-            // 向后扫描块中的指令
             for instr_idx in (start..end).rev() {
                 if instr_idx >= function.instructions.len() {
                     continue;
                 }
 
-                // 同步更新反向索引（不 clone 整个 HashSet）
-                for &reg in &current_live {
-                    register_live.entry(reg).or_default().push(instr_idx);
-                }
-
-                let instruction = &function.instructions[instr_idx];
-
-                // Phi 指令的特殊处理
-                if let Instruction::Phi { dst, .. } = instruction {
-                    current_live.remove(dst);
-                    continue;
-                }
-
-                // 普通指令：先移除定义
-                if let Some(defs) = def_use.instruction_defs.get(&instr_idx) {
-                    for &reg in defs {
-                        current_live.remove(&reg);
+                // 遍历当前置位比特（利用 trailing_zeros 仅访问置位比特）
+                for (w, &word) in current_live.iter().enumerate() {
+                    let mut bits = word;
+                    let base = w << 6;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        register_live_by_bit[base + tz].push(instr_idx);
+                        bits &= bits - 1;
                     }
                 }
 
-                // 再添加使用
+                let instruction = &function.instructions[instr_idx];
+                if let Instruction::Phi { dst, .. } = instruction {
+                    if let Some(&dst_bit) = reg_to_bit.get(dst) {
+                        bit_clear(&mut current_live, dst_bit);
+                    }
+                    continue;
+                }
+
+                if let Some(defs) = def_use.instruction_defs.get(&instr_idx) {
+                    for &reg in defs {
+                        if let Some(&bit) = reg_to_bit.get(&reg) {
+                            bit_clear(&mut current_live, bit);
+                        }
+                    }
+                }
                 if let Some(uses) = def_use.instruction_uses.get(&instr_idx) {
                     for &reg in uses {
-                        current_live.insert(reg);
+                        if let Some(&bit) = reg_to_bit.get(&reg) {
+                            bit_set(&mut current_live, bit);
+                        }
                     }
                 }
             }
         }
 
-        // 排序去重
-        for instrs in register_live.values_mut() {
-            instrs.sort_unstable();
-            instrs.dedup();
+        // 4. 转换输出为公共 LivenessAnalysis 结构
+        let mut register_live_instructions: HashMap<Register, Vec<usize>> =
+            HashMap::with_capacity(num_regs);
+        for (bit, mut instrs) in register_live_by_bit.into_iter().enumerate() {
+            if !instrs.is_empty() {
+                instrs.sort_unstable();
+                instrs.dedup();
+                register_live_instructions.insert(bit_to_reg[bit], instrs);
+            }
         }
 
-        Ok((live_at_instruction, register_live))
+        let decode_bits = |bits: &[u64]| -> HashSet<Register> {
+            let mut set = HashSet::new();
+            for (w, &word) in bits.iter().enumerate() {
+                let mut rem = word;
+                let base = w << 6;
+                while rem != 0 {
+                    let tz = rem.trailing_zeros() as usize;
+                    set.insert(bit_to_reg[base + tz]);
+                    rem &= rem - 1;
+                }
+            }
+            set
+        };
+
+        let mut live_in = HashMap::with_capacity(num_blocks);
+        let mut live_out = HashMap::with_capacity(num_blocks);
+        for (b, node) in cfg.nodes.iter().enumerate() {
+            live_in.insert(node.block_id, decode_bits(&live_in_bits[b]));
+            live_out.insert(node.block_id, decode_bits(&live_out_bits[b]));
+        }
+
+        debug!("✅ 密集位图活跃度分析完成");
+        Ok(LivenessAnalysis {
+            live_in,
+            live_out,
+            live_at_instruction: HashMap::new(),
+            register_live_instructions,
+        })
     }
 }
 

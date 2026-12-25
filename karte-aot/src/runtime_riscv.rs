@@ -42,19 +42,52 @@ struct GlobalPatch {
 #[derive(Debug, Clone)]
 pub struct RiscvRuntime {
     pub code: Vec<u8>,
+    /// 可写数据段 (.data)，存放所有可变运行时全局变量 (严格 W^X，与可执行代码段分离)
+    pub data: Vec<u8>,
+    pub code_base: u64,
+    pub data_base: u64,
     pub functions: Vec<RuntimeFunction>,
     pub call_main_offset: usize,
     global_patches: Vec<GlobalPatch>,
-    globals_data_offset: usize,
 }
 
 impl RiscvRuntime {
     pub fn new() -> Self {
-        Self { code: Vec::new(), functions: Vec::new(), call_main_offset: 0, global_patches: Vec::new(), globals_data_offset: 0 }
+        Self::with_bases(
+            super::runtime_x86::DEFAULT_CODE_BASE,
+            super::runtime_x86::DEFAULT_DATA_BASE,
+        )
+    }
+
+    pub fn with_bases(code_base: u64, data_base: u64) -> Self {
+        Self {
+            code: Vec::new(),
+            data: vec![0u8; GLOBALS_SIZE],
+            code_base,
+            data_base,
+            functions: Vec::new(),
+            call_main_offset: 0,
+            global_patches: Vec::new(),
+        }
     }
 
     pub fn find_offset(&self, name: &str) -> Option<usize> {
         self.functions.iter().find(|f| f.name == name).map(|f| f.offset)
+    }
+
+    /// 查找运行时全局变量在可写 `.data` 段中的虚拟地址
+    pub fn find_global_addr(&self, name: &str) -> Option<u64> {
+        let offset = match name {
+            "__bump_ptr" => G_BUMP_PTR,
+            "__heap_start" => G_HEAP_START,
+            "__heap_limit" => G_HEAP_LIMIT,
+            "__vstack_bottom" => G_VSTACK_BOTTOM,
+            "__vstack_top" => G_VSTACK_TOP,
+            "__alloc_count" => G_ALLOC_COUNT,
+            "__gc_threshold" => G_GC_THRESHOLD,
+            _ => return None,
+        };
+        Some(self.data_base + offset as u64)
     }
 
     pub fn generate(mut self) -> Self {
@@ -196,13 +229,13 @@ impl RiscvRuntime {
         self.global_patches.push(GlobalPatch { auipc_pos, mem_pos, global_offset: g_offset });
     }
 
-    /// 修补所有全局变量 AUIPC+LD/SD
+    /// 修补所有全局变量 AUIPC+LD/SD（指向独立 RW `.data` 段）
     fn patch_globals(&mut self) {
-        let globals_start = self.globals_data_offset;
         for patch in &self.global_patches {
-            let target = globals_start + patch.global_offset;
+            let target_vaddr = self.data_base + patch.global_offset as u64;
             let auipc_pos = patch.auipc_pos;
-            let total_off = target as i32 - auipc_pos as i32;
+            let pc_vaddr = self.code_base + auipc_pos as u64;
+            let total_off = (target_vaddr as i64 - pc_vaddr as i64) as i32;
             // AUIPC rd, upper: rd = PC + (upper << 12)
             // LD/SD rd, lower(rd)
             // lower + (upper << 12) = total_off
@@ -342,21 +375,6 @@ impl RiscvRuntime {
         // exit_group(a0)
         self.li(A7, 94);
         self.ecall();
-
-        // ---- 全局数据区 (56 bytes) ----
-        while self.code.len() % 8 != 0 { self.addi(ZERO, ZERO, 0); } // NOP 对齐
-        self.globals_data_offset = self.code.len();
-        for _ in 0..7 {
-            self.code.extend_from_slice(&0u64.to_le_bytes());
-        }
-        // 注册全局数据区
-        self.functions.push(RuntimeFunction { name: "__bump_ptr".into(), offset: self.globals_data_offset + G_BUMP_PTR, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__heap_start".into(), offset: self.globals_data_offset + G_HEAP_START, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__heap_limit".into(), offset: self.globals_data_offset + G_HEAP_LIMIT, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__vstack_bottom".into(), offset: self.globals_data_offset + G_VSTACK_BOTTOM, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__vstack_top".into(), offset: self.globals_data_offset + G_VSTACK_TOP, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__alloc_count".into(), offset: self.globals_data_offset + G_ALLOC_COUNT, size: 8 });
-        self.functions.push(RuntimeFunction { name: "__gc_threshold".into(), offset: self.globals_data_offset + G_GC_THRESHOLD, size: 8 });
 
         self.fn_end();
     }

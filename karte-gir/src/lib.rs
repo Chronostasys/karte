@@ -9,11 +9,18 @@
 pub mod ir;
 pub mod json;
 pub mod lower;
+pub mod mir_lower;
 pub mod tile_expansion;
 pub mod optimization;
+pub mod verify;
 
 pub use ir::*;
 pub use json::*;
 pub use lower::lower_lir_to_gir;
-pub use tile_expansion::expand_tiles;
+pub use mir_lower::{
+    gpu_builtin_function_names, hir_type_to_gir_dtype, hir_type_to_gir_param, kernel_info_from_mir,
+    lower_mir_to_gir,
+};
+pub use tile_expansion::{expand_tiles, TileConfig, TileExpander};
 pub use optimization::{auto_config, estimate_block_size, VectorizePass, LoopUnroller, SoftwarePipelinePass, CsePass, DcePass};
+pub use verify::{verify_gir_function, verify_gir_program, GirVerifyError};

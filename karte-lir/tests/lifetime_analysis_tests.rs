@@ -31,6 +31,7 @@ mod lifetime_analysis_tests {
             instruction_metadata: HashMap::new(),
             target_arch: None,
             spill_slot_offsets: HashMap::new(),
+            stack_slots: Default::default(),
         }
     }
 

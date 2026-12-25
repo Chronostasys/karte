@@ -39,6 +39,7 @@ fn parse_lir_file(content: &str) -> crate::Result<LirFunction> {
         instruction_metadata: HashMap::new(),
         target_arch: None,
         spill_slot_offsets: HashMap::new(),
+        stack_slots: Default::default(),
     };
 
     info!("🧪 测试前的函数参数: {:?}", function.parameter_registers);
@@ -460,6 +461,7 @@ fn test_function_parameter_register_allocation() {
         instruction_metadata: HashMap::new(),
         target_arch: None,
         spill_slot_offsets: HashMap::new(),
+        stack_slots: Default::default(),
     };
 
     // 运行寄存器分配

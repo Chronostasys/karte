@@ -253,8 +253,9 @@ impl ThreadLocalAllocator {
         // mid size object & small size object
         // 刚启动或者recycle block全用光了
         if self.recyclable_blocks.is_empty() {
-            let block = self.get_new_block_cannot_fail();
+            let block = self.get_new_block(can_fail);
             if block.is_null() {
+                self.curr_block = std::ptr::null_mut();
                 return std::ptr::null_mut();
             }
             debug_assert!(!unsafe { (*block).get_cursor() }.is_null());
@@ -272,6 +273,7 @@ impl ThreadLocalAllocator {
                 if let Some(ff) = ff {
                     f = ff;
                 } else {
+                    self.curr_block = std::ptr::null_mut();
                     return self.normal_alloc(size, obj_type, can_fail);
                 }
             }
@@ -282,10 +284,6 @@ impl ThreadLocalAllocator {
         match res {
             crate::AllocResult::Success(p) => {
                 self.curr_block = *f;
-                // if self.collect_mode {
-                //     unsafe{(**f).eva_allocated = true;}
-                // }
-                // eprintln!("normal alloc {:p} size {}", p, size);
                 p
             }
             crate::AllocResult::Fail => {
@@ -298,6 +296,11 @@ impl ThreadLocalAllocator {
                     self.unavailable_blocks
                         .push(self.recyclable_blocks.pop_front().unwrap_unchecked());
                 }
+                self.curr_block = self
+                    .recyclable_blocks
+                    .front()
+                    .copied()
+                    .unwrap_or(std::ptr::null_mut());
                 self.normal_alloc(size, obj_type, can_fail)
             }
         }
@@ -415,6 +418,13 @@ impl ThreadLocalAllocator {
     /// # in_big_heap
     pub fn in_big_heap(&self, ptr: *mut u8) -> bool {
         unsafe { (*self.global_allocator).in_big_heap(ptr) }
+    }
+
+    /// 返回 `curr_block` 字段的固定槽位指针（`ThreadLocalAllocator` 由 `Box::leak` 固定地址，
+    /// JIT 内联 bump-pointer 快路径可直接从此地址加载 `*mut Block`，再按偏移 0/8 读取 `cursor`/`hole_end`）
+    #[inline(always)]
+    pub fn curr_block_slot_ptr(&mut self) -> *mut *mut Block {
+        &mut self.curr_block as *mut *mut Block
     }
 
     pub fn global_allocator(&mut self) -> &mut GlobalAllocator {

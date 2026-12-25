@@ -44,9 +44,9 @@ fn process_string_escapes(s: &str) -> Result<String, String> {
 /// Token 类型定义
 #[derive(Logos, Debug, Clone, PartialEq)]
 pub enum Token {
-    // 浮点数字面量 — 存储 f64::to_bits() 的 i64 表示
+    // 浮点数字面量 — 存储 f64::to_bits() 的 i64 表示（支持科学计数法如 1.5e-3）
     // 必须在 Number 和 Dot 之前定义（Logos 最长匹配）
-    #[regex(r"[0-9]+\.[0-9]+", |lex| {
+    #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?", |lex| {
         let s = lex.slice();
         s.parse::<f64>().ok().map(|f| f.to_bits() as i64)
     })]
@@ -284,6 +284,9 @@ pub enum Token {
     #[token("_")]
     Underscore,
 
+    #[token("@")]
+    At,
+
     #[token("for")]
     KwFor,
     #[token("break")]
@@ -441,6 +444,7 @@ impl fmt::Display for Token {
             Token::GcPopRegs => write!(f, "gc_pop_regs"),
             Token::DoubleColon => write!(f, "::"),
             Token::Underscore => write!(f, "_"),
+            Token::At => write!(f, "@"),
             Token::KwPerform => write!(f, "perform"),
             Token::KwResume => write!(f, "resume"),
             Token::KwHandle => write!(f, "handle"),

@@ -182,6 +182,12 @@ impl CodeBuilder {
                 JumpType::ConditionalGreaterEqual => {
                     self.emit_u32(0x00007063); // BGEU x0, x0, 0
                 }
+                JumpType::ConditionalMinus
+                | JumpType::ConditionalPlus
+                | JumpType::ConditionalUnsignedHigher
+                | JumpType::ConditionalUnsignedLowerSame => {
+                    self.emit_u32(0x00000063); // 占位
+                }
                 JumpType::Call => {
                     // AUIPC ra, %hi(offset); JALR ra, ra, %lo(offset)
                     // 简化：用 AUIPC+LD+JALR 模式（通过 pending_label_address 加载目标地址）
@@ -215,6 +221,10 @@ impl CodeBuilder {
                     JumpType::ConditionalGreater => { self.emit_u32(0x5400000C); }
                     JumpType::ConditionalLessEqual => { self.emit_u32(0x5400000D); }
                     JumpType::ConditionalGreaterEqual => { self.emit_u32(0x5400000A); }
+                    JumpType::ConditionalMinus => { self.emit_u32(0x54000004); }
+                    JumpType::ConditionalPlus => { self.emit_u32(0x54000005); }
+                    JumpType::ConditionalUnsignedHigher => { self.emit_u32(0x54000008); }
+                    JumpType::ConditionalUnsignedLowerSame => { self.emit_u32(0x54000009); }
                     JumpType::Call => { self.emit_u32(0x94000000); }
                 }
             }
@@ -248,6 +258,22 @@ impl CodeBuilder {
                     }
                     JumpType::ConditionalGreaterEqual => {
                         self.emit_bytes(&[0x0F, 0x8D]);
+                        self.emit_i32(0);
+                    }
+                    JumpType::ConditionalMinus => {
+                        self.emit_bytes(&[0x0F, 0x82]); // JB / JC
+                        self.emit_i32(0);
+                    }
+                    JumpType::ConditionalPlus => {
+                        self.emit_bytes(&[0x0F, 0x83]); // JAE / JNC
+                        self.emit_i32(0);
+                    }
+                    JumpType::ConditionalUnsignedHigher => {
+                        self.emit_bytes(&[0x0F, 0x87]); // JA
+                        self.emit_i32(0);
+                    }
+                    JumpType::ConditionalUnsignedLowerSame => {
+                        self.emit_bytes(&[0x0F, 0x86]); // JBE
                         self.emit_i32(0);
                     }
                     JumpType::Call => {
@@ -930,6 +956,14 @@ pub enum JumpType {
     ConditionalLessEqual,
     /// 条件跳转：大于等于
     ConditionalGreaterEqual,
+    /// 条件跳转：负/浮点有序小于 (AArch64 B.MI / x86 JB)
+    ConditionalMinus,
+    /// 条件跳转：非负/浮点无序或大于等于 (AArch64 B.PL / x86 JAE)
+    ConditionalPlus,
+    /// 条件跳转：无符号大于/浮点无序或大于 (AArch64 B.HI / x86 JA)
+    ConditionalUnsignedHigher,
+    /// 条件跳转：无符号小于等于/浮点有序小于等于 (AArch64 B.LS / x86 JBE)
+    ConditionalUnsignedLowerSame,
     /// 函数调用
     Call,
 }

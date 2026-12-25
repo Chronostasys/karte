@@ -2770,2504 +2770,3457 @@ fn test_analyze_valid_error_missing_field() {
     assert!(!diagnostics.is_empty(), "Should have errors for missing field");
 }
 
-#[test]
-fn test_analyze_valid_v11_sign() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sign = if x > 0 { 1 } else { if x < 0 { 0 - 1 } else { 0 } };\nsign\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v11_fizzbuzz() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> string {\nmatch x % 3 {\n0 => \"fizz\"\n1 => \"buzz\"\n_ => \"fizzbuzz\"\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v11_point_quadrant() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Point2D { x: number, y: number }\nfn quadrant(p: Point2D) -> number {\nif p.x > 0 {\nif p.y > 0 { 1 } else { 4 }\n} else {\nif p.y > 0 { 2 } else { 3 }\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v11_for_sum() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(n: number) -> number {\nlet sum = 0;\nfor i in 0..n {\nsum = sum + i\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v11_while_count() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet count = 0;\nlet n = x;\nwhile n > 0 {\ncount = count + 1;\nn = n / 2\n};\ncount\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v11_complex_chain() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn add(a: number, b: number) -> number { a + b }\nfn mul(a: number, b: number) -> number { a * b }\nfn main() -> number {\nadd(mul(2, 3), mul(4, 5))\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v11_midpoint() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Point { x: number, y: number }\nfn midpoint(a: Point, b: Point) -> Point {\nPoint { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v11_eval_expr() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Expr { Val(number), Add(number, number), Mul(number, number) }\nfn eval(e: Expr) -> number {\nmatch e {\nExpr::Val(n) => n\nExpr::Add(a, b) => a + b\nExpr::Mul(a, b) => a * b\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v15_student() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Student2 { id: number, score: number }\nfn honors(s: Student2) -> bool {\ns.score >= 90\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v15_size() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Size { Small, Medium, Large }\nfn price(s: Size) -> number {\nmatch s {\nSize::Small => 5\nSize::Medium => 8\nSize::Large => 12\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v15_option() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 && x < 100 {\nSome(x * x)\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v15_result() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x == 0 {\nErr(\"zero\")\n} else {\nOk(x)\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v15_for_fib() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = 1;\nlet b = 1;\nfor i in 2..x {\nlet c = a + b;\na = b;\nb = c\n};\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v15_complex_calc() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(a: number, b: number, c: number) -> number {\nlet max = if a > b {\nif a > c { a } else { c }\n} else {\nif b > c { b } else { c }\n};\nmax\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v16_circle() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Circle2 { cx: number, cy: number, radius: number }\nfn contains_point(c: Circle2, x: number, y: number) -> bool {\nlet dx = x - c.cx;\nlet dy = y - c.cy;\ndx * dx + dy * dy <= c.radius * c.radius\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v16_vec4() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Vec4 { x: number, y: number, z: number, w: number }\nfn dot4(a: Vec4, b: Vec4) -> number {\na.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v16_triangle_sum() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + i * (i + 1) / 2\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v16_bit_count() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet count = 0;\nlet n = x;\nwhile n > 1 {\ncount = count + 1;\nn = n / 2\n};\ncount\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v19_name() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Name { first: string, last: string }\nfn full_name(n: Name) -> string {\nn.first + \" \" + n.last\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v19_language() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Language { Rust, Python, JavaScript, Go }\nfn is_compiled(l: Language) -> bool {\nmatch l {\nLanguage::Rust => true\nLanguage::Go => true\nLanguage::Python => false\nLanguage::JavaScript => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v19_vector() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Vector2D { dx: number, dy: number }\nfn magnitude_sq(v: Vector2D) -> number {\nv.dx * v.dx + v.dy * v.dy\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v19_http() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum HTTP { Get, Post, Put, Delete }\nfn has_body(h: HTTP) -> bool {\nmatch h {\nHTTP::Get => false\nHTTP::Post => true\nHTTP::Put => true\nHTTP::Delete => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v20_transport() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Transport { Walk, Bike, Car, Bus }\nfn speed(t: Transport) -> number {\nmatch t {\nTransport::Walk => 5\nTransport::Bike => 15\nTransport::Car => 60\nTransport::Bus => 30\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v20_box3d() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Box3D { w: number, h: number, d: number }\nfn volume(b: Box3D) -> number { b.w * b.h * b.d }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v21_season() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Season3 { Spring2, Summer2, Autumn2, Winter2 }\nfn temp(s: Season3) -> string {\nmatch s {\nSeason3::Spring2 => \"warm\"\nSeason3::Summer2 => \"hot\"\nSeason3::Autumn2 => \"cool\"\nSeason3::Winter2 => \"cold\"\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v21_matrix() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Matrix3 { a: number, b: number, c: number, d: number }\nfn add_matrix(a: Matrix3, b: Matrix3) -> Matrix3 {\nMatrix3 { a: a.a + b.a, b: a.b + b.b, c: a.c + b.c, d: a.d + b.d }\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v21_config() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Config { Debug, Release }\nfn is_debug(c: Config) -> bool {\nmatch c {\nConfig::Debug => true\nConfig::Release => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v21_person() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Person2 { name: string, age: number }\nfn is_teenager(p: Person2) -> bool {\np.age >= 13 && p.age <= 19\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v27_account() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Account { balance: number }\nfn is_positive(a: Account) -> bool { a.balance > 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v27_shape3() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Shape3 { Circle3(number), Square3(number) }\nfn area3(s: Shape3) -> number {\nmatch s {\nShape3::Circle3(r) => 3 * r * r\nShape3::Square3(side) => side * side\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v27_fibonacci() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet prev = 0;\nlet curr = 1;\nfor i in 0..x {\nlet next = prev + curr;\nprev = curr;\ncurr = next\n};\ncurr\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v28_mode() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Mode { Read2, Write2, ReadWrite }\nfn can_write(m: Mode) -> bool {\nmatch m {\nMode::Read2 => false\nMode::Write2 => true\nMode::ReadWrite => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v28_rect() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Rect2 { x: number, y: number, w: number, h: number }\nfn area(r: Rect2) -> number { r.w * r.h }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v28_expr3() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Expr3 { Lit(number), Add3(number, number), Sub(number, number) }\nfn eval(e: Expr3) -> number {\nmatch e {\nExpr3::Lit(n) => n\nExpr3::Add3(a, b) => a + b\nExpr3::Sub(a, b) => a - b\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v28_gcd() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number, y: number) -> number {\nlet a = x;\nlet b = y;\nwhile b != 0 {\nlet temp = b;\nb = a % b;\na = temp\n};\na\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v26_sphere() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Sphere { cx: number, cy: number, cz: number, radius: number }\nfn contains_origin(s: Sphere) -> bool {\nlet d = s.cx * s.cx + s.cy * s.cy + s.cz * s.cz;\nd <= s.radius * s.radius\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v26_metric() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Metric { Bytes(number), KB(number), MB(number) }\nfn to_bytes(m: Metric) -> number {\nmatch m {\nMetric::Bytes(b) => b\nMetric::KB(k) => k * 1024\nMetric::MB(m) => m * 1024 * 1024\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v26_cloud() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Cloud { Cumulus, Stratus, Cirrus, Nimbus }\nfn produces_rain(c: Cloud) -> bool {\nmatch c {\nCloud::Cumulus => false\nCloud::Stratus => false\nCloud::Cirrus => false\nCloud::Nimbus => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v29_planet() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Planet { Mercury, Venus, Earth, Mars }\nfn is_habitable(p: Planet) -> bool {\nmatch p {\nPlanet::Mercury => false\nPlanet::Venus => false\nPlanet::Earth => true\nPlanet::Mars => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v29_circle3() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Circle3 { cx: number, cy: number, r: number }\nfn area(c: Circle3) -> number { 3 * c.r * c.r }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v30_priority() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Priority { Low, Medium, High, Critical }\nfn is_urgent(p: Priority) -> bool {\nmatch p {\nPriority::Low => false\nPriority::Medium => false\nPriority::High => true\nPriority::Critical => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v30_vector3() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Vector3 { x: number, y: number, z: number }\nfn dot(a: Vector3, b: Vector3) -> number { a.x * b.x + a.y * b.y + a.z * b.z }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v30_token2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Token2 { Number2(number), Ident(string), EOF }\nfn is_eof(t: Token2) -> bool {\nmatch t {\nToken2::Number2(_) => false\nToken2::Ident(_) => false\nToken2::EOF => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v30_reverse() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet reversed = 0;\nlet n = x;\nwhile n > 0 {\nreversed = reversed * 10 + n % 10;\nn = n / 10\n};\nreversed\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v29_digit_sum() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nlet i = x;\nwhile i > 0 {\nsum = sum + i % 10;\ni = i / 10\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v28_record() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Record { key: string, value: number }\nfn is_valid(r: Record) -> bool { r.value > 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v25_employee() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Employee { name: string, salary: number }\nfn is_high_earner(e: Employee) -> bool { e.salary > 100000 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v24_coord() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Coord { lat: number, lon: number }\nfn is_north(c: Coord) -> bool { c.lat > 0 }\nfn is_east(c: Coord) -> bool { c.lon > 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v31_rational() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Rational { num: number, den: number }\nfn is_whole(r: Rational) -> bool { r.num % r.den == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v31_grade() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Grade { A, B, C, D, F }\nfn passing(g: Grade) -> bool {\nmatch g {\nGrade::A => true\nGrade::B => true\nGrade::C => true\nGrade::D => true\nGrade::F => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v32_complex() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Complex2 { real: number, imag: number }\nfn magnitude_sq(c: Complex2) -> number { c.real * c.real + c.imag * c.imag }\nfn is_real(c: Complex2) -> bool { c.imag == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v32_currency() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Currency { USD, EUR, GBP, JPY }\nfn symbol(c: Currency) -> string {\nmatch c {\nCurrency::USD => \"USD\"\nCurrency::EUR => \"EUR\"\nCurrency::GBP => \"GBP\"\nCurrency::JPY => \"JPY\"\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v33_quaternion() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Quaternion { w: number, x: number, y: number, z: number }\nfn norm_sq(q: Quaternion) -> number { q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v33_weekday() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Weekday2 { Mon, Tue, Wed, Thu, Fri, Sat, Sun }\nfn is_weekend(d: Weekday2) -> bool {\nmatch d {\nWeekday2::Sat => true\nWeekday2::Sun => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v34_vec4() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Vec4 { x: number, y: number, z: number, w: number }\nfn dot4(a: Vec4, b: Vec4) -> number { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v34_animal() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Animal2 { Dog2, Cat2, Bird2 }\nfn sound(a: Animal2) -> string {\nmatch a {\nAnimal2::Dog2 => \"woof\"\nAnimal2::Cat2 => \"meow\"\nAnimal2::Bird2 => \"tweet\"\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v35_time() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Time2 { hours: number, minutes: number }\nfn total_minutes(t: Time2) -> number { t.hours * 60 + t.minutes }\nfn is_midnight(t: Time2) -> bool { t.hours == 0 && t.minutes == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v35_tree() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Tree2 { Leaf2(number), Branch2(number, number) }\nfn sum_tree(t: Tree2) -> number {\nmatch t {\nTree2::Leaf2(v) => v\nTree2::Branch2(a, b) => a + b\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v36_fraction() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Fraction2 { num: number, den: number }\nfn value(f: Fraction2) -> number { f.num / f.den }\nfn is_proper(f: Fraction2) -> bool { f.num < f.den }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v37_temperature() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Temperature { celsius: number }\nfn to_fahrenheit(t: Temperature) -> number { t.celsius * 9 / 5 + 32 }\nfn is_freezing(t: Temperature) -> bool { t.celsius <= 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v37_collatz() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x % 2 == 0 { Ok(x / 2) } else { Ok(x * 3 + 1) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v38_student() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Student3 { name: string, grade: number }\nfn honor_roll(s: Student3) -> bool { s.grade >= 90 }\nfn passing(s: Student3) -> bool { s.grade >= 60 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v38_op() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Op2 { Add4, Sub4, Mul4, Div4 }\nfn apply(op: Op2, a: number, b: number) -> number {\nmatch op {\nOp2::Add4 => a + b\nOp2::Sub4 => a - b\nOp2::Mul4 => a * b\nOp2::Div4 => a / b\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v38_lit() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Lit2 { IntLit(number), StrLit(string), BoolLit(bool) }\nfn int_value(l: Lit2) -> number {\nmatch l {\nLit2::IntLit(n) => n\nLit2::StrLit(_) => 0\nLit2::BoolLit(b) => if b { 1 } else { 0 }\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v39_line() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Line2 { x1: number, y1: number, x2: number, y2: number }\nfn length_sq(l: Line2) -> number {\nlet dx = l.x2 - l.x1;\nlet dy = l.y2 - l.y1;\ndx * dx + dy * dy\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v39_weight() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Weight { kg: number }\nfn to_grams(w: Weight) -> number { w.kg * 1000 }\nfn is_heavy(w: Weight) -> bool { w.kg > 100 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v39_binary_op() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum BinaryOp { And3, Or3, Xor }\nfn eval_bool(op: BinaryOp, a: bool, b: bool) -> bool {\nmatch op {\nBinaryOp::And3 => a && b\nBinaryOp::Or3 => a || b\nBinaryOp::Xor => a != b\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v39_compass() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Compass { N2, NE, E2, SE, S2, SW, W2, NW }\nfn is_cardinal(c: Compass) -> bool {\nmatch c {\nCompass::N2 => true\nCompass::E2 => true\nCompass::S2 => true\nCompass::W2 => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v40_distance() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Distance2 { meters: number }\nfn to_km(d: Distance2) -> number { d.meters / 1000 }\nfn to_cm(d: Distance2) -> number { d.meters * 100 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v40_wave() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Wave { Sine, Square, Triangle, Sawtooth }\nfn is_smooth(w: Wave) -> bool {\nmatch w {\nWave::Sine => true\nWave::Square => false\nWave::Triangle => true\nWave::Sawtooth => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v41_hexcolor() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct HexColor { r: number, g: number, b: number }\nfn luminance(c: HexColor) -> number { (c.r * 299 + c.g * 587 + c.b * 114) / 1000 }\nfn is_dark(c: HexColor) -> bool { luminance(c) < 128 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v41_arch() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Arch { X86, ARM, RISCV, MIPS }\nfn is_64bit(a: Arch) -> bool {\nmatch a {\nArch::X86 => true\nArch::ARM => true\nArch::RISCV => true\nArch::MIPS => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v42_mat2x2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Mat2x2 { a: number, b: number, c: number, d: number }\nfn determinant(m: Mat2x2) -> number { m.a * m.d - m.b * m.c }\nfn is_identity(m: Mat2x2) -> bool { m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v43_opcode() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Opcode2 { Push(number), Pop, Add5, Mul5 }\nfn has_operand(op: Opcode2) -> bool {\nmatch op {\nOpcode2::Push(_) => true\nOpcode2::Pop => false\nOpcode2::Add5 => false\nOpcode2::Mul5 => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v43_dbtype() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum DBType { Integer, Float, VarChar, Boolean }\nfn is_numeric(t: DBType) -> bool {\nmatch t {\nDBType::Integer => true\nDBType::Float => true\nDBType::VarChar => false\nDBType::Boolean => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v43_coordinate() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Coordinate2 { x: number, y: number, z: number }\nfn is_origin(c: Coordinate2) -> bool { c.x == 0 && c.y == 0 && c.z == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v42_aabb3d() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct AABB3D { min_x: number, min_y: number, min_z: number, max_x: number, max_y: number, max_z: number }\nfn volume(a: AABB3D) -> number { (a.max_x - a.min_x) * (a.max_y - a.min_y) * (a.max_z - a.min_z) }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v42_power_sum() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet result = 0;\nlet power = 1;\nlet i = 0;\nwhile i < x {\nresult = result + power;\npower = power * 2;\ni = i + 1\n};\nresult\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v44_velocity() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Velocity { dx: number, dy: number, dz: number }\nfn speed_sq(v: Velocity) -> number { v.dx * v.dx + v.dy * v.dy + v.dz * v.dz }\nfn is_stationary(v: Velocity) -> bool { speed_sq(v) == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v44_protocol() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Protocol { TCP, UDP, ICMP }\nfn is_reliable(p: Protocol) -> bool {\nmatch p {\nProtocol::TCP => true\nProtocol::UDP => false\nProtocol::ICMP => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v45_battery() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Battery { capacity: number, charge: number }\nfn percentage(b: Battery) -> number { b.charge * 100 / b.capacity }\nfn is_full(b: Battery) -> bool { b.charge == b.capacity }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v45_sort() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Sort2 { Bubble, Quick, Merge, Heap }\nfn is_nlogn(s: Sort2) -> bool {\nmatch s {\nSort2::Bubble => false\nSort2::Quick => true\nSort2::Merge => true\nSort2::Heap => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v45_complex3() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Complex3 { re: number, im: number }\nfn conjugate(c: Complex3) -> Complex3 { Complex3 { re: c.re, im: 0 - c.im } }\nfn norm_sq(c: Complex3) -> number { c.re * c.re + c.im * c.im }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v45_http_status() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum HttpStatus { Ok2, NotFound, ServerError }\nfn is_success(h: HttpStatus) -> bool {\nmatch h {\nHttpStatus::Ok2 => true\nHttpStatus::NotFound => false\nHttpStatus::ServerError => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v45_log2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet count = 0;\nlet n = x;\nwhile n > 1 {\nn = n / 2;\ncount = count + 1\n};\ncount\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v44_isqrt() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet result = 0;\nlet i = 1;\nwhile i * i <= x {\nresult = i;\ni = i + 1\n};\nresult\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v44_triangle4() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Triangle4 { base: number, height: number }\nfn area(t: Triangle4) -> number { t.base * t.height / 2 }\nfn is_degenerate(t: Triangle4) -> bool { t.base == 0 || t.height == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v44_pattern() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Pattern3 { Singleton, Factory, Observer, Strategy }\nfn is_creational(p: Pattern3) -> bool {\nmatch p {\nPattern3::Singleton => true\nPattern3::Factory => true\nPattern3::Observer => false\nPattern3::Strategy => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v46_storage() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Storage { Register, Cache, RAM, Disk }\nfn latency_ns(s: Storage) -> number {\nmatch s {\nStorage::Register => 1\nStorage::Cache => 10\nStorage::RAM => 100\nStorage::Disk => 10000000\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v47_dimension() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Dimension { width: number, height: number }\nfn aspect_ratio(d: Dimension) -> number { d.width / d.height }\nfn is_square(d: Dimension) -> bool { d.width == d.height }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v48_conn_state() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum ConnState { Connected, Disconnected, Reconnecting }\nfn is_online(c: ConnState) -> bool {\nmatch c {\nConnState::Connected => true\nConnState::Disconnected => false\nConnState::Reconnecting => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v48_transform() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Transform2D { tx: number, ty: number, sx: number, sy: number }\nfn is_identity(t: Transform2D) -> bool { t.tx == 0 && t.ty == 0 && t.sx == 1 && t.sy == 1 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v49_volume() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Volume2 { liters: number }\nfn to_ml(v: Volume2) -> number { v.liters * 1000 }\nfn is_empty(v: Volume2) -> bool { v.liters == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v49_encoding() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Encoding2 { UTF8, ASCII, UTF16 }\nfn is_unicode(e: Encoding2) -> bool {\nmatch e {\nEncoding2::UTF8 => true\nEncoding2::ASCII => false\nEncoding2::UTF16 => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v49_factorial() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet product = 1;\nlet i = 2;\nwhile i <= x {\nproduct = product * i;\ni = i + 1\n};\nproduct\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v47_thread() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Thread2 { Running, Paused, Blocked, Terminated }\nfn is_active(t: Thread2) -> bool {\nmatch t {\nThread2::Running => true\nThread2::Paused => true\nThread2::Blocked => false\nThread2::Terminated => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v46_point6() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Point6 { x: number, y: number, z: number }\nfn translate(p: Point6, dx: number, dy: number, dz: number) -> Point6 {\nPoint6 { x: p.x + dx, y: p.y + dy, z: p.z + dz }\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v48_phase() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Phase2 { New2, Growing, Mature, Declining }\nfn is_growth_phase(p: Phase2) -> bool {\nmatch p {\nPhase2::New2 => true\nPhase2::Growing => true\nPhase2::Mature => false\nPhase2::Declining => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v50_speed() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Speed2 { mps: number }\nfn to_kmh(s: Speed2) -> number { s.mps * 3600 / 1000 }\nfn is_walking(s: Speed2) -> bool { s.mps < 2 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v50_terminal() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Terminal2 { VT100, VT220, XTerm, ANSI }\nfn supports_color(t: Terminal2) -> bool {\nmatch t {\nTerminal2::VT100 => false\nTerminal2::VT220 => false\nTerminal2::XTerm => true\nTerminal2::ANSI => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v51_cylinder() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Cylinder { radius: number, height: number }\nfn volume(c: Cylinder) -> number { 3 * c.radius * c.radius * c.height }\nfn is_flat(c: Cylinder) -> bool { c.height == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v51_job() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Job2 { Running2, Queued, Completed, Failed }\nfn is_pending(j: Job2) -> bool {\nmatch j {\nJob2::Running2 => true\nJob2::Queued => true\nJob2::Completed => false\nJob2::Failed => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v52_cone() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Cone { radius: number, height: number }\nfn volume(c: Cone) -> number { c.radius * c.radius * c.height }\nfn is_pointy(c: Cone) -> bool { c.height > c.radius * 2 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v52_device() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Device { Keyboard, Mouse, Monitor, Speaker }\nfn is_input(d: Device) -> bool {\nmatch d {\nDevice::Keyboard => true\nDevice::Mouse => true\nDevice::Monitor => false\nDevice::Speaker => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v52_lock() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Lock2 { Shared, Exclusive, Free }\nfn is_writeable(l: Lock2) -> bool {\nmatch l {\nLock2::Shared => false\nLock2::Exclusive => true\nLock2::Free => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v50_sphere2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Sphere2 { cx: number, cy: number, cz: number, r: number }\nfn volume(s: Sphere2) -> number { 4 * s.r * s.r * s.r }\nfn contains_origin(s: Sphere2) -> bool {\ns.cx * s.cx + s.cy * s.cy + s.cz * s.cz <= s.r * s.r\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v50_logic_gate() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum LogicGate { And4, Or4, Not, Xor2 }\nfn num_inputs(g: LogicGate) -> number {\nmatch g {\nLogicGate::And4 => 2\nLogicGate::Or4 => 2\nLogicGate::Not => 1\nLogicGate::Xor2 => 2\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v52_area() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Area2 { sqm: number }\nfn to_sqft(a: Area2) -> number { a.sqm * 10 }\nfn is_large(a: Area2) -> bool { a.sqm > 100 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v53_pressure() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Pressure { pascal: number }\nfn to_bar(p: Pressure) -> number { p.pascal / 100000 }\nfn is_atmosphere(p: Pressure) -> bool { p.pascal > 90000 && p.pascal < 110000 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v53_crypto() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Crypto { AES, RSA, DES, ChaCha }\nfn is_symmetric(c: Crypto) -> bool {\nmatch c {\nCrypto::AES => true\nCrypto::RSA => false\nCrypto::DES => true\nCrypto::ChaCha => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v54_energy() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Energy { joules: number }\nfn to_kj(e: Energy) -> number { e.joules / 1000 }\nfn to_cal(e: Energy) -> number { e.joules / 4 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v54_format() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Format2 { JSON, XML, YAML, TOML }\nfn is_markup(f: Format2) -> bool {\nmatch f {\nFormat2::JSON => false\nFormat2::XML => true\nFormat2::YAML => false\nFormat2::TOML => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v55_pyramid() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Pyramid { base: number, height: number }\nfn volume(p: Pyramid) -> number { p.base * p.base * p.height / 3 }\nfn is_tall(p: Pyramid) -> bool { p.height > p.base }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v55_build_status() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum BuildStatus { Success2, Failed2, Timeout, Cancelled }\nfn needs_retry(b: BuildStatus) -> bool {\nmatch b {\nBuildStatus::Success2 => false\nBuildStatus::Failed2 => true\nBuildStatus::Timeout => true\nBuildStatus::Cancelled => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v55_power() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Power2 { watts: number }\nfn to_kw(p: Power2) -> number { p.watts / 1000 }\nfn is_high_power(p: Power2) -> bool { p.watts > 1000 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v55_geo() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Geo2 { Point2, Line3, Polygon }\nfn has_area(g: Geo2) -> bool {\nmatch g {\nGeo2::Point2 => false\nGeo2::Line3 => false\nGeo2::Polygon => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v53_torus() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Torus2 { major_r: number, minor_r: number }\nfn surface_area(t: Torus2) -> number { 4 * 3 * t.major_r * t.minor_r }\nfn is_thick(t: Torus2) -> bool { t.minor_r > t.major_r / 2 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v54_ellipse() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Ellipse2 { a: number, b: number }\nfn is_circle(e: Ellipse2) -> bool { e.a == e.b }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v56_density() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Density2 { mass: number, volume: number }\nfn compute(d: Density2) -> number { d.mass / d.volume }\nfn is_heavy(d: Density2) -> bool { d.mass / d.volume > 5 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v56_cloud() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Cloud2 { Public3, Private3, Hybrid }\nfn is_shared(c: Cloud2) -> bool {\nmatch c {\nCloud2::Public3 => true\nCloud2::Private3 => false\nCloud2::Hybrid => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v57_frequency() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Frequency { hz: number }\nfn to_khz(f: Frequency) -> number { f.hz / 1000 }\nfn is_audible(f: Frequency) -> bool { f.hz >= 20 && f.hz <= 20000 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v57_container() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Container2 { List, Vector, Set, Map }\nfn is_ordered(c: Container2) -> bool {\nmatch c {\nContainer2::List => true\nContainer2::Vector => true\nContainer2::Set => false\nContainer2::Map => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v58_force() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Force2 { newtons: number }\nfn to_kilonewtons(f: Force2) -> number { f.newtons / 1000 }\nfn is_strong(f: Force2) -> bool { f.newtons > 1000 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v58_screen() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Screen2 { LCD, OLED, AMOLED, EInk }\nfn has_backlight(s: Screen2) -> bool {\nmatch s {\nScreen2::LCD => true\nScreen2::OLED => false\nScreen2::AMOLED => false\nScreen2::EInk => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v59_acceleration() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Acceleration2 { mps2: number }\nfn to_g(a: Acceleration2) -> number { a.mps2 / 10 }\nfn is_zero_g(a: Acceleration2) -> bool { a.mps2 == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v59_cache() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum CacheLevel { L1, L2, L3, MainMemory }\nfn is_on_chip(c: CacheLevel) -> bool {\nmatch c {\nCacheLevel::L1 => true\nCacheLevel::L2 => true\nCacheLevel::L3 => true\nCacheLevel::MainMemory => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v57_trapezoid() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Trapezoid2 { a: number, b: number, h: number }\nfn area(t: Trapezoid2) -> number { (t.a + t.b) * t.h / 2 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v58_rhombus() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Rhombus2 { d1: number, d2: number }\nfn area(r: Rhombus2) -> number { r.d1 * r.d2 / 2 }\nfn is_square(r: Rhombus2) -> bool { r.d1 == r.d2 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v59_sector() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Sector2 { radius: number, angle: number }\nfn area(s: Sector2) -> number { s.radius * s.radius * s.angle / 360 }\nfn is_half_circle(s: Sector2) -> bool { s.angle == 180 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v59_event() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Event3 { Timer, IO, Network, Signal }\nfn is_external(e: Event3) -> bool {\nmatch e {\nEvent3::Timer => false\nEvent3::IO => true\nEvent3::Network => true\nEvent3::Signal => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v60_voltage() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Voltage { volts: number }\nfn to_mv(v: Voltage) -> number { v.volts * 1000 }\nfn is_safe(v: Voltage) -> bool { v.volts < 50 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v60_algorithm() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Algorithm2 { BFS, DFS, Dijkstra, AStar }\nfn uses_heuristic(a: Algorithm2) -> bool {\nmatch a {\nAlgorithm2::BFS => false\nAlgorithm2::DFS => false\nAlgorithm2::Dijkstra => false\nAlgorithm2::AStar => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v60_pentagon() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Pentagon { side: number }\nfn perimeter(p: Pentagon) -> number { p.side * 5 }\nfn is_regular(p: Pentagon) -> bool { p.side > 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v60_test_result() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum TestResult { Pass2, Fail2, Error3, Skip }\nfn needs_attention(t: TestResult) -> bool {\nmatch t {\nTestResult::Pass2 => false\nTestResult::Fail2 => true\nTestResult::Error3 => true\nTestResult::Skip => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v57_engine() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Engine2 { V8, V6, Inline4, Electric }\nfn is_combustion(e: Engine2) -> bool {\nmatch e {\nEngine2::V8 => true\nEngine2::V6 => true\nEngine2::Inline4 => true\nEngine2::Electric => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v58_color_model() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum ColorModel2 { RGB2, CMYK, HSV }\nfn is_additive(c: ColorModel2) -> bool {\nmatch c {\nColorModel2::RGB2 => true\nColorModel2::CMYK => false\nColorModel2::HSV => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v56_event_type() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum EventType2 { Click2, Hover, Focus, Blur }\nfn is_mouse_event(e: EventType2) -> bool {\nmatch e {\nEventType2::Click2 => true\nEventType2::Hover => true\nEventType2::Focus => false\nEventType2::Blur => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v56_prism() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Prism2 { base_area: number, height: number }\nfn volume(p: Prism2) -> number { p.base_area * p.height }\nfn is_flat(p: Prism2) -> bool { p.height < 1 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v61_current() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Current2 { amps: number }\nfn to_ma(c: Current2) -> number { c.amps * 1000 }\nfn is_short_circuit(c: Current2) -> bool { c.amps > 100 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v61_language() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Language3 { Compiled, Interpreted, JIT2 }\nfn needs_runtime(l: Language3) -> bool {\nmatch l {\nLanguage3::Compiled => false\nLanguage3::Interpreted => true\nLanguage3::JIT2 => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v61_hexagon() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Hexagon { side: number }\nfn perimeter(h: Hexagon) -> number { h.side * 6 }\nfn is_regular(h: Hexagon) -> bool { h.side > 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v61_log() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Log2 { Debug3, Info3, Warn3, Error4 }\nfn is_error_level(l: Log2) -> bool {\nmatch l {\nLog2::Debug3 => false\nLog2::Info3 => false\nLog2::Warn3 => false\nLog2::Error4 => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v62_resistance() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Resistance { ohms: number }\nfn to_kohm(r: Resistance) -> number { r.ohms / 1000 }\nfn is_short(r: Resistance) -> bool { r.ohms == 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v62_database() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Database { Postgres, MySQL, SQLite, MongoDB }\nfn is_sql(d: Database) -> bool {\nmatch d {\nDatabase::Postgres => true\nDatabase::MySQL => true\nDatabase::SQLite => true\nDatabase::MongoDB => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v62_octagon() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Octagon { side: number }\nfn perimeter(o: Octagon) -> number { o.side * 8 }\nfn is_regular(o: Octagon) -> bool { o.side > 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v62_file_mode() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum FileMode2 { Read4, Write4, ReadWrite2, Append }\nfn can_read(f: FileMode2) -> bool {\nmatch f {\nFileMode2::Read4 => true\nFileMode2::Write4 => false\nFileMode2::ReadWrite2 => true\nFileMode2::Append => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v60_pentagon2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Pentagon { side: number }\nfn perimeter(p: Pentagon) -> number { p.side * 5 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v60_algorithm2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Algorithm2 { BFS, DFS, Dijkstra, AStar }\nfn uses_heuristic(a: Algorithm2) -> bool {\nmatch a {\nAlgorithm2::AStar => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v63_data_rate() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct DataRate { bps: number }\nfn to_kbps(d: DataRate) -> number { d.bps / 1000 }\nfn is_broadband(d: DataRate) -> bool { d.bps > 25000000 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v63_ide() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum IDE2 { VSCode, IntelliJ, Vim, Emacs }\nfn has_lsp(i: IDE2) -> bool {\nmatch i {\nIDE2::VSCode => true\nIDE2::IntelliJ => true\nIDE2::Vim => true\nIDE2::Emacs => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v63_decagon() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Decagon { side: number }\nfn perimeter(d: Decagon) -> number { d.side * 10 }\nfn is_regular(d: Decagon) -> bool { d.side > 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v63_token() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Token3 { Ident2(string), Number3(number), Operator, EOF2 }\nfn has_value(t: Token3) -> bool {\nmatch t {\nToken3::Ident2(_) => true\nToken3::Number3(_) => true\nToken3::Operator => false\nToken3::EOF2 => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v64_luminance() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Luminance { lux: number }\nfn is_bright(l: Luminance) -> bool { l.lux > 1000 }\nfn is_dark(l: Luminance) -> bool { l.lux < 10 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v64_game_state() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum GameState2 { Menu2, Playing, Paused, GameOver }\nfn is_active(g: GameState2) -> bool {\nmatch g {\nGameState2::Menu2 => false\nGameState2::Playing => true\nGameState2::Paused => false\nGameState2::GameOver => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v64_dodecagon() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Dodecagon { side: number }\nfn perimeter(d: Dodecagon) -> number { d.side * 12 }\nfn is_regular(d: Dodecagon) -> bool { d.side > 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v64_node() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Node3 { Root, Internal, Leaf3 }\nfn has_children(n: Node3) -> bool {\nmatch n {\nNode3::Root => true\nNode3::Internal => true\nNode3::Leaf3 => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v64_clamp() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nOk(if x > 100 { 100 } else { x })\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v63_fib_sum() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = 0;\nlet b = 1;\nfor i in 0..x {\nlet c = a + b;\na = b;\nb = c\n};\na + b\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_capacitance() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Capacitance { farads: number }\nfn to_uf(c: Capacitance) -> number { c.farads * 1000000 }\nfn is_large_cap(c: Capacitance) -> bool { c.farads > 1 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_vm_state() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum VMState { Stopped, Starting, Running3, Stopping }\nfn is_transitioning(v: VMState) -> bool {\nmatch v {\nVMState::Stopped => false\nVMState::Starting => true\nVMState::Running3 => false\nVMState::Stopping => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_kite() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Kite2 { d1: number, d2: number }\nfn area(k: Kite2) -> number { k.d1 * k.d2 / 2 }\nfn is_square(k: Kite2) -> bool { k.d1 == k.d2 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_gesture() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Gesture { Tap, Swipe, Pinch, Rotate }\nfn is_continuous(g: Gesture) -> bool {\nmatch g {\nGesture::Tap => false\nGesture::Swipe => false\nGesture::Pinch => true\nGesture::Rotate => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_harmonic() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + if i > 0 { 1 / i } else { 0 }\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v64_luminance2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Luminance { lux: number }\nfn is_bright(l: Luminance) -> bool { l.lux > 1000 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v64_game_state2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum GameState2 { Menu2, Playing, Paused, GameOver }\nfn is_active(g: GameState2) -> bool {\nmatch g {\nGameState2::Playing => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v63_decagon2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Decagon { side: number }\nfn perimeter(d: Decagon) -> number { d.side * 10 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v63_token2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Token3 { Ident2(string), Number3(number), Operator, EOF2 }\nfn has_value(t: Token3) -> bool {\nmatch t {\nToken3::Ident2(_) => true\nToken3::Number3(_) => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_fib_variant() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = 2;\nlet b = 3;\nfor i in 0..x {\nlet c = a + b;\na = b;\nb = c\n};\na\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v66_inductance() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Inductance { henries: number }\nfn to_mh(l: Inductance) -> number { l.henries * 1000 }\nfn is_small(l: Inductance) -> bool { l.henries < 1 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v66_render_api() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum RenderAPI { OpenGL, Vulkan, Metal, DirectX }\nfn is_cross_platform(r: RenderAPI) -> bool {\nmatch r {\nRenderAPI::OpenGL => true\nRenderAPI::Vulkan => true\nRenderAPI::Metal => false\nRenderAPI::DirectX => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v66_parallelogram() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Parallelogram2 { base: number, height: number }\nfn area(p: Parallelogram2) -> number { p.base * p.height }\nfn is_rectangle(p: Parallelogram2) -> bool { p.base > 0 && p.height > 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v66_align() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Align2 { Left2, Center2, Right2, Justify }\nfn is_left_aligned(a: Align2) -> bool {\nmatch a {\nAlign2::Left2 => true\nAlign2::Center2 => false\nAlign2::Right2 => false\nAlign2::Justify => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v66_odd_squares() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + (2 * i + 1) * (2 * i + 1)\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v66_fib_58() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = 5;\nlet b = 8;\nfor i in 0..x {\nlet c = a + b;\na = b;\nb = c\n};\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v66_range_filter() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 25 && i < 50 {\nsum = sum + i\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_cap2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Capacitance { farads: number }\nfn to_uf(c: Capacitance) -> number { c.farads * 1000000 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_vm2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum VMState { Stopped, Starting, Running3, Stopping }\nfn is_running(v: VMState) -> bool {\nmatch v {\nVMState::Running3 => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_gesture2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Gesture { Tap, Swipe, Pinch, Rotate }\nfn is_discrete(g: Gesture) -> bool {\nmatch g {\nGesture::Tap => true\nGesture::Swipe => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v67_memory() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Memory2 { bytes: number }\nfn to_kb(m: Memory2) -> number { m.bytes / 1024 }\nfn to_mb(m: Memory2) -> number { m.bytes / 1048576 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v67_audio() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum AudioFormat { MP3, WAV, FLAC, OGG }\nfn is_lossless(a: AudioFormat) -> bool {\nmatch a {\nAudioFormat::MP3 => false\nAudioFormat::WAV => true\nAudioFormat::FLAC => true\nAudioFormat::OGG => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v67_isosceles() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Isosceles2 { base: number, leg: number }\nfn is_valid(t: Isosceles2) -> bool { t.leg * 2 > t.base }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v67_brush() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Brush2 { Pen, Pencil, Marker, Eraser }\nfn draws(b: Brush2) -> bool {\nmatch b {\nBrush2::Pen => true\nBrush2::Pencil => true\nBrush2::Marker => true\nBrush2::Eraser => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v67_cube_sum() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + i * i * i\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v67_triangle_plus() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet result = 1;\nfor i in 1..x {\nresult = result + i\n};\nresult\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v66_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x + 4;\nlet b = a * a - 16;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v65_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x * 2 + 3;\nlet b = a * a - 9;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v67_offset() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 30 {\nsum = sum + (i - 30)\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v67_option_sq() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet squared = x * x;\nif squared > 100 { Some(squared) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_energy() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Energy { joules: number }\nfn to_kj(e: Energy) -> number { e.joules / 1000 }\nfn to_cal(e: Energy) -> number { e.joules / 4 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_sort() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Sort2 { Bubble, Quick, Merge, Heap }\nfn is_nlogn(s: Sort2) -> bool {\nmatch s {\nSort2::Bubble => false\nSort2::Quick => true\nSort2::Merge => true\nSort2::Heap => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_ellipse() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Ellipse2 { a: number, b: number }\nfn approx_area(e: Ellipse2) -> number { e.a * e.b * 3 }\nfn is_circle(e: Ellipse2) -> bool { e.a == e.b }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_wire() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Wire2 { Copper, Aluminum, Fiber, Wireless }\nfn needs_cable(w: Wire2) -> bool {\nmatch w {\nWire2::Copper => true\nWire2::Aluminum => true\nWire2::Fiber => true\nWire2::Wireless => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_odd_sum() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + (2 * i + 1)\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_while_cube() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet result = 0;\nlet i = 0;\nwhile i < x {\nresult = result + i * i * i;\ni = i + 1\n};\nresult\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_range() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 5 && i < 15 {\nsum = sum + (i - 5)\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_ninth() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet ninth = x / 9;\nif ninth > 0 { Some(ninth) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_result() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x > 10000 { Err(\"overflow\") } else { Ok(x * 2) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v67_audio2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum AudioFormat { MP3, WAV, FLAC, OGG }\nfn is_lossless(a: AudioFormat) -> bool {\nmatch a {\nAudioFormat::WAV => true\nAudioFormat::FLAC => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_power() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Power2 { watts: number }\nfn to_kw(p: Power2) -> number { p.watts / 1000 }\nfn to_hp(p: Power2) -> number { p.watts / 746 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_protocol() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Protocol2 { TCP, UDP, HTTP, WebSocket }\nfn is_reliable(p: Protocol2) -> bool {\nmatch p {\nProtocol2::TCP => true\nProtocol2::UDP => false\nProtocol2::HTTP => true\nProtocol2::WebSocket => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_trapezoid() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Trapezoid3 { a: number, b: number, h: number, has_right_angle: bool }\nfn area(t: Trapezoid3) -> number { (t.a + t.b) * t.h / 2 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_fuel() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Fuel2 { Gasoline, Diesel, Electric2, Hydrogen }\nfn is_green(f: Fuel2) -> bool {\nmatch f {\nFuel2::Gasoline => false\nFuel2::Diesel => false\nFuel2::Electric2 => true\nFuel2::Hydrogen => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_linear() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + (3 * i + 2)\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_tribonacci() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = 1;\nlet b = 1;\nlet c = 2;\nfor i in 0..x {\nlet d = a + b + c;\na = b;\nb = c;\nc = d\n};\nc\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_range_40_60() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 40 && i < 60 {\nsum = sum + (i - 40)\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_option_half() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet halved = x / 2;\nif halved > 10 { Some(halved) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_result_map() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x > 500 { Ok(x * 3) } else { Ok(x + 1) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v68_expand2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x * 3 + 2;\nlet b = a * a - 4;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v70_temperature() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Temperature2 { kelvin: number }\nfn to_celsius(t: Temperature2) -> number { t.kelvin - 273 }\nfn to_fahrenheit(t: Temperature2) -> number { (t.kelvin - 273) * 9 / 5 + 32 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v70_platform() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Platform2 { Web, Mobile, Desktop, Embedded }\nfn has_gui(p: Platform2) -> bool {\nmatch p {\nPlatform2::Web => true\nPlatform2::Mobile => true\nPlatform2::Desktop => true\nPlatform2::Embedded => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v70_annulus() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Annulus { r_outer: number, r_inner: number }\nfn approx_area(a: Annulus) -> number { a.r_outer * a.r_outer - a.r_inner * a.r_inner }\nfn is_valid_ring(a: Annulus) -> bool { a.r_outer > a.r_inner }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v70_cipher() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Cipher2 { Caesar, AES, RSA, XOR }\nfn is_symmetric(c: Cipher2) -> bool {\nmatch c {\nCipher2::Caesar => true\nCipher2::AES => true\nCipher2::RSA => false\nCipher2::XOR => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v70_cross() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + i * (x - i)\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v70_odd_while() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet result = 0;\nlet i = 0;\nwhile i < x {\nresult = result + i * 2 + 1;\ni = i + 1\n};\nresult\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v70_square_offset() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 50 {\nsum = sum + (i - 50) * (i - 50)\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v70_option_tri() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet tri = x * (x + 1) / 2;\nif tri > 100 { Some(tri) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v70_result_large() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x > 200 { Err(\"too large\") } else { Ok(x * x + x) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v69_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x * 4 - 1;\nlet b = a * a;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_pressure() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Pressure2 { pascals: number }\nfn to_kpa(p: Pressure2) -> number { p.pascals / 1000 }\nfn to_atm(p: Pressure2) -> number { p.pascals / 101325 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_arch() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Arch2 { X86, ARM, RISCV, MIPS }\nfn is_64bit(a: Arch2) -> bool {\nmatch a {\nArch2::X86 => true\nArch2::ARM => true\nArch2::RISCV => true\nArch2::MIPS => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_pyramid() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Pyramid2 { base_area: number, height: number }\nfn volume(p: Pyramid2) -> number { p.base_area * p.height / 3 }\nfn is_tall(p: Pyramid2) -> bool { p.height > p.base_area }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_sensor() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Sensor2 { Temperature3, Pressure3, Humidity, Light2 }\nfn is_environmental(s: Sensor2) -> bool {\nmatch s {\nSensor2::Temperature3 => true\nSensor2::Pressure3 => true\nSensor2::Humidity => true\nSensor2::Light2 => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_consecutive() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + (i + 1) * (i + 2)\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_power2() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet result = 1;\nfor i in 1..x {\nresult = result * 2\n};\nresult\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_range_60_80() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 60 && i < 80 {\nsum = sum + (i - 60) * 2\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_option_sixth() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet sixth = x / 6;\nif sixth > 0 { Some(sixth) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_result_seg() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x > 300 { Ok(x / 3) } else { Ok(x + 10) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v71_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x * 5 + 1;\nlet b = a * a - 1;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_velocity() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Velocity { mps: number }\nfn to_kph(v: Velocity) -> number { v.mps * 3600 / 1000 }\nfn to_mph(v: Velocity) -> number { v.mps * 3600 / 1609 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_encryption() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Encryption2 { None3, TLS10, TLS12, TLS13 }\nfn is_secure(e: Encryption2) -> bool {\nmatch e {\nEncryption2::None3 => false\nEncryption2::TLS10 => false\nEncryption2::TLS12 => true\nEncryption2::TLS13 => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_sphere() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Sphere2 { radius: number }\nfn approx_volume(s: Sphere2) -> number { s.radius * s.radius * s.radius * 4 }\nfn is_unit(s: Sphere2) -> bool { s.radius == 1 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_scale() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Scale3 { Major, Minor3, Pentatonic, Blues }\nfn has_seven_notes(s: Scale3) -> bool {\nmatch s {\nScale3::Major => true\nScale3::Minor3 => true\nScale3::Pentatonic => false\nScale3::Blues => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_odd_cube() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + (2 * i + 1) * (2 * i + 1) * (2 * i + 1)\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_cond_sq() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet result = 0;\nlet i = 0;\nwhile i < x {\nresult = result + if i > 5 { i * i } else { i };\ni = i + 1\n};\nresult\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_range_70_90() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 70 && i < 90 {\nsum = sum + i\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_option_fourth() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet fourth = x / 4;\nif fourth > 5 { Some(fourth) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_result_seg() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x > 400 { Ok(x * 4) } else { Ok(x + 20) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v72_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x + 6;\nlet b = a * a - 36;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_angle() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Angle2 { degrees: number }\nfn to_radians(a: Angle2) -> number { a.degrees * 314 / 18000 }\nfn is_acute(a: Angle2) -> bool { a.degrees > 0 && a.degrees < 90 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_compression() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Compression2 { None4, Gzip, Brotli, Zstd }\nfn is_modern(c: Compression2) -> bool {\nmatch c {\nCompression2::None4 => false\nCompression2::Gzip => false\nCompression2::Brotli => true\nCompression2::Zstd => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_cone() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Cone { radius: number, height: number }\nfn approx_volume(c: Cone) -> number { c.radius * c.radius * c.height }\nfn is_pointy(c: Cone) -> bool { c.height > c.radius * 3 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_day() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Day2 { Monday, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday }\nfn is_weekend(d: Day2) -> bool {\nmatch d {\nDay2::Saturday => true\nDay2::Sunday => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_quad_sum() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + (i * i + i)\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_fib_35() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = 3;\nlet b = 5;\nfor i in 0..x {\nlet c = a + b;\na = b;\nb = c\n};\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_offset() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 80 {\nsum = sum + (i - 80) * 3\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_option_eleventh() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet eleventh = x / 11;\nif eleventh > 0 { Some(eleventh) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_result_overflow() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x > 600 { Err(\"overflow\") } else { Ok(x * 5) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v73_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x * 2 + 7;\nlet b = a * a - 49;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_torque() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Torque { newton_meters: number }\nfn to_lbft(t: Torque) -> number { t.newton_meters * 737 / 1000 }\nfn is_strong(t: Torque) -> bool { t.newton_meters > 500 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_season() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Season2 { Spring, Summer, Autumn, Winter }\nfn is_warm(s: Season2) -> bool {\nmatch s {\nSeason2::Spring => true\nSeason2::Summer => true\nSeason2::Autumn => false\nSeason2::Winter => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_cylinder() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Cylinder { radius: number, height: number }\nfn approx_vol(c: Cylinder) -> number { c.radius * c.radius * c.height * 3 }\nfn is_flat(c: Cylinder) -> bool { c.height < c.radius }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_month() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Month2 { Jan, Feb, Mar, Apr, May, Jun, Jul, Aug, Sep, Oct, Nov, Dec }\nfn has_31_days(m: Month2) -> bool {\nmatch m {\nMonth2::Jan => true\nMonth2::Mar => true\nMonth2::May => true\nMonth2::Jul => true\nMonth2::Aug => true\nMonth2::Oct => true\nMonth2::Dec => true\n_ => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_triple_consecutive() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + (i + 1) * (i + 2) * (i + 3)\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_cond_3x() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet result = 0;\nlet i = 0;\nwhile i < x {\nresult = result + if i % 3 == 0 { i * 2 } else { i };\ni = i + 1\n};\nresult\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_offset_90() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 90 {\nsum = sum + (i - 90)\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_option_twelfth() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet twelfth = x / 12;\nif twelfth > 0 { Some(twelfth) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_result_overflow() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x > 700 { Err(\"overflow\") } else { Ok(x * 6) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v74_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x * 3 + 5;\nlet b = a * a - 25;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_impedance() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Impedance { ohms: number }\nfn to_kohm(i: Impedance) -> number { i.ohms / 1000 }\nfn is_capacitive(i: Impedance) -> bool { i.ohms < 0 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_flavor() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Flavor { Sweet, Sour, Salty, Bitter, Umami }\nfn is_savory(f: Flavor) -> bool {\nmatch f {\nFlavor::Sweet => false\nFlavor::Sour => false\nFlavor::Salty => true\nFlavor::Bitter => false\nFlavor::Umami => true\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_frustum() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Frustum { r1: number, r2: number, h: number }\nfn approx_vol(f: Frustum) -> number { (f.r1 * f.r1 + f.r2 * f.r2) * f.h }\nfn is_cone_like(f: Frustum) -> bool { f.r1 > f.r2 * 3 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_planet() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Planet { Mercury, Venus, Earth, Mars, Jupiter, Saturn }\nfn is_rocky(p: Planet) -> bool {\nmatch p {\nPlanet::Mercury => true\nPlanet::Venus => true\nPlanet::Earth => true\nPlanet::Mars => true\nPlanet::Jupiter => false\nPlanet::Saturn => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_cube_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + i * i * i + 3 * i * i + 3 * i + 1\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_fib_7_11() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = 7;\nlet b = 11;\nfor i in 0..x {\nlet c = a + b;\na = b;\nb = c\n};\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_offset_100() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 100 {\nsum = sum + (i - 100) * (i - 100)\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_option_13() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet thirteenth = x / 13;\nif thirteenth > 0 { Some(thirteenth) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_result_7x() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x > 800 { Err(\"overflow\") } else { Ok(x * 7) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v75_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x * 4 + 3;\nlet b = a * a - 9;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v76_flux() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Flux2 { webers: number }\nfn to_mwb(f: Flux2) -> number { f.webers * 1000 }\nfn is_strong_flux(f: Flux2) -> bool { f.webers > 1 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v76_continent() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Continent { Asia, Europe, Africa, America, Oceania, Antarctic }\nfn is_inhabited(c: Continent) -> bool {\nmatch c {\nContinent::Asia => true\nContinent::Europe => true\nContinent::Africa => true\nContinent::America => true\nContinent::Oceania => true\nContinent::Antarctic => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v76_torus() {
-    let mut bridge = CompilerBridge::new();
-    let source = "struct Torus { major_r: number, minor_r: number }\nfn approx_area(t: Torus) -> number { t.major_r * t.minor_r * 40 }\nfn is_thick(t: Torus) -> bool { t.minor_r > t.major_r / 3 }";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v76_element() {
-    let mut bridge = CompilerBridge::new();
-    let source = "enum Element2 { Metal, NonMetal, Metalloid, Noble3 }\nfn conducts_electricity(e: Element2) -> bool {\nmatch e {\nElement2::Metal => true\nElement2::NonMetal => false\nElement2::Metalloid => true\nElement2::Noble3 => false\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v76_cross() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nsum = sum + (i * 2 + 1) * (i + 1)\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v76_cond_while() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet result = 0;\nlet i = 0;\nwhile i < x {\nresult = result + if i > 10 { i * i } else { i * 2 };\ni = i + 1\n};\nresult\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v76_range_sq() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet sum = 0;\nfor i in 0..x {\nif i > 10 && i < 20 {\nsum = sum + (i - 10) * (i - 10)\n}\n};\nsum\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v76_option_14() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Option<number> {\nif x > 0 {\nlet fourteenth = x / 14;\nif fourteenth > 0 { Some(fourteenth) } else { None }\n} else {\nNone\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
-
-#[test]
-fn test_analyze_valid_v76_result_8x() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> Result<number, string> {\nif x > 0 {\nif x > 900 { Err(\"overflow\") } else { Ok(x * 8) }\n} else {\nErr(\"non-positive\")\n}\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
-}
 
-#[test]
-fn test_analyze_valid_v76_expand() {
-    let mut bridge = CompilerBridge::new();
-    let source = "fn f(x: number) -> number {\nlet a = x * 5 + 4;\nlet b = a * a - 16;\nb\n}";
-    let diagnostics = bridge.analyze(source);
-    let errors: Vec<_> = diagnostics.iter().filter(|d| d.severity == KarteDiagnosticSeverity::Error).collect();
-    assert!(errors.is_empty(), "Should have no errors: {:?}", errors);
+// ============================================================================
+// LSP Backend / LanguageServer Trait Integration Tests
+// ============================================================================
+
+async fn open_doc(backend: &karte_lsp::Backend, uri: &tower_lsp::lsp_types::Url, text: &str) {
+    use tower_lsp::lsp_types::{DidOpenTextDocumentParams, TextDocumentItem};
+    use tower_lsp::LanguageServer;
+
+    backend
+        .did_open(DidOpenTextDocumentParams {
+            text_document: TextDocumentItem {
+                uri: uri.clone(),
+                language_id: "karte".to_string(),
+                version: 1,
+                text: text.to_string(),
+            },
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn test_lsp_multi_document_isolation() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri_a = Url::parse("file:///workspace/alpha.karte").unwrap();
+    let uri_b = Url::parse("file:///workspace/beta.karte").unwrap();
+
+    let src_a = "fn alpha_fn(x: number) -> number {\n    x + 1\n}\nfn call_alpha() -> number {\n    alpha_fn(42)\n}";
+    let src_b = "fn beta_fn(s: string) -> string {\n    s\n}";
+
+    open_doc(backend, &uri_a, src_a).await;
+    open_doc(backend, &uri_b, src_b).await;
+
+    // Hover on file A after opening file B must still return file A's symbol
+    let hover_a = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri_a.clone() },
+                position: Position::new(0, 5),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .expect("hover on file A should succeed")
+    .expect("hover on alpha_fn should return Some");
+
+    let hover_a_text = match hover_a.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s,
+        other => panic!("unexpected hover contents: {:?}", other),
+    };
+    assert!(
+        hover_a_text.contains("alpha_fn"),
+        "expected hover for alpha_fn, got: {}",
+        hover_a_text
+    );
+    assert!(
+        !hover_a_text.contains("beta_fn"),
+        "hover for file A must not leak file B: {}",
+        hover_a_text
+    );
+
+    // Go-to-definition on file A's call site must resolve to file A's alpha_fn
+    let def_a = LanguageServer::goto_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri_a.clone() },
+                position: Position::new(4, 6),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .expect("goto_definition should succeed")
+    .expect("goto_definition on alpha_fn call should return Some");
+
+    match def_a {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, uri_a);
+            assert_eq!(loc.range.start.line, 0);
+        }
+        other => panic!("expected scalar location, got: {:?}", other),
+    }
+
+    // References on file A must only reference file A
+    let refs_a = LanguageServer::references(
+        backend,
+        ReferenceParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri_a.clone() },
+                position: Position::new(4, 6),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            context: ReferenceContext {
+                include_declaration: true,
+            },
+        },
+    )
+    .await
+    .expect("references should succeed")
+    .expect("references for alpha_fn should return Some");
+    assert!(refs_a.len() >= 2, "expected def + call site, got {:?}", refs_a);
+    assert!(refs_a.iter().all(|loc| loc.uri == uri_a));
+
+    // Document symbols must be isolated per URI
+    let syms_a = LanguageServer::document_symbol(
+        backend,
+        DocumentSymbolParams {
+            text_document: TextDocumentIdentifier { uri: uri_a.clone() },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let names_a: Vec<String> = match syms_a {
+        DocumentSymbolResponse::Nested(items) => items.into_iter().map(|i| i.name).collect(),
+        _ => panic!("expected nested document symbols"),
+    };
+    assert!(names_a.contains(&"alpha_fn".to_string()));
+    assert!(!names_a.contains(&"beta_fn".to_string()));
+
+    // Completion on file A must include alpha_fn and not beta_fn
+    let comp_a = LanguageServer::completion(
+        backend,
+        CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri_a.clone() },
+                position: Position::new(4, 4),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            context: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let labels_a: Vec<String> = match comp_a {
+        CompletionResponse::Array(items) => items.into_iter().map(|i| i.label).collect(),
+        _ => panic!("expected completion array"),
+    };
+    assert!(labels_a.contains(&"alpha_fn".to_string()));
+    assert!(!labels_a.contains(&"beta_fn".to_string()));
+
+    // Hover on file B still works independently
+    let hover_b = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri_b.clone() },
+                position: Position::new(0, 5),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let hover_b_text = match hover_b.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s,
+        other => panic!("unexpected hover contents: {:?}", other),
+    };
+    assert!(hover_b_text.contains("beta_fn"));
+
+    // Closing file B removes file B's cached analysis without affecting file A
+    LanguageServer::did_close(
+        backend,
+        DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri: uri_b.clone() },
+        },
+    )
+    .await;
+
+    let hover_b_after_close = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri_b.clone() },
+                position: Position::new(0, 5),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        hover_b_after_close.is_none(),
+        "closed document should have its analysis removed"
+    );
+
+    let hover_a_after_b_close = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri_a.clone() },
+                position: Position::new(0, 5),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        hover_a_after_b_close.is_some(),
+        "closing file B must not disturb file A"
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_code_lens_dispatches_via_language_server_trait() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/lens.karte").unwrap();
+    open_doc(
+        backend,
+        &uri,
+        "fn compute(a: number, b: number) -> number {\n    a + b\n}",
+    )
+    .await;
+
+    let lenses = LanguageServer::code_lens(
+        backend,
+        CodeLensParams {
+            text_document: TextDocumentIdentifier { uri },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .expect("code_lens must dispatch via LanguageServer trait")
+    .expect("code_lens should return lenses for function");
+
+    assert!(!lenses.is_empty());
+    let cmd = lenses[0].command.as_ref().unwrap();
+    assert_eq!(
+        cmd.title, "0 references",
+        "fully annotated function should show reference count only, got: {}",
+        cmd.title
+    );
+    assert_eq!(cmd.command, "karte.showReferences");
+
+    let resolved = LanguageServer::code_lens_resolve(backend, lenses[0].clone())
+        .await
+        .expect("code_lens_resolve must dispatch via LanguageServer trait");
+    assert_eq!(resolved.range, lenses[0].range);
+}
+
+#[tokio::test]
+async fn test_lsp_document_link_dispatches_via_language_server_trait() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/src/main.karte").unwrap();
+    open_doc(
+        backend,
+        &uri,
+        "import \"utils.math\"\nfn main() -> number { 0 }",
+    )
+    .await;
+
+    let links = LanguageServer::document_link(
+        backend,
+        DocumentLinkParams {
+            text_document: TextDocumentIdentifier { uri },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .expect("document_link must dispatch via LanguageServer trait")
+    .expect("document_link should return link for import");
+
+    assert_eq!(links.len(), 1);
+    assert_eq!(
+        links[0].target,
+        Some(Url::parse("file:///workspace/src/utils/math.karte").unwrap())
+    );
+    assert_eq!(links[0].range.start, Position::new(0, 8));
+    assert_eq!(links[0].range.end, Position::new(0, 18));
+
+    let resolved = LanguageServer::document_link_resolve(backend, links[0].clone())
+        .await
+        .expect("document_link_resolve must dispatch via LanguageServer trait");
+    assert_eq!(resolved.target, links[0].target);
+}
+
+#[tokio::test]
+async fn test_lsp_range_formatting_dispatches_via_language_server_trait() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/fmt.karte").unwrap();
+    open_doc(
+        backend,
+        &uri,
+        "fn main() -> number {\nlet x = 1;\nx\n}",
+    )
+    .await;
+
+    let edits = LanguageServer::range_formatting(
+        backend,
+        DocumentRangeFormattingParams {
+            text_document: TextDocumentIdentifier { uri },
+            range: Range::new(Position::new(1, 0), Position::new(2, 1)),
+            options: FormattingOptions::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .expect("range_formatting must dispatch via LanguageServer trait")
+    .expect("range_formatting should return formatting edits");
+
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[0].new_text, "    let x = 1;");
+    assert_eq!(edits[1].new_text, "    x");
+}
+
+#[tokio::test]
+async fn test_lsp_workspace_symbol_returns_real_uris_and_ranges() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri_a = Url::parse("file:///workspace/mod_a.karte").unwrap();
+    let uri_b = Url::parse("file:///workspace/mod_b.karte").unwrap();
+    let stub_uri = Url::parse("file:///").unwrap();
+
+    open_doc(
+        backend,
+        &uri_a,
+        "\nfn func_a(x: number) -> number {\n    x + 1\n}",
+    )
+    .await;
+    open_doc(
+        backend,
+        &uri_b,
+        "// comment\nfn func_b() -> number {\n    99\n}",
+    )
+    .await;
+
+    let all_syms = LanguageServer::symbol(
+        backend,
+        WorkspaceSymbolParams {
+            query: String::new(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .expect("workspace symbol should succeed")
+    .expect("workspace symbol should return symbols across open docs");
+
+    let sym_a = all_syms
+        .iter()
+        .find(|s| s.name == "func_a")
+        .expect("should find func_a");
+    let sym_b = all_syms
+        .iter()
+        .find(|s| s.name == "func_b")
+        .expect("should find func_b");
+
+    assert_eq!(sym_a.location.uri, uri_a);
+    assert_ne!(sym_a.location.uri, stub_uri);
+    assert_ne!(sym_a.location.range, Range::default());
+    assert_eq!(sym_a.location.range.start.line, 1);
+
+    assert_eq!(sym_b.location.uri, uri_b);
+    assert_ne!(sym_b.location.uri, stub_uri);
+    assert_ne!(sym_b.location.range, Range::default());
+    assert_eq!(sym_b.location.range.start.line, 1);
+
+    // Filtered query returns only matching document's symbol
+    let filtered = LanguageServer::symbol(
+        backend,
+        WorkspaceSymbolParams {
+            query: "func_b".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].name, "func_b");
+    assert_eq!(filtered[0].location.uri, uri_b);
+
+    // Closing mod_b removes its symbols from workspace symbol results
+    LanguageServer::did_close(
+        backend,
+        DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri: uri_b },
+        },
+    )
+    .await;
+
+    let after_close = LanguageServer::symbol(
+        backend,
+        WorkspaceSymbolParams {
+            query: "func_b".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        after_close.is_none(),
+        "closed document symbols should not appear in workspace/symbol"
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_initialize_capabilities_match_implemented_handlers() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let init = LanguageServer::initialize(backend, InitializeParams::default())
+        .await
+        .expect("initialize should succeed");
+
+    assert!(init.capabilities.code_lens_provider.is_some());
+    assert!(init.capabilities.document_link_provider.is_some());
+    assert!(init.capabilities.document_range_formatting_provider.is_some());
+    assert!(
+        init.capabilities.selection_range_provider.is_none(),
+        "selection_range is not implemented and must not be advertised"
+    );
+}
+
+// ============================================================================
+// Wave 3 LSP Integration Tests: Multi-File Projects, Effects, Generics, Floats
+// ============================================================================
+
+#[tokio::test]
+async fn test_lsp_effect_def_symbols_goto_hover_codelens_and_diagnostics() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/effects_demo.karte").unwrap();
+    let src = "\
+effect Ask {
+    fn get_config() -> string
+}
+fn read_cfg() -> string with Ask {
+    perform Ask.get_config()
+}
+fn inferred_cfg() -> string {
+    perform Ask.get_config()
+}
+fn main() -> number {
+    let s: string = handle read_cfg() {
+        Ask.get_config() => resume(\"prod\")
+    };
+    len(s)
+}";
+    open_doc(backend, &uri, src).await;
+
+    let analysis = backend
+        .get_document_analysis(&uri)
+        .await
+        .expect("document analysis should exist");
+    let errors: Vec<_> = analysis
+        .result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == KarteDiagnosticSeverity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "valid effect program should have no errors, got: {:?}",
+        errors
+    );
+
+    // 1. DocumentSymbol: Effect -> INTERFACE with METHOD child `get_config`
+    let doc_syms = LanguageServer::document_symbol(
+        backend,
+        DocumentSymbolParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let items = match doc_syms {
+        DocumentSymbolResponse::Nested(items) => items,
+        _ => panic!("expected nested DocumentSymbol response"),
+    };
+    let ask_sym = items
+        .iter()
+        .find(|s| s.name == "Ask")
+        .expect("Ask effect symbol should exist");
+    assert_eq!(ask_sym.kind, SymbolKind::INTERFACE);
+    let ask_children = ask_sym
+        .children
+        .as_ref()
+        .expect("Ask effect should expose operations as children");
+    assert_eq!(ask_children.len(), 1);
+    assert_eq!(ask_children[0].name, "get_config");
+    assert_eq!(ask_children[0].kind, SymbolKind::METHOD);
+
+    // 2. Hover on `read_cfg` (explicit `with Ask`) and `inferred_cfg` (inferred `with Ask`)
+    let hover_explicit = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(3, 5), // `read_cfg`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("hover on read_cfg should return Some");
+    let hover_explicit_text = match hover_explicit.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s,
+        other => panic!("unexpected hover: {:?}", other),
+    };
+    assert!(
+        hover_explicit_text.contains("with Ask"),
+        "expected explicit effect row `with Ask`, got: {}",
+        hover_explicit_text
+    );
+
+    let hover_inferred = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(6, 5), // `inferred_cfg`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("hover on inferred_cfg should return Some");
+    let hover_inferred_text = match hover_inferred.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s,
+        other => panic!("unexpected hover: {:?}", other),
+    };
+    assert!(
+        hover_inferred_text.contains("with Ask"),
+        "expected inferred effect row `with Ask`, got: {}",
+        hover_inferred_text
+    );
+
+    // 3. Smart CodeLens: reference counts + `inferred: with Ask` ONLY on `inferred_cfg` (omitted `with Ask`),
+    //    never echoing full signatures on fully annotated `read_cfg`!
+    let lenses = LanguageServer::code_lens(
+        backend,
+        CodeLensParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("code_lens should return lenses");
+    let lenses_at_line = |line: u32| -> Vec<&str> {
+        lenses
+            .iter()
+            .filter(|l| l.range.start.line == line)
+            .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
+            .collect()
+    };
+    let read_cfg_lenses = lenses_at_line(3);
+    assert!(
+        read_cfg_lenses.contains(&"1 reference"),
+        "expected `1 reference` on read_cfg (line 3), got: {:?}",
+        read_cfg_lenses
+    );
+    assert!(
+        !read_cfg_lenses.iter().any(|t| t.starts_with("fn ") || t.starts_with("inferred:")),
+        "fully annotated read_cfg must not echo signature or inferred lens, got: {:?}",
+        read_cfg_lenses
+    );
+    let inferred_cfg_lenses = lenses_at_line(6);
+    assert!(
+        inferred_cfg_lenses.contains(&"inferred: with Ask"),
+        "expected `inferred: with Ask` on inferred_cfg (line 6), got: {:?}",
+        inferred_cfg_lenses
+    );
+
+    // 4. Go-to-Definition from `perform Ask.get_config()` (line 4: `    perform Ask.get_config()`)
+    // `Ask` is at col 12..15, `get_config` is at col 16..26
+    let def_perform_eff = LanguageServer::goto_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(4, 13),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("goto_definition on Ask in perform should resolve");
+    match def_perform_eff {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, uri);
+            assert_eq!(loc.range.start.line, 0, "Ask should jump to `effect Ask`");
+        }
+        other => panic!("unexpected goto_definition response: {:?}", other),
+    }
+
+    let def_perform_op = LanguageServer::goto_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(4, 18),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("goto_definition on get_config in perform should resolve");
+    match def_perform_op {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, uri);
+            assert_eq!(
+                loc.range.start.line, 1,
+                "get_config should jump to `fn get_config() -> string`"
+            );
+        }
+        other => panic!("unexpected goto_definition response: {:?}", other),
+    }
+
+    // 5. Go-to-Definition from `handle ... { Ask.get_config() => ... }` (line 11: `        Ask.get_config() => ...`)
+    let def_handle_op = LanguageServer::goto_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(11, 14),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("goto_definition on get_config in handle arm should resolve");
+    match def_handle_op {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, uri);
+            assert_eq!(loc.range.start.line, 1);
+        }
+        other => panic!("unexpected goto_definition response: {:?}", other),
+    }
+
+    // 6. One-shot effect diagnostics: MultiShotResume + ResumeOutsideHandler + EffectInKernel
+    let uri_bad = Url::parse("file:///workspace/bad_effects.karte").unwrap();
+    let bad_src = "\
+effect Ask { fn get() -> number }
+fn multishot() -> number {
+    handle (perform Ask.get()) {
+        Ask.get() => {
+            let a = resume(1);
+            let b = resume(2);
+            a + b
+        }
+    }
+}
+fn outside_resume() -> number {
+    resume(1)
+}
+kernel fn bad_kernel() -> number {
+    perform Ask.get()
+}";
+    open_doc(backend, &uri_bad, bad_src).await;
+    let bad_analysis = backend
+        .get_document_analysis(&uri_bad)
+        .await
+        .expect("bad_effects analysis should exist");
+    let bad_errors: Vec<_> = bad_analysis
+        .result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == KarteDiagnosticSeverity::Error)
+        .collect();
+    assert!(
+        bad_errors
+            .iter()
+            .any(|d| d.message.contains("one-shot") || d.message.contains("resume")),
+        "expected MultiShotResume diagnostic, got: {:?}",
+        bad_errors
+    );
+    assert!(
+        bad_errors
+            .iter()
+            .any(|d| d.message.contains("handle") && d.message.contains("resume") && d.range.start.line == 11),
+        "expected ResumeOutsideHandler diagnostic on line 11, got: {:?}",
+        bad_errors
+    );
+    assert!(
+        bad_errors
+            .iter()
+            .any(|d| d.message.contains("kernel") && d.range.start.line == 13),
+        "expected EffectInKernel diagnostic on line 13, got: {:?}",
+        bad_errors
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_project_mode_and_cross_file_goto_definition() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("karte_lsp_proj_{}", unique));
+    let src_dir = root.join("src");
+    let sub_dir = src_dir.join("utils");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+
+    std::fs::write(
+        root.join("karte.mod.toml"),
+        "\
+[[modules]]
+id = \"utils\"
+path = \"src/utils.karte\"
+
+[[modules]]
+id = \"utils.sub\"
+path = \"src/utils/sub.karte\"
+
+[[modules]]
+id = \"main\"
+path = \"src/main.karte\"
+deps = [\"utils\", \"utils.sub\"]
+",
+    )
+    .unwrap();
+
+    let utils_path = src_dir.join("utils.karte");
+    let sub_path = sub_dir.join("sub.karte");
+    let main_path = src_dir.join("main.karte");
+
+    std::fs::write(
+        &utils_path,
+        "module utils\n\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &sub_path,
+        "module utils.sub\n\nfn multiply(a: i32, b: i32) -> i32 {\n    a * b\n}\n",
+    )
+    .unwrap();
+    let main_src = "\
+module main
+
+import utils::{add}
+import utils.sub;
+
+fn main() -> i32 {
+    let x = 10;
+    let y = 20;
+    let added = add(x, y);
+    let multiplied = utils.sub::multiply(x, y);
+    added
+}
+";
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let main_uri = Url::from_file_path(&main_path).unwrap();
+    let utils_uri = Url::from_file_path(std::fs::canonicalize(&utils_path).unwrap()).unwrap();
+    let sub_uri = Url::from_file_path(std::fs::canonicalize(&sub_path).unwrap()).unwrap();
+
+    open_doc(backend, &main_uri, main_src).await;
+
+    // 1. Project mode detected & zero spurious errors on cross-file imports
+    let analysis = backend
+        .get_document_analysis(&main_uri)
+        .await
+        .expect("project main analysis should exist");
+    assert_eq!(
+        analysis.result.parser_mode,
+        karte_parser::ParserMode::Project,
+        "file under karte.mod.toml must select ParserMode::Project"
+    );
+    let errors: Vec<_> = analysis
+        .result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == KarteDiagnosticSeverity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "project file with valid cross-file imports should have no errors, got: {:?}",
+        errors
+    );
+
+    // Standalone script outside karte.mod.toml uses Script mode
+    let script_uri = Url::parse("file:///nonexistent_standalone_dir/script.karte").unwrap();
+    open_doc(backend, &script_uri, "let x = 1;\nx + 2").await;
+    let script_analysis = backend.get_document_analysis(&script_uri).await.unwrap();
+    assert_eq!(
+        script_analysis.result.parser_mode,
+        karte_parser::ParserMode::Script
+    );
+
+    // 2. Cross-file Go-to-Definition on `add(x, y)` (line 8, col 17) -> src/utils.karte line 2
+    let def_add = LanguageServer::goto_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: main_uri.clone(),
+                },
+                position: Position::new(8, 17),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("goto_definition on imported `add` should jump across files");
+    match def_add {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, utils_uri);
+            assert_eq!(loc.range.start.line, 2);
+        }
+        other => panic!("unexpected goto_definition response: {:?}", other),
+    }
+
+    // 3. Cross-file Go-to-Definition on `utils.sub::multiply(x, y)` (line 9, col 33) -> src/utils/sub.karte line 2
+    let def_mul = LanguageServer::goto_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: main_uri.clone(),
+                },
+                position: Position::new(9, 33),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("goto_definition on `utils.sub::multiply` should jump across files");
+    match def_mul {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, sub_uri);
+            assert_eq!(loc.range.start.line, 2);
+        }
+        other => panic!("unexpected goto_definition response: {:?}", other),
+    }
+
+    // 4. Hover on imported `add` shows signature + origin module
+    let hover_add = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: main_uri.clone(),
+                },
+                position: Position::new(8, 17),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("hover on imported `add` should return Some");
+    let hover_add_text = match hover_add.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s,
+        other => panic!("unexpected hover: {:?}", other),
+    };
+    assert!(
+        hover_add_text.contains("fn add(a: i32, b: i32) -> i32") && hover_add_text.contains("utils"),
+        "expected cross-file hover for add, got: {}",
+        hover_add_text
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_lsp_std_prelude_resolution_in_real_project() {
+    use std::path::PathBuf;
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let test_std_main = manifest_dir
+        .parent()
+        .unwrap()
+        .join("test_std/src/main.karte");
+    if !test_std_main.exists() {
+        return;
+    }
+    let src = std::fs::read_to_string(&test_std_main).unwrap();
+    let uri = Url::from_file_path(std::fs::canonicalize(&test_std_main).unwrap()).unwrap();
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+    open_doc(backend, &uri, &src).await;
+
+    let analysis = backend.get_document_analysis(&uri).await.unwrap();
+    assert_eq!(
+        analysis.result.parser_mode,
+        karte_parser::ParserMode::Project
+    );
+    let errors: Vec<_> = analysis
+        .result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == KarteDiagnosticSeverity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "test_std/src/main.karte should resolve std.prelude without errors, got: {:?}",
+        errors
+    );
+
+    // Go-to-Definition on `gcd(48, 18)` (line 3: `    let a = gcd(48, 18);`) -> std/
+    let def_gcd = LanguageServer::goto_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(3, 13),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("goto_definition on prelude `gcd` should resolve into std/");
+    match def_gcd {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert!(
+                loc.uri.as_str().contains("/std/"),
+                "expected gcd definition inside std/, got: {}",
+                loc.uri
+            );
+        }
+        other => panic!("unexpected goto_definition response: {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn test_lsp_float_types_and_explicit_generic_hover_sig_help_codelens() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/floats_and_generics.karte").unwrap();
+    let src = "\
+fn id<T>(x: T) -> T {
+    x
+}
+fn scale32(v: f32) -> f32 {
+    v
+}
+fn compute_f64() -> f64 {
+    let pi = 3.14;
+    pi
+}
+fn main() -> number {
+    let r = id(42);
+    r
+}";
+    open_doc(backend, &uri, src).await;
+
+    let analysis = backend.get_document_analysis(&uri).await.unwrap();
+    let errors: Vec<_> = analysis
+        .result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == KarteDiagnosticSeverity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "floats & generics program should have no errors, got: {:?}",
+        errors
+    );
+
+    // 1. Float hover: `v` (f32) on line 4 col 4, and `pi` (f64) on line 8 col 4
+    let hover_f32 = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(4, 4),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("hover on f32 variable should return Some");
+    let hover_f32_text = match hover_f32.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s,
+        other => panic!("unexpected hover: {:?}", other),
+    };
+    assert!(
+        hover_f32_text.contains("f32"),
+        "expected f32 hover, got: {}",
+        hover_f32_text
+    );
+
+    let hover_f64 = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(8, 4),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("hover on f64 variable should return Some");
+    let hover_f64_text = match hover_f64.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s,
+        other => panic!("unexpected hover: {:?}", other),
+    };
+    assert!(
+        hover_f64_text.contains("f64"),
+        "expected f64 hover, got: {}",
+        hover_f64_text
+    );
+
+    // 2. Explicit generic hover on `id` definition (line 0 col 4) and call site `id(42)` (line 11 col 13)
+    for (label, pos) in [
+        ("definition", Position::new(0, 4)),
+        ("call site", Position::new(11, 13)),
+    ] {
+        let hover_id = LanguageServer::hover(
+            backend,
+            HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: pos,
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("hover on `id` {} should return Some", label));
+        let text = match hover_id.contents {
+            HoverContents::Scalar(MarkedString::String(s)) => s,
+            other => panic!("unexpected hover: {:?}", other),
+        };
+        assert!(
+            text.contains("fn id<T>(x: T) -> T"),
+            "expected explicit generic signature `fn id<T>(x: T) -> T` at {}, got: {}",
+            label,
+            text
+        );
+    }
+
+    // 3. Signature Help inside `id(42)` (line 11: `    let r = id(42);`, col 15 is inside parens)
+    let sig_help = LanguageServer::signature_help(
+        backend,
+        SignatureHelpParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(11, 15),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            context: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("signature_help inside `id(42)` should return Some");
+    assert_eq!(sig_help.signatures.len(), 1);
+    assert_eq!(sig_help.signatures[0].label, "fn id<T>(x: T) -> T");
+    let params = sig_help.signatures[0]
+        .parameters
+        .as_ref()
+        .expect("signature help should include parameters");
+    assert_eq!(params.len(), 1);
+    assert_eq!(
+        params[0].label,
+        ParameterLabel::Simple("x: T".to_string())
+    );
+
+    // 4. Smart CodeLens: fully annotated `id` and `scale32` show reference counts only (no signature echo)
+    let lenses = LanguageServer::code_lens(
+        backend,
+        CodeLensParams {
+            text_document: TextDocumentIdentifier { uri },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("code_lens should return lenses");
+    let id_lenses: Vec<&str> = lenses
+        .iter()
+        .filter(|l| l.range.start.line == 0)
+        .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
+        .collect();
+    assert_eq!(id_lenses, vec!["1 reference"]);
+    let scale32_lenses: Vec<&str> = lenses
+        .iter()
+        .filter(|l| l.range.start.line == 3)
+        .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
+        .collect();
+    assert_eq!(scale32_lenses, vec!["0 references"]);
+}
+
+// ============================================================================
+// Wave 5 LSP UX Tests: Rust-Analyzer-Grade Inlay Hints & Smart CodeLens
+// ============================================================================
+
+#[tokio::test]
+async fn test_lsp_inlay_hints_let_types_param_names_and_no_callee_spam() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/inlay_ux.karte").unwrap();
+    let src = "\
+effect Ask { fn get_bias() -> number }
+effect Fail { fn raise(code: number) -> never }
+fn safe_div(a: number, b: number) -> number with Fail {
+    if b == 0 { perform Fail.raise(404) } else { a / b }
+}
+fn combined_work(denom: number) -> number with Ask, Fail {
+    let doubled = denom * 2;
+    let explicit: number = 1;
+    let base = perform Ask.get_bias();
+    let q = safe_div(base, denom);
+    doubled + explicit + q
+}
+fn main() -> number {
+    let denom = 3;
+    let r1 = handle combined_work(denom) {
+        Ask.get_bias() => resume(10),
+        Fail.raise(c) => c
+    };
+    let r2 = handle safe_div(10, 0) {
+        Fail.raise(c) => c
+    };
+    let r3 = handle combined_work(5) {
+        Ask.get_bias() => resume(10),
+        Fail.raise(c) => c
+    };
+    print(to_string(r1 + r2 + r3));
+    0
+}";
+    open_doc(backend, &uri, src).await;
+
+    let hints = LanguageServer::inlay_hint(
+        backend,
+        InlayHintParams {
+            text_document: TextDocumentIdentifier { uri },
+            range: Range::new(Position::new(0, 0), Position::new(40, 0)),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .expect("inlay_hint should succeed")
+    .expect("inlay_hint should return hints");
+
+    fn label_str(h: &InlayHint) -> &str {
+        match &h.label {
+            InlayHintLabel::String(s) => s.as_str(),
+            _ => "",
+        }
+    }
+
+    // 1. ZERO `: fn(...)` callee signature spam!
+    assert!(
+        !hints.iter().any(|h| label_str(h).contains("fn(")),
+        "inlay hints must NEVER inject `: fn(...)` at call callees, got: {:?}",
+        hints
+    );
+
+    // 2. Unannotated `let` bindings get concise TYPE hints (`: number`)
+    let type_hints_at = |line: u32| -> Vec<(u32, &str)> {
+        hints
+            .iter()
+            .filter(|h| h.kind == Some(InlayHintKind::TYPE) && h.position.line == line)
+            .map(|h| (h.position.character, label_str(h)))
+            .collect()
+    };
+    assert_eq!(type_hints_at(6), vec![(15, ": number")]); // `    let doubled` -> col 15
+    assert!(
+        type_hints_at(7).is_empty(),
+        "explicitly annotated `let explicit: number = 1;` must NOT get a redundant TYPE hint, got: {:?}",
+        type_hints_at(7)
+    );
+    assert_eq!(type_hints_at(8), vec![(12, ": number")]); // `    let base` -> col 12
+    assert_eq!(type_hints_at(9), vec![(9, ": number")]); // `    let q` -> col 9
+
+    // 3. Call arguments get PARAMETER hints with rust-analyzer noise suppression
+    let param_hints_at = |line: u32| -> Vec<&str> {
+        hints
+            .iter()
+            .filter(|h| h.kind == Some(InlayHintKind::PARAMETER) && h.position.line == line)
+            .map(label_str)
+            .collect()
+    };
+    // Line 9: `safe_div(base, denom)` -> `a: `, `b: `
+    assert_eq!(param_hints_at(9), vec!["a: ", "b: "]);
+    // Line 14: `combined_work(denom)` -> arg name matches param `denom`, so SUPPRESSED!
+    assert!(
+        param_hints_at(14).is_empty(),
+        "matching identifier `combined_work(denom)` must suppress `denom: ` hint, got: {:?}",
+        param_hints_at(14)
+    );
+    // Line 18: `safe_div(10, 0)` -> `a: `, `b: `
+    assert_eq!(param_hints_at(18), vec!["a: ", "b: "]);
+    // Line 21: `combined_work(5)` -> `denom: `
+    assert_eq!(param_hints_at(21), vec!["denom: "]);
+    // Line 25: `print(to_string(...))` -> trivial builtins suppressed!
+    assert!(
+        param_hints_at(25).is_empty(),
+        "trivial builtins `print`/`to_string` must suppress parameter hints, got: {:?}",
+        param_hints_at(25)
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_smart_codelens_reference_counts_and_omitted_annotations() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/smart_codelens.karte").unwrap();
+    let src = "\
+effect Ask {
+    fn get_bias() -> number
+}
+struct Boxed { v: number }
+fn full_annot(a: number, b: number) -> number with Ask {
+    a + b + perform Ask.get_bias()
+}
+fn omitted_eff(y: number) -> number {
+    full_annot(y, 1)
+}
+fn omitted_both(y: number) {
+    let doubled = y * 2;
+    doubled + full_annot(y, 1)
+}
+fn main() -> number {
+    let b = Boxed { v: 1 };
+    let r = handle (omitted_eff(b.v) + omitted_both(2)) {
+        Ask.get_bias() => resume(10)
+    };
+    r
+}";
+    open_doc(backend, &uri, src).await;
+
+    let analysis = backend.get_document_analysis(&uri).await.unwrap();
+    let errors: Vec<_> = analysis
+        .result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == KarteDiagnosticSeverity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "omitted return+effect private fn should type-check cleanly, got: {:?}",
+        errors
+    );
+
+    let lenses = LanguageServer::code_lens(
+        backend,
+        CodeLensParams {
+            text_document: TextDocumentIdentifier { uri },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .expect("code_lens should succeed")
+    .expect("code_lens should return lenses");
+
+    let titles_at = |line: u32| -> Vec<&str> {
+        lenses
+            .iter()
+            .filter(|l| l.range.start.line == line)
+            .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
+            .collect()
+    };
+
+    // Line 0: `effect Ask` referenced in `with Ask`, `perform Ask.get_bias()`, and `Ask.get_bias() => ...` -> 3 references
+    assert_eq!(titles_at(0), vec!["3 references"]);
+    // Line 3: `struct Boxed` referenced once in `Boxed { v: 1 }` -> 1 reference
+    assert_eq!(titles_at(3), vec!["1 reference"]);
+    // Line 4: fully annotated `full_annot` called twice -> ONLY `2 references` (no signature echo, no inferred:)
+    assert_eq!(titles_at(4), vec!["2 references"]);
+    // Line 7: `omitted_eff` omitted `with Ask` -> `1 reference` AND `inferred: with Ask`
+    assert_eq!(titles_at(7), vec!["1 reference", "inferred: with Ask"]);
+    // Line 10: `omitted_both` omitted BOTH return type and `with Ask` -> `1 reference` AND `inferred: -> number with Ask`
+    assert_eq!(
+        titles_at(10),
+        vec!["1 reference", "inferred: -> number with Ask"]
+    );
+    // Line 14: `main` -> `0 references`
+    assert_eq!(titles_at(14), vec!["0 references"]);
+}
+
+// ============================================================================
+// Wave 9 LSP Industrial-Grade Refactor Integration Tests
+// ============================================================================
+
+/// Helper: apply LSP UTF-16 `TextEdit`s accurately to a source string
+fn apply_lsp_text_edits(source: &str, edits: &[tower_lsp::lsp_types::TextEdit]) -> String {
+    let idx = karte_lsp::SourceIndex::new(source);
+    let mut byte_edits: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let start = idx.position_to_offset(source, e.range.start);
+            let end = idx.position_to_offset(source, e.range.end);
+            (start, end, e.new_text.as_str())
+        })
+        .collect();
+    // Apply from back to front so earlier offsets remain valid
+    byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = source.to_string();
+    for (start, end, replacement) in byte_edits {
+        out.replace_range(start..end, replacement);
+    }
+    out
+}
+
+#[tokio::test]
+async fn test_lsp_wave9_utf16_positions_with_chinese_and_emoji() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/utf16_test.karte").unwrap();
+    // Line 0: Chinese comment (each Han char = 3 UTF-8 bytes, 1 UTF-16 unit)
+    // Line 1: fn greet() -> number {
+    // Line 2:     let msg = "😀hi"; let target = 42;
+    //         "    let msg = \"" = 15 UTF-16 units
+    //         "😀" = 2 UTF-16 units (surrogate pair!) -> col 17
+    //         "hi\"; let " = 9 UTF-16 units -> `target` starts at UTF-16 col 26!
+    // Line 3:     target + 1
+    // Line 4: }
+    let src = "\
+// 中文注释：测试 UTF-16 编码
+fn greet() -> number {
+    let msg = \"😀hi\"; let target = 42;
+    target + 1
+}";
+    open_doc(backend, &uri, src).await;
+
+    // 1. Hover on `target` at UTF-16 col 26 (NOT UTF-8 byte offset 28!)
+    let hover = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(2, 27),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("hover on `target` after emoji string should succeed");
+    let hover_str = match hover.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s,
+        other => panic!("unexpected hover: {:?}", other),
+    };
+    assert!(
+        hover_str.contains("target") && hover_str.contains("number"),
+        "expected hover for target: number, got: {}",
+        hover_str
+    );
+
+    // 2. prepare_rename & rename on `target` using UTF-16 position
+    let prep = LanguageServer::prepare_rename(
+        backend,
+        TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: Position::new(2, 27),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("prepare_rename on `target` should succeed");
+    match prep {
+        PrepareRenameResponse::RangeWithPlaceholder { range, placeholder } => {
+            assert_eq!(placeholder, "target");
+            assert_eq!(range.start, Position::new(2, 26));
+            assert_eq!(range.end, Position::new(2, 32));
+        }
+        other => panic!("expected RangeWithPlaceholder, got {:?}", other),
+    }
+
+    let edit = LanguageServer::rename(
+        backend,
+        RenameParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(2, 27),
+            },
+            new_name: "answer".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("rename should return WorkspaceEdit");
+    let edits = edit.changes.unwrap().remove(&uri).unwrap();
+    let renamed = apply_lsp_text_edits(src, &edits);
+    assert!(
+        renamed.contains("let msg = \"😀hi\"; let answer = 42;"),
+        "emoji & Chinese text must stay completely intact after UTF-16 rename, got:\n{}",
+        renamed
+    );
+    assert!(
+        renamed.contains("    answer + 1"),
+        "usage of `target` must be renamed to `answer`, got:\n{}",
+        renamed
+    );
+
+    // 3. semantic_tokens_full should produce valid UTF-16 token lengths on emoji line
+    let sem = LanguageServer::semantic_tokens_full(
+        backend,
+        SemanticTokensParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("semantic_tokens_full should return tokens");
+    let data = match sem {
+        SemanticTokensResult::Tokens(t) => t.data,
+        _ => panic!("expected full semantic tokens"),
+    };
+    assert!(!data.is_empty());
+    // Reconstruct absolute UTF-16 positions and verify string literal `"😀hi"` has UTF-16 length 6 (`"` + 2 + `h` + `i` + `"`)
+    let mut cur_line = 0u32;
+    let mut cur_col = 0u32;
+    let mut found_emoji_string = None;
+    for tok in &data {
+        if tok.delta_line > 0 {
+            cur_line += tok.delta_line;
+            cur_col = tok.delta_start;
+        } else {
+            cur_col += tok.delta_start;
+        }
+        if cur_line == 2 && tok.token_type == 9 {
+            found_emoji_string = Some((cur_col, tok.length));
+        }
+    }
+    assert_eq!(
+        found_emoji_string,
+        Some((14, 6)),
+        "string literal \"😀hi\" must start at UTF-16 col 14 and have UTF-16 length 6 (not UTF-8 byte length 8)"
+    );
+
+    // 4. formatting with Chinese comments & emoji must not panic or corrupt text
+    let fmt_edits = LanguageServer::formatting(
+        backend,
+        DocumentFormattingParams {
+            text_document: TextDocumentIdentifier { uri },
+            options: FormattingOptions::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap();
+    if let Some(edits) = fmt_edits {
+        let formatted = apply_lsp_text_edits(src, &edits);
+        assert!(formatted.contains("中文注释"));
+        assert!(formatted.contains("\"😀hi\""));
+    }
+}
+
+#[tokio::test]
+async fn test_lsp_wave9_prepare_rename_and_safe_rename_preserves_body() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/safe_rename.karte").unwrap();
+    let src = "\
+struct Boxed { value: number }
+fn compute(x: number) -> number {
+    let doubled = x * 2;
+    doubled + 1
+}
+fn main() -> number {
+    let b = Boxed { value: compute(10) };
+    compute(b.value)
+}";
+    open_doc(backend, &uri, src).await;
+
+    // 1. prepare_rename rejects keywords (`fn`), number literals (`2`), and whitespace
+    for bad_pos in [
+        Position::new(1, 0),  // `fn` keyword
+        Position::new(2, 22), // `2` number literal
+        Position::new(2, 0),  // leading whitespace
+    ] {
+        let res = LanguageServer::prepare_rename(
+            backend,
+            TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: bad_pos,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            res.is_none(),
+            "prepare_rename must reject invalid position {:?}, got {:?}",
+            bad_pos,
+            res
+        );
+    }
+
+    // 2. prepare_rename accepts function name and returns ONLY exact `name_span` ("compute")
+    let prep_fn = LanguageServer::prepare_rename(
+        backend,
+        TextDocumentPositionParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            position: Position::new(1, 5), // inside `compute`
+        },
+    )
+    .await
+    .unwrap()
+    .expect("prepare_rename on `compute` must succeed");
+    match prep_fn {
+        PrepareRenameResponse::RangeWithPlaceholder { range, placeholder } => {
+            assert_eq!(placeholder, "compute");
+            assert_eq!(range, Range::new(Position::new(1, 3), Position::new(1, 10)));
+        }
+        other => panic!("expected RangeWithPlaceholder, got {:?}", other),
+    }
+
+    // 3. rename `compute` -> `calculate` MUST preserve the entire function body!
+    let edit = LanguageServer::rename(
+        backend,
+        RenameParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(7, 6), // invoked from call site `compute(b.value)`
+            },
+            new_name: "calculate".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("rename on `compute` must return WorkspaceEdit");
+    let edits = edit.changes.unwrap().remove(&uri).unwrap();
+    let updated = apply_lsp_text_edits(src, &edits);
+    assert!(
+        updated.contains("fn calculate(x: number) -> number {\n    let doubled = x * 2;\n    doubled + 1\n}"),
+        "CRITICAL P0: renaming a function MUST preserve its entire body! Got:\n{}",
+        updated
+    );
+    assert!(updated.contains("Boxed { value: calculate(10) }"));
+    assert!(updated.contains("calculate(b.value)"));
+    assert!(!updated.contains("compute"));
+
+    // 4. rename rejects keywords and invalid identifiers as new_name
+    for bad_name in ["fn", "let", "123bad", "foo bar"] {
+        let rejected = LanguageServer::rename(
+            backend,
+            RenameParams {
+                text_document_position: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: Position::new(1, 5),
+                },
+                new_name: bad_name.to_string(),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            rejected.is_none(),
+            "rename must reject invalid new_name {:?}",
+            bad_name
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_lsp_wave9_cross_file_rename_references_codelens_and_workspace_symbol() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "karte_lsp_wave9_crossfile_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let src_dir = tmp_dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    std::fs::write(
+        tmp_dir.join("karte.mod.toml"),
+        "[module]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let utils_src = "\
+module utils
+pub struct Config { port: number }
+pub fn helper(n: number) -> number {
+    n * 2 + 1
+}";
+    let main_src = "\
+module main
+import utils::{helper, Config}
+fn main() -> number {
+    let cfg = Config { port: 8080 };
+    helper(cfg.port)
+}";
+    let extra_src = "\
+module extra
+pub fn unopened_secret() -> number {
+    99
+}";
+
+    let utils_path = src_dir.join("utils.karte");
+    let main_path = src_dir.join("main.karte");
+    let extra_path = src_dir.join("extra.karte");
+    std::fs::write(&utils_path, utils_src).unwrap();
+    std::fs::write(&main_path, main_src).unwrap();
+    std::fs::write(&extra_path, extra_src).unwrap();
+
+    let utils_uri = Url::from_file_path(std::fs::canonicalize(&utils_path).unwrap()).unwrap();
+    let main_uri = Url::from_file_path(std::fs::canonicalize(&main_path).unwrap()).unwrap();
+    let extra_uri = Url::from_file_path(std::fs::canonicalize(&extra_path).unwrap()).unwrap();
+    let root_uri = Url::from_file_path(std::fs::canonicalize(&tmp_dir).unwrap()).unwrap();
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    // Initialize with workspace folder so workspace_symbol can scan unopened `.karte` files
+    let init = LanguageServer::initialize(
+        backend,
+        InitializeParams {
+            workspace_folders: Some(vec![WorkspaceFolder {
+                uri: root_uri,
+                name: "demo".to_string(),
+            }]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            init.capabilities.rename_provider,
+            Some(OneOf::Right(RenameOptions {
+                prepare_provider: Some(true),
+                ..
+            }))
+        ),
+        "initialize must advertise renameProvider.prepareProvider = true"
+    );
+
+    open_doc(backend, &utils_uri, utils_src).await;
+    open_doc(backend, &main_uri, main_src).await;
+    // Deliberately do NOT open `extra.karte`!
+
+    // 1. Cross-file references on `helper` in `utils.karte` must include BOTH `utils.karte` and `main.karte`
+    let refs = LanguageServer::references(
+        backend,
+        ReferenceParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: utils_uri.clone(),
+                },
+                position: Position::new(2, 9), // `helper`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            context: ReferenceContext {
+                include_declaration: true,
+            },
+        },
+    )
+    .await
+    .unwrap()
+    .expect("cross-file references should return locations");
+    assert!(
+        refs.iter().any(|l| l.uri == utils_uri),
+        "references should include definition in utils.karte: {:?}",
+        refs
+    );
+    assert!(
+        refs.iter().any(|l| l.uri == main_uri),
+        "references should include cross-file usage in main.karte: {:?}",
+        refs
+    );
+
+    // 2. Cross-file CodeLens on `helper` in `utils.karte` counts cross-file references (> 0!)
+    let lenses = LanguageServer::code_lens(
+        backend,
+        CodeLensParams {
+            text_document: TextDocumentIdentifier {
+                uri: utils_uri.clone(),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("code_lens on utils.karte should return lenses");
+    let helper_lens = lenses
+        .iter()
+        .find(|l| l.range.start.line == 2)
+        .and_then(|l| l.command.as_ref())
+        .expect("helper should have a reference count CodeLens");
+    assert!(
+        !helper_lens.title.starts_with('0'),
+        "cross-file CodeLens for `helper` must count cross-file refs in main.karte, got: {}",
+        helper_lens.title
+    );
+
+    // 3. Cross-file rename invoked from `main.karte` call site `helper(cfg.port)` -> `assist`
+    let rename_edit = LanguageServer::rename(
+        backend,
+        RenameParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: main_uri.clone(),
+                },
+                position: Position::new(4, 6), // `helper` in `helper(cfg.port)`
+            },
+            new_name: "assist".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("cross-file rename must return WorkspaceEdit");
+    let changes = rename_edit.changes.expect("expected changes map");
+    assert!(
+        changes.contains_key(&utils_uri) && changes.contains_key(&main_uri),
+        "cross-file rename must edit BOTH utils.karte and main.karte, got keys: {:?}",
+        changes.keys().collect::<Vec<_>>()
+    );
+    let new_utils = apply_lsp_text_edits(utils_src, &changes[&utils_uri]);
+    let new_main = apply_lsp_text_edits(main_src, &changes[&main_uri]);
+    assert!(
+        new_utils.contains("pub fn assist(n: number) -> number {\n    n * 2 + 1\n}"),
+        "utils.karte function name renamed with body preserved, got:\n{}",
+        new_utils
+    );
+    assert!(
+        new_main.contains("import utils::{assist, Config}") && new_main.contains("assist(cfg.port)"),
+        "main.karte import & call site must both be renamed, got:\n{}",
+        new_main
+    );
+
+    // 4. Workspace symbol search finds `unopened_secret` inside UNOPENED `src/extra.karte`!
+    let ws_syms = LanguageServer::symbol(
+        backend,
+        WorkspaceSymbolParams {
+            query: "unopened_secret".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("workspace symbol should find symbols in unopened project files");
+    assert!(
+        ws_syms
+            .iter()
+            .any(|s| s.name == "unopened_secret" && s.location.uri == extra_uri),
+        "expected unopened_secret in extra.karte, got: {:?}",
+        ws_syms
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
+
+#[tokio::test]
+async fn test_lsp_wave9_call_hierarchy_incoming_and_outgoing_real_graph() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/call_graph.karte").unwrap();
+    let src = "\
+fn leaf(n: number) -> number {
+    n + 1
+}
+fn mid(x: number) -> number {
+    leaf(x) + leaf(x * 2)
+}
+fn top() -> number {
+    mid(5)
+}
+fn orphan() -> number {
+    42
+}";
+    open_doc(backend, &uri, src).await;
+
+    // Prepare call hierarchy on `mid`
+    let items = LanguageServer::prepare_call_hierarchy(
+        backend,
+        CallHierarchyPrepareParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(3, 4), // `mid`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("prepare_call_hierarchy on `mid` should return item");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "mid");
+
+    // Incoming calls to `mid`: ONLY `top` (NOT `orphan`, NOT `leaf`) with exact `from_ranges`
+    let incoming = LanguageServer::incoming_calls(
+        backend,
+        CallHierarchyIncomingCallsParams {
+            item: items[0].clone(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("mid has incoming call from top");
+    assert_eq!(incoming.len(), 1, "only `top` calls `mid`, got {:?}", incoming);
+    assert_eq!(incoming[0].from.name, "top");
+    assert_eq!(incoming[0].from_ranges.len(), 1);
+    assert_eq!(incoming[0].from_ranges[0].start.line, 7);
+
+    // Outgoing calls from `mid`: ONLY `leaf` (NOT `orphan`, NOT `top`) with 2 `from_ranges`
+    let outgoing = LanguageServer::outgoing_calls(
+        backend,
+        CallHierarchyOutgoingCallsParams {
+            item: items[0].clone(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("mid has outgoing calls to leaf");
+    assert_eq!(outgoing.len(), 1, "only `leaf` is called by `mid`, got {:?}", outgoing);
+    assert_eq!(outgoing[0].to.name, "leaf");
+    assert_eq!(
+        outgoing[0].from_ranges.len(),
+        2,
+        "mid calls leaf twice on line 4, got {:?}",
+        outgoing[0].from_ranges
+    );
+    assert!(outgoing[0].from_ranges.iter().all(|r| r.start.line == 4));
+
+    // Orphan function has NO incoming calls and NO outgoing calls
+    let orphan_items = LanguageServer::prepare_call_hierarchy(
+        backend,
+        CallHierarchyPrepareParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(9, 4),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let orphan_in = LanguageServer::incoming_calls(
+        backend,
+        CallHierarchyIncomingCallsParams {
+            item: orphan_items[0].clone(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(orphan_in.is_none(), "orphan must have no incoming calls");
+}
+
+#[tokio::test]
+async fn test_lsp_wave9_goto_type_definition_same_and_cross_file() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/type_def.karte").unwrap();
+    let src = "\
+struct Point { x: number, y: number }
+enum Color { Red, Blue }
+fn inspect(p: Point) -> number {
+    let c = Color::Red;
+    let n = 42;
+    let _ = c;
+    p.x + n
+}";
+    open_doc(backend, &uri, src).await;
+
+    // 1. Parameter `p` (at `p.x` on line 6 col 4) -> jumps to `struct Point` on line 0
+    let td_p = LanguageServer::goto_type_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(6, 4),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("goto_type_definition on `p` should jump to struct Point");
+    match td_p {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, uri);
+            assert_eq!(loc.range.start.line, 0);
+        }
+        other => panic!("expected Scalar, got {:?}", other),
+    }
+
+    // 2. Variable `c` (on line 5 col 12) -> jumps to `enum Color` on line 1
+    let td_c = LanguageServer::goto_type_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(5, 12),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("goto_type_definition on `c` should jump to enum Color");
+    match td_c {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, uri);
+            assert_eq!(loc.range.start.line, 1);
+        }
+        other => panic!("expected Scalar, got {:?}", other),
+    }
+
+    // 3. Primitive variable `n` (on line 6 col 10) -> returns None
+    let td_n = LanguageServer::goto_type_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(6, 10),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(td_n.is_none(), "primitive `number` should have no type definition location");
+
+    // 4. Cross-file goto_type_definition
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "karte_lsp_wave9_typedef_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let src_dir = tmp_dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("karte.mod.toml"),
+        "[module]\nname = \"tdemo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let types_path = src_dir.join("types.karte");
+    let main_path = src_dir.join("main.karte");
+    std::fs::write(&types_path, "module types\npub struct User { id: number }\n").unwrap();
+    let main_src = "\
+module main
+import types::{User}
+fn main() -> number {
+    let u = User { id: 7 };
+    u.id
+}";
+    std::fs::write(&main_path, main_src).unwrap();
+    let types_uri = Url::from_file_path(std::fs::canonicalize(&types_path).unwrap()).unwrap();
+    let main_uri = Url::from_file_path(std::fs::canonicalize(&main_path).unwrap()).unwrap();
+
+    open_doc(backend, &main_uri, main_src).await;
+
+    let td_u = LanguageServer::goto_type_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: main_uri },
+                position: Position::new(4, 4), // `u` in `u.id`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("cross-file goto_type_definition on `u` should jump to types.karte");
+    match td_u {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, types_uri);
+            assert_eq!(loc.range.start.line, 1);
+        }
+        other => panic!("expected Scalar, got {:?}", other),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
+
+#[tokio::test]
+async fn test_lsp_wave9_lexer_formatter_preserves_strings_and_comments() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/lexer_fmt.karte").unwrap();
+    let src = "\
+fn foo(a:number,b:number)->number{
+// { comment brace must not shift indent
+let s=\"hello { world\"; // { trailing comment
+/* } block comment */
+let x=a+b;
+x
+}";
+    open_doc(backend, &uri, src).await;
+
+    let edits = LanguageServer::formatting(
+        backend,
+        DocumentFormattingParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            options: FormattingOptions {
+                tab_size: 4,
+                insert_spaces: true,
+                ..Default::default()
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("formatter should produce edits");
+
+    let formatted = apply_lsp_text_edits(src, &edits);
+    let lines: Vec<&str> = formatted.lines().collect();
+    assert_eq!(lines[0], "fn foo(a: number, b: number) -> number {");
+    assert_eq!(lines[1], "    // { comment brace must not shift indent");
+    assert_eq!(lines[2], "    let s = \"hello { world\"; // { trailing comment");
+    assert_eq!(lines[3], "    /* } block comment */");
+    assert_eq!(lines[4], "    let x = a + b;");
+    assert_eq!(lines[5], "    x");
+    assert_eq!(lines[6], "}");
+
+    // Range formatting on lines 4..=5 only touches those lines while respecting indent level 1
+    let range_edits = LanguageServer::range_formatting(
+        backend,
+        DocumentRangeFormattingParams {
+            text_document: TextDocumentIdentifier { uri },
+            range: Range::new(Position::new(4, 0), Position::new(5, 1)),
+            options: FormattingOptions::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("range_formatting should return edits");
+    let partial = apply_lsp_text_edits(src, &range_edits);
+    let p_lines: Vec<&str> = partial.lines().collect();
+    assert_eq!(p_lines[0], "fn foo(a:number,b:number)->number{"); // untouched outside range
+    assert_eq!(p_lines[4], "    let x = a + b;"); // formatted at indent 4 (NOT 8!)
+    assert_eq!(p_lines[5], "    x");
+}
+
+#[tokio::test]
+async fn test_lsp_wave9_code_actions_executable_workspace_edits() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    // (a) Non-exhaustive match quick-fix inserts missing arms with real WorkspaceEdit
+    let match_uri = Url::parse("file:///workspace/ca_match.karte").unwrap();
+    let match_src = "\
+enum Color { Red, Green, Blue }
+fn code(c: Color) -> number {
+    match c {
+        Color::Red => 1
+    }
+}";
+    open_doc(backend, &match_uri, match_src).await;
+    let analysis = backend.get_document_analysis(&match_uri).await.unwrap();
+    let non_exh_diag = analysis
+        .result
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("非穷尽") || d.message.contains("穷尽"))
+        .expect("should report non-exhaustive match diagnostic");
+
+    let actions = LanguageServer::code_action(
+        backend,
+        CodeActionParams {
+            text_document: TextDocumentIdentifier {
+                uri: match_uri.clone(),
+            },
+            range: non_exh_diag.range,
+            context: CodeActionContext {
+                diagnostics: vec![Diagnostic {
+                    range: non_exh_diag.range,
+                    message: non_exh_diag.message.clone(),
+                    ..Default::default()
+                }],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("code_action should offer quick-fix for non-exhaustive match");
+
+    let match_edit = actions
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("match") => ca.edit.clone(),
+            _ => None,
+        })
+        .expect("non-exhaustive match action MUST carry a real WorkspaceEdit");
+    let fixed_match = apply_lsp_text_edits(
+        match_src,
+        &match_edit.changes.unwrap()[&match_uri],
+    );
+    assert!(
+        fixed_match.contains("Green => ()") && fixed_match.contains("Blue => ()"),
+        "match quick-fix must insert missing arms, got:\n{}",
+        fixed_match
+    );
+
+    // (b) Multiple missing struct fields inserts ALL missing fields (y and z, fixing old truncation bug!)
+    let struct_uri = Url::parse("file:///workspace/ca_struct.karte").unwrap();
+    let struct_src = "\
+struct Triple { x: number, y: number, z: number }
+fn make() -> Triple {
+    Triple { x: 1 }
+}";
+    open_doc(backend, &struct_uri, struct_src).await;
+    let struct_analysis = backend.get_document_analysis(&struct_uri).await.unwrap();
+    let missing_field_diag = struct_analysis
+        .result
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("缺少字段:"))
+        .expect("should report missing struct fields diagnostic");
+
+    let struct_actions = LanguageServer::code_action(
+        backend,
+        CodeActionParams {
+            text_document: TextDocumentIdentifier {
+                uri: struct_uri.clone(),
+            },
+            range: missing_field_diag.range,
+            context: CodeActionContext {
+                diagnostics: vec![Diagnostic {
+                    range: missing_field_diag.range,
+                    message: missing_field_diag.message.clone(),
+                    ..Default::default()
+                }],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("code_action should offer missing struct fields quick-fix");
+    let struct_edit = struct_actions
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("缺少的字段") => {
+                ca.edit.clone()
+            }
+            _ => None,
+        })
+        .expect("missing struct fields action must carry WorkspaceEdit");
+    let fixed_struct = apply_lsp_text_edits(
+        struct_src,
+        &struct_edit.changes.unwrap()[&struct_uri],
+    );
+    assert!(
+        fixed_struct.contains("Triple { x: 1, y: 0, z: 0 }"),
+        "struct quick-fix must insert ALL missing fields (y and z), got:\n{}",
+        fixed_struct
+    );
+
+    // (c) Insert inferred `-> Ret with Eff` signature on unannotated function
+    let infer_uri = Url::parse("file:///workspace/ca_infer.karte").unwrap();
+    let infer_src = "\
+effect Ask { fn get() -> number }
+fn helper(x: number) {
+    x + perform Ask.get()
+}";
+    open_doc(backend, &infer_uri, infer_src).await;
+    let infer_actions = LanguageServer::code_action(
+        backend,
+        CodeActionParams {
+            text_document: TextDocumentIdentifier {
+                uri: infer_uri.clone(),
+            },
+            range: Range::new(Position::new(1, 0), Position::new(1, 10)),
+            context: CodeActionContext::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("code_action should offer inferred signature insertion");
+    let sig_edit = infer_actions
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("插入推断签名") => {
+                ca.edit.clone()
+            }
+            _ => None,
+        })
+        .expect("inferred signature code action must carry WorkspaceEdit");
+    let fixed_infer = apply_lsp_text_edits(
+        infer_src,
+        &sig_edit.changes.unwrap()[&infer_uri],
+    );
+    assert!(
+        fixed_infer.contains("fn helper(x: number) -> number with Ask {"),
+        "expected inserted inferred signature, got:\n{}",
+        fixed_infer
+    );
+
+    // (d) Auto-import quick-fix for undefined symbol in sibling project module
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "karte_lsp_wave9_autoimport_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let src_dir = tmp_dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("karte.mod.toml"),
+        "[module]\nname = \"aidemo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src_dir.join("utils.karte"),
+        "module utils\npub fn add_one(x: number) -> number { x + 1 }\n",
+    )
+    .unwrap();
+    let main_path = src_dir.join("main.karte");
+    let main_src = "\
+module main
+fn main() -> number {
+    add_one(5)
+}";
+    std::fs::write(&main_path, main_src).unwrap();
+    let main_uri = Url::from_file_path(std::fs::canonicalize(&main_path).unwrap()).unwrap();
+    open_doc(backend, &main_uri, main_src).await;
+
+    let main_analysis = backend.get_document_analysis(&main_uri).await.unwrap();
+    let undef_diag = main_analysis
+        .result
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("未定义的变量") || d.message.contains("未定义的函数"))
+        .expect("should report undefined symbol `add_one`");
+
+    let import_actions = LanguageServer::code_action(
+        backend,
+        CodeActionParams {
+            text_document: TextDocumentIdentifier {
+                uri: main_uri.clone(),
+            },
+            range: undef_diag.range,
+            context: CodeActionContext {
+                diagnostics: vec![Diagnostic {
+                    range: undef_diag.range,
+                    message: undef_diag.message.clone(),
+                    ..Default::default()
+                }],
+                only: None,
+                trigger_kind: None,
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("code_action should offer auto-import quick-fix");
+    let import_edit = import_actions
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("导入 `utils::add_one`") => {
+                ca.edit.clone()
+            }
+            _ => None,
+        })
+        .expect("auto-import quick-fix for utils::add_one must exist");
+    let fixed_import = apply_lsp_text_edits(
+        main_src,
+        &import_edit.changes.unwrap()[&main_uri],
+    );
+    assert!(
+        fixed_import.contains("import utils::{add_one}"),
+        "auto-import quick-fix must insert `import utils::{{add_one}}`, got:\n{}",
+        fixed_import
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
+
+#[tokio::test]
+async fn test_lsp_wave9_semantic_tokens_modifiers_and_properties() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/sem_full.karte").unwrap();
+    let src = "\
+struct Point { x: number }
+fn work(p: Point) -> number {
+    let mut acc = p.x;
+    acc = acc + 1;
+    acc
+}";
+    open_doc(backend, &uri, src).await;
+
+    let sem = LanguageServer::semantic_tokens_full(
+        backend,
+        SemanticTokensParams {
+            text_document: TextDocumentIdentifier { uri },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("semantic_tokens_full should return tokens");
+    let data = match sem {
+        SemanticTokensResult::Tokens(t) => t.data,
+        _ => panic!("expected full semantic tokens"),
+    };
+
+    // Decode absolute (line, col, len, type, modifiers)
+    let mut decoded = Vec::new();
+    let mut line = 0u32;
+    let mut col = 0u32;
+    for tok in &data {
+        if tok.delta_line > 0 {
+            line += tok.delta_line;
+            col = tok.delta_start;
+        } else {
+            col += tok.delta_start;
+        }
+        decoded.push((line, col, tok.length, tok.token_type, tok.token_modifiers_bitset));
+    }
+
+    // `work` declaration on line 1 col 3 len 4 -> FUNCTION (5) with DECLARATION (bit 0)
+    assert!(
+        decoded
+            .iter()
+            .any(|&(l, c, len, tt, mods)| l == 1 && c == 3 && len == 4 && tt == 5 && (mods & 1) != 0),
+        "expected FUNCTION + DECLARATION for `work`, got: {:?}",
+        decoded
+    );
+    // `p` param declaration on line 1 col 8 len 1 -> PARAMETER (7) with DECLARATION | READONLY (bits 0|1 = 3)
+    assert!(
+        decoded
+            .iter()
+            .any(|&(l, c, len, tt, mods)| l == 1 && c == 8 && len == 1 && tt == 7 && (mods & 3) == 3),
+        "expected PARAMETER + DECLARATION|READONLY for `p`, got: {:?}",
+        decoded
+    );
+    // `mut` keyword on line 2 col 8 len 3 -> KEYWORD (10)
+    assert!(
+        decoded
+            .iter()
+            .any(|&(l, c, len, tt, _)| l == 2 && c == 8 && len == 3 && tt == 10),
+        "expected KEYWORD for `mut`, got: {:?}",
+        decoded
+    );
+    // `p.x` field `x` on line 2 col 20 len 1 -> PROPERTY (14)
+    assert!(
+        decoded
+            .iter()
+            .any(|&(l, c, len, tt, _)| l == 2 && c == 20 && len == 1 && tt == 14),
+        "expected PROPERTY (14) for field `.x`, got: {:?}",
+        decoded
+    );
+    // `acc = acc + 1;` assignment LHS `acc` on line 3 col 4 len 3 -> MODIFICATION (bit 2 = 4)
+    assert!(
+        decoded
+            .iter()
+            .any(|&(l, c, len, _, mods)| l == 3 && c == 4 && len == 3 && (mods & 4) != 0),
+        "expected MODIFICATION (bit 2) on assignment LHS `acc`, got: {:?}",
+        decoded
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_wave9_signature_help_ufcs_and_closure_and_completion_formats() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/sig_comp.karte").unwrap();
+    let src = "\
+struct Vec2 { x: number, y: number }
+fn scale(v: Vec2, factor: number) -> number {
+    v.x * factor
+}
+fn main() -> number {
+    let v = Vec2 { x: 3, y: 4 };
+    let add = |a: number, b: number| -> number { a + b };
+    let r1 = v.scale(2);
+    let r2 = add(1, 2);
+    r1 + r2
+}";
+    open_doc(backend, &uri, src).await;
+
+    // 1. UFCS call `v.scale(2)` -> active_parameter must be shifted to 1 (`factor: number`)!
+    let ufcs_sig = LanguageServer::signature_help(
+        backend,
+        SignatureHelpParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(7, 21), // inside `v.scale(2)`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            context: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("signature_help should work on UFCS call v.scale(...)");
+    assert_eq!(
+        ufcs_sig.active_parameter,
+        Some(1),
+        "UFCS call v.scale(2) should highlight 2nd parameter (`factor`), got: {:?}",
+        ufcs_sig
+    );
+
+    // 2. Closure variable `add(1, 2)` -> signature_help at 2nd arg highlights parameter index 1
+    let closure_sig = LanguageServer::signature_help(
+        backend,
+        SignatureHelpParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(8, 20), // after comma in `add(1, 2)`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            context: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("signature_help should work on closure variable `add(...)`");
+    assert_eq!(closure_sig.active_parameter, Some(1));
+    assert!(
+        closure_sig.signatures[0].label.contains("add"),
+        "expected closure signature for `add`, got: {:?}",
+        closure_sig.signatures[0].label
+    );
+
+    // 3. Completion items: PLAIN_TEXT when no `$` placeholder, SNIPPET only when placeholder exists
+    let comp = LanguageServer::completion(
+        backend,
+        CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(9, 4),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            context: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("completion should return items");
+    let items = match comp {
+        CompletionResponse::Array(items) => items,
+        _ => panic!("expected CompletionResponse::Array"),
+    };
+    for item in &items {
+        if let Some(text) = &item.insert_text {
+            let has_placeholder = text.contains("$1")
+                || text.contains("$0")
+                || text.contains("${");
+            if has_placeholder {
+                assert_eq!(
+                    item.insert_text_format,
+                    Some(InsertTextFormat::SNIPPET),
+                    "snippet item {:?} must have SNIPPET format",
+                    item.label
+                );
+            } else {
+                assert_ne!(
+                    item.insert_text_format,
+                    Some(InsertTextFormat::SNIPPET),
+                    "plain text item {:?} ({:?}) must NOT be falsely marked SNIPPET",
+                    item.label,
+                    text
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_lsp_wave9_modern_patterns_and_sys_sb_builtins() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    let uri = Url::parse("file:///workspace/modern_patterns.karte").unwrap();
+    let src = "\
+struct Point { x: number, y: number }
+fn classify(p: Point, opt: Option<number>, pair: (number, number), tag: string) -> number {
+    let a = match pair {
+        (left, right) => left + right,
+    };
+    let b = match opt {
+        whole @ Some(v) => {
+            let _ = whole;
+            v
+        },
+        None => 0,
+    };
+    let c = match p {
+        Point { x, .. } => x,
+    };
+    let d = match a {
+        n @ 1..=10 => n * 2,
+        _ => 0,
+    };
+    let e = match tag {
+        \"ok\" => 1,
+        _ => 0,
+    };
+    let sb = sb_new(16);
+    let _ = sb_push_int(sb, a + b + c + d + e);
+    let text = sb_finish(sb);
+    let _ = sys_eprintln(text);
+    a + b + c + d + e
+}";
+    open_doc(backend, &uri, src).await;
+
+    // 1. Zero type-checking errors on all modern patterns + sys_*/sb_* builtins
+    let analysis = backend.get_document_analysis(&uri).await.unwrap();
+    let errors: Vec<_> = analysis
+        .result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == KarteDiagnosticSeverity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "modern patterns + sys/sb builtins must type-check cleanly, got: {:?}",
+        errors
+    );
+
+    // 1b. Hover on pattern binding sites (`left` in `(left, right)`, `whole` in `whole @ Some(v)`, `n` in `n @ 1..=10`, `x` in `Point { x, .. }`)
+    for (pos, expected_name, expected_type) in [
+        (Position::new(3, 10), "left", "number"),
+        (Position::new(6, 10), "whole", "Option"),
+        (Position::new(13, 16), "x", "number"),
+        (Position::new(16, 8), "n", "number"),
+    ] {
+        let hover = LanguageServer::hover(
+            backend,
+            HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: pos,
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("hover on pattern binding `{}` at {:?} must succeed", expected_name, pos));
+        let hover_str = match hover.contents {
+            HoverContents::Scalar(MarkedString::String(s)) => s,
+            other => panic!("unexpected hover: {:?}", other),
+        };
+        assert!(
+            hover_str.contains(expected_name) && hover_str.contains(expected_type),
+            "expected hover for `{}` containing `{}`, got: {}",
+            expected_name,
+            expected_type,
+            hover_str
+        );
+    }
+
+    // 2. Rename `left` inside tuple pattern `(left, right) => left + right` -> `lx`
+    let rename_tuple = LanguageServer::rename(
+        backend,
+        RenameParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(3, 26), // `left` in `left + right`
+            },
+            new_name: "lx".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("rename on tuple pattern binding `left` must succeed");
+    let renamed_tuple = apply_lsp_text_edits(src, &rename_tuple.changes.unwrap()[&uri]);
+    assert!(
+        renamed_tuple.contains("(lx, right) => lx + right,"),
+        "tuple pattern binding rename must update both pattern and arm body, got:\n{}",
+        renamed_tuple
+    );
+
+    // 3. Rename `whole` in `whole @ Some(v)` -> `matched` (must preserve `@ Some(v)`!)
+    let rename_at = LanguageServer::rename(
+        backend,
+        RenameParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(6, 10), // `whole` in `whole @ Some(v)`
+            },
+            new_name: "matched".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("rename on @-binding `whole` must succeed");
+    let renamed_at = apply_lsp_text_edits(src, &rename_at.changes.unwrap()[&uri]);
+    assert!(
+        renamed_at.contains("matched @ Some(v) => {") && renamed_at.contains("let _ = matched;"),
+        "@-binding rename must update ONLY `whole` and preserve `@ Some(v)`, got:\n{}",
+        renamed_at
+    );
+
+    // 4. Formatter formats `x@Some(v)` and `1..=10` and `Point { x, .. }` cleanly
+    let fmt_uri = Url::parse("file:///workspace/fmt_pat.karte").unwrap();
+    let messy = "fn f(n:number)->number{\nmatch n{\nx@1..=10=>x,\n_=>0\n}\n}";
+    open_doc(backend, &fmt_uri, messy).await;
+    let fmt_edits = LanguageServer::formatting(
+        backend,
+        DocumentFormattingParams {
+            text_document: TextDocumentIdentifier { uri: fmt_uri },
+            options: FormattingOptions::default(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("formatter should format modern patterns");
+    let formatted = apply_lsp_text_edits(messy, &fmt_edits);
+    assert!(
+        formatted.contains("        x @ 1..=10 => x,"),
+        "formatter should space `@` and preserve compact `..=`, got:\n{}",
+        formatted
+    );
+
+    // 5. Completions & signature help include `sys_*` and `sb_*` builtins
+    let sig_sb = LanguageServer::signature_help(
+        backend,
+        SignatureHelpParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(24, 30), // inside `sb_push_int(sb, a + ...)`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            context: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("signature_help should work on builtin `sb_push_int`");
+    assert_eq!(sig_sb.active_parameter, Some(1));
+    assert!(sig_sb.signatures[0].label.contains("sb_push_int"));
+
+    let comp = LanguageServer::completion(
+        backend,
+        CompletionParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri },
+                position: Position::new(26, 15), // prefix `sys_`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+            context: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("completion should return sys_* builtins");
+    let labels: Vec<String> = match comp {
+        CompletionResponse::Array(items) => items.into_iter().map(|i| i.label).collect(),
+        _ => panic!("expected array"),
+    };
+    assert!(
+        labels.contains(&"sys_read_file".to_string())
+            && labels.contains(&"sys_eprintln".to_string()),
+        "completions should include sys_* builtins, got: {:?}",
+        labels
+    );
+}
+
+#[tokio::test]
+async fn test_lsp_unused_diagnostics_library_filter_name_span_unnecessary_tag_and_clean_hover() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    // 1. Library module (`module vec3` without `main`): ZERO `未使用的函数` warnings, and NO duplicate `fn vec3: fn vec3(...)` hover!
+    let lib_uri = Url::parse("file:///workspace/vec3.karte").unwrap();
+    let lib_src = "\
+module vec3
+
+struct Vec3 { x: f64, y: f64, z: f64 }
+
+fn vec3(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+fn vec_zero() -> Vec3 {
+    vec3(0.0, 0.0, 0.0)
+}";
+    open_doc(backend, &lib_uri, lib_src).await;
+
+    let lib_analysis = backend.get_document_analysis(&lib_uri).await.unwrap();
+    let unused_fn_diags: Vec<_> = lib_analysis
+        .result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("未使用的函数"))
+        .collect();
+    assert!(
+        unused_fn_diags.is_empty(),
+        "library module without `main` must emit ZERO `未使用的函数` warnings, got: {:?}",
+        unused_fn_diags
+    );
+
+    // Hover on `vec3` declaration (line 4 col 4) AND call site (line 9 col 6) must NOT double `fn vec3: fn vec3`
+    for (label, pos) in [
+        ("declaration", Position::new(4, 4)),
+        ("call site", Position::new(9, 6)),
+    ] {
+        let hover = LanguageServer::hover(
+            backend,
+            HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: lib_uri.clone(),
+                    },
+                    position: pos,
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("hover on vec3 {} must succeed", label));
+        let text = match hover.contents {
+            HoverContents::Scalar(MarkedString::String(s)) => s,
+            other => panic!("unexpected hover: {:?}", other),
+        };
+        assert!(
+            text.contains("fn vec3(x: f64, y: f64, z: f64) -> Vec3"),
+            "expected clean function signature on {}, got: {}",
+            label,
+            text
+        );
+        assert!(
+            !text.contains("fn vec3: fn vec3"),
+            "hover must NOT duplicate `fn vec3: fn vec3` on {}, got: {}",
+            label,
+            text
+        );
+    }
+
+    // 2. Entry script with genuinely unused multi-line private helper + unused top-level variable:
+    //    diagnostics MUST narrow to exact `name_span` (single-line identifier) AND carry `DiagnosticTag::UNNECESSARY`!
+    let script_uri = Url::parse("file:///workspace/unused_entry.karte").unwrap();
+    let script_src = "\
+fn dead_helper(a: number) -> number {
+    a + 1
+}
+let unused_top = 42;
+fn main() -> number {
+    0
+}";
+    open_doc(backend, &script_uri, script_src).await;
+    let script_analysis = backend.get_document_analysis(&script_uri).await.unwrap();
+
+    let dead_fn_diag = script_analysis
+        .result
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("未使用的函数") && d.message.contains("dead_helper"))
+        .expect("genuinely unused private helper in script with main should warn");
+    assert_eq!(
+        dead_fn_diag.range,
+        Range::new(Position::new(0, 3), Position::new(0, 14)),
+        "unused function diagnostic must narrow to exact `name_span` (`dead_helper`), not full multi-line body"
+    );
+    assert!(dead_fn_diag.unnecessary);
+    let lsp_fn_diag = karte_lsp::Backend::to_lsp_diagnostic(dead_fn_diag.clone());
+    assert_eq!(lsp_fn_diag.tags, Some(vec![DiagnosticTag::UNNECESSARY]));
+
+    let unused_var_diag = script_analysis
+        .result
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("未使用的变量") && d.message.contains("unused_top"))
+        .expect("unused variable should warn");
+    assert_eq!(
+        unused_var_diag.range,
+        Range::new(Position::new(3, 4), Position::new(3, 14)),
+        "unused variable diagnostic must narrow to exact `name_span` (`unused_top`)"
+    );
+    assert!(unused_var_diag.unnecessary);
+    let lsp_var_diag = karte_lsp::Backend::to_lsp_diagnostic(unused_var_diag.clone());
+    assert_eq!(lsp_var_diag.tags, Some(vec![DiagnosticTag::UNNECESSARY]));
+
+    // 3. Cross-file suppression: even in a module with `main`, a function referenced by a sibling module has ZERO `未使用的函数` warnings!
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "karte_lsp_crossfile_unused_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let src_dir = tmp_dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("karte.mod.toml"),
+        "[module]\nname = \"cfunused\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let shared_path = src_dir.join("shared.karte");
+    let caller_path = src_dir.join("caller.karte");
+    let shared_src = "\
+module shared
+fn exported_helper(n: number) -> number {
+    n + 1
+}
+fn main() -> number {
+    0
+}";
+    let caller_src = "\
+module caller
+import shared::{exported_helper}
+fn run() -> number {
+    exported_helper(10)
+}";
+    std::fs::write(&shared_path, shared_src).unwrap();
+    std::fs::write(&caller_path, caller_src).unwrap();
+    let shared_uri = Url::from_file_path(std::fs::canonicalize(&shared_path).unwrap()).unwrap();
+    open_doc(backend, &shared_uri, shared_src).await;
+
+    let shared_analysis = backend.get_document_analysis(&shared_uri).await.unwrap();
+    let false_unused: Vec<_> = shared_analysis
+        .result
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("未使用的函数") && d.message.contains("exported_helper"))
+        .collect();
+    assert!(
+        false_unused.is_empty(),
+        "function referenced by sibling project file must NOT trigger `未使用的函数`, got: {:?}",
+        false_unused
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+
+#[tokio::test]
+async fn test_lsp_type_annotation_goto_def_hover_semantic_tokens_and_rename() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    // 1. Same-file: param `v: Vec3`, return `-> Vec3`, struct field `orig: Vec3`, enum payload `Lambertian(Vec3)`, generic `Option<Vec3>`
+    let uri = Url::parse("file:///workspace/type_refs.karte").unwrap();
+    let src = "\
+module vec3
+struct Vec3 { x: f64, y: f64, z: f64 }
+struct Ray { orig: Vec3, dir: Vec3 }
+enum Material { Lambertian(Vec3) }
+fn vec_x(v: Vec3) -> f64 {
+    v.x
+}
+fn maybe_vec(v: Vec3) -> Option<Vec3> {
+    Some(v)
+}";
+    open_doc(backend, &uri, src).await;
+
+    // 1a. goto_definition on `Vec3` in `fn vec_x(v: Vec3)`, `orig: Vec3`, `Lambertian(Vec3)`, and `Option<Vec3>` all jump to `struct Vec3` (line 1)
+    for (label, pos) in [
+        ("param `v: Vec3`", Position::new(4, 13)),
+        ("struct field `orig: Vec3`", Position::new(2, 20)),
+        ("enum payload `Lambertian(Vec3)`", Position::new(3, 28)),
+        ("generic return `Option<Vec3>`", Position::new(7, 33)),
+    ] {
+        let def = LanguageServer::goto_definition(
+            backend,
+            GotoDefinitionParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: pos,
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("goto_definition on {} must resolve to struct Vec3", label));
+        match def {
+            GotoDefinitionResponse::Scalar(loc) => {
+                assert_eq!(loc.uri, uri);
+                assert_eq!(loc.range.start.line, 1, "expected struct Vec3 on line 1 for {}", label);
+            }
+            other => panic!("expected Scalar, got {:?}", other),
+        }
+    }
+
+    // 1b. Hover on `Vec3` in `fn vec_x(v: Vec3)` shows `struct Vec3 { x: f64, y: f64, z: f64 }`
+    let hover = LanguageServer::hover(
+        backend,
+        HoverParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(4, 13),
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("hover on `Vec3` in param annotation must succeed");
+    let hover_text = match hover.contents {
+        HoverContents::Scalar(MarkedString::String(s)) => s,
+        other => panic!("unexpected hover: {:?}", other),
+    };
+    assert!(
+        hover_text.contains("struct Vec3") && hover_text.contains("x: f64"),
+        "expected struct Vec3 hover, got: {}",
+        hover_text
+    );
+
+    // 1c. semantic_tokens_full emits STRUCT (3) — NOT KEYWORD (10) — for `Vec3` in `fn vec_x(v: Vec3)`!
+    let sem = LanguageServer::semantic_tokens_full(
+        backend,
+        SemanticTokensParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("semantic_tokens_full should return tokens");
+    let data = match sem {
+        SemanticTokensResult::Tokens(t) => t.data,
+        _ => panic!("expected full semantic tokens"),
+    };
+    let mut line = 0u32;
+    let mut col = 0u32;
+    let mut vec3_param_token_type = None;
+    for tok in &data {
+        if tok.delta_line > 0 {
+            line += tok.delta_line;
+            col = tok.delta_start;
+        } else {
+            col += tok.delta_start;
+        }
+        if line == 4 && col == 12 && tok.length == 4 {
+            vec3_param_token_type = Some(tok.token_type);
+        }
+    }
+    assert_eq!(
+        vec3_param_token_type,
+        Some(3),
+        "Vec3 in `fn vec_x(v: Vec3)` MUST have semantic token type STRUCT (3), not KEYWORD (10)"
+    );
+
+    // 1d. Rename `Vec3` -> `Vector3` updates `struct Vec3`, `orig: Vec3`, `dir: Vec3`, `Lambertian(Vec3)`, `v: Vec3`, and `Option<Vec3>`!
+    let rename_edit = LanguageServer::rename(
+        backend,
+        RenameParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(4, 13), // invoked right on `Vec3` in `v: Vec3`!
+            },
+            new_name: "Vector3".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("rename on type annotation `Vec3` must succeed");
+    let updated = apply_lsp_text_edits(src, &rename_edit.changes.unwrap()[&uri]);
+    assert!(updated.contains("struct Vector3 { x: f64, y: f64, z: f64 }"), "got:\n{}", updated);
+    assert!(updated.contains("struct Ray { orig: Vector3, dir: Vector3 }"), "got:\n{}", updated);
+    assert!(updated.contains("enum Material { Lambertian(Vector3) }"), "got:\n{}", updated);
+    assert!(updated.contains("fn vec_x(v: Vector3) -> f64 {"), "got:\n{}", updated);
+    assert!(updated.contains("fn maybe_vec(v: Vector3) -> Option<Vector3> {"), "got:\n{}", updated);
+    assert!(!updated.contains("Vec3"), "all Vec3 refs should be renamed, got:\n{}", updated);
+
+    // 2. Cross-file: `ray.karte` imports `Vec3` from `vec3.karte` -> goto_definition + hover + semantic tokens on `orig: Vec3` & `-> Vec3`
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "karte_lsp_type_refs_crossfile_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let src_dir = tmp_dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("karte.mod.toml"),
+        "[module]\nname = \"rt_types\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let vec3_path = src_dir.join("vec3.karte");
+    let ray_path = src_dir.join("ray.karte");
+    std::fs::write(
+        &vec3_path,
+        "module vec3\npub struct Vec3 { x: f64, y: f64, z: f64 }\n",
+    )
+    .unwrap();
+    let ray_src = "\
+module ray
+import vec3::{Vec3}
+pub struct Ray { orig: Vec3, dir: Vec3 }
+pub fn ray_orig(r: Ray) -> Vec3 {
+    r.orig
+}";
+    std::fs::write(&ray_path, ray_src).unwrap();
+    let vec3_uri = Url::from_file_path(std::fs::canonicalize(&vec3_path).unwrap()).unwrap();
+    let ray_uri = Url::from_file_path(std::fs::canonicalize(&ray_path).unwrap()).unwrap();
+    open_doc(backend, &ray_uri, ray_src).await;
+
+    let cross_def = LanguageServer::goto_definition(
+        backend,
+        GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier {
+                    uri: ray_uri.clone(),
+                },
+                position: Position::new(3, 28), // `Vec3` in `-> Vec3`
+            },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("cross-file goto_definition on `-> Vec3` must jump to vec3.karte");
+    match cross_def {
+        GotoDefinitionResponse::Scalar(loc) => {
+            assert_eq!(loc.uri, vec3_uri);
+            assert_eq!(loc.range.start.line, 1);
+        }
+        other => panic!("expected Scalar, got {:?}", other),
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn test_lsp_nested_handle_block_and_lambda_inlay_hover_goto_rename_semantic() {
+    use tower_lsp::lsp_types::*;
+    use tower_lsp::{LanguageServer, LspService};
+
+    let (service, _socket) = LspService::new(karte_lsp::Backend::new);
+    let backend = service.inner();
+
+    // 1. Self-contained nested `handle` + closure mirroring `examples/raytracer/src/main.karte`
+    let uri = Url::parse("file:///workspace/handle_raytracer_like.karte").unwrap();
+    let src = "\
+struct Ray { ox: f64 }
+effect Rng {
+    fn next_f64() -> f64
+}
+effect Progress {
+    fn scanline_done(done: number, total: number) -> ()
+}
+fn camera_get_ray(u: f64, v: f64) -> Ray {
+    Ray { ox: u + v }
+}
+fn render_frame(w: number, h: number, pixel_fn: fn(number, number) -> Ray with Rng) -> string with Rng, Progress {
+    let _ = pixel_fn(w, h);
+    perform Progress.scanline_done(1, h);
+    \"ppm\"
+}
+fn main() -> number {
+    let w_f = 100.0;
+    let h_f = 50.0;
+    let ppm = handle (
+        handle render_frame(100, 50, |px: number, py: number| {
+            let rx: f64 = 0.0 + perform Rng.next_f64();
+            let ry: f64 = 0.0 + perform Rng.next_f64();
+            let u = ((px as f64) + rx) / w_f;
+            let v = ((py as f64) + ry) / h_f;
+            let r = camera_get_ray(u, v);
+            r
+        }) {
+            Progress.scanline_done(done, total) => {
+                let ds = to_string(done);
+                let ts = to_string(total);
+                let _ = ds + ts;
+                resume(())
+            }
+        }
+    ) {
+        Rng.next_f64() => resume(0.5)
+    };
+    let _ = ppm;
+    0
+}";
+    open_doc(backend, &uri, src).await;
+
+    // 1a. Inlay Hints inside nested `handle` + lambda MUST emit `: f64` for `u`/`v`, `: Ray` for `r`, `: string` for `ds`/`ts`!
+    let hints = LanguageServer::inlay_hint(
+        backend,
+        InlayHintParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            range: Range::new(Position::new(0, 0), Position::new(45, 0)),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("inlay_hint should return hints inside handle block and lambda");
+    let type_hints_at = |line: u32| -> Vec<String> {
+        hints
+            .iter()
+            .filter(|h| h.kind == Some(InlayHintKind::TYPE) && h.position.line == line)
+            .map(|h| match &h.label {
+                InlayHintLabel::String(s) => s.clone(),
+                _ => String::new(),
+            })
+            .collect()
+    };
+    assert_eq!(type_hints_at(22), vec![": f64"], "`let u = ...` inside handle+lambda must show `: f64`");
+    assert_eq!(type_hints_at(23), vec![": f64"], "`let v = ...` inside handle+lambda must show `: f64`");
+    assert_eq!(type_hints_at(24), vec![": Ray"], "`let r = camera_get_ray(...)` inside handle+lambda must show `: Ray`");
+    assert_eq!(type_hints_at(28), vec![": string"], "`let ds = to_string(done)` inside handler arm must show `: string`");
+    assert_eq!(type_hints_at(29), vec![": string"], "`let ts = to_string(total)` inside handler arm must show `: string`");
+
+    // 1b. Hover works accurately on `px`, `u`, `r`, `done`, `total`, `Progress`, `scanline_done`, `Rng`, `next_f64` (NEVER swallowed by `let ppm`!)
+    for (label, pos, must_contain) in [
+        ("lambda param `px` decl", Position::new(19, 39), "px: number"),
+        ("`u` decl in lambda", Position::new(22, 16), "let u: f64"),
+        ("`r` decl in lambda", Position::new(24, 16), "let r: Ray"),
+        ("handler arm param `done` decl", Position::new(27, 36), "done: number"),
+        ("handler arm param `total` decl", Position::new(27, 42), "total: number"),
+        ("`Progress` in handler arm", Position::new(27, 15), "effect Progress"),
+        ("`scanline_done` in handler arm", Position::new(27, 25), "scanline_done"),
+        ("`Rng` in outer handler arm", Position::new(35, 9), "effect Rng"),
+        ("`next_f64` in outer handler arm", Position::new(35, 14), "next_f64"),
+    ] {
+        let hover = LanguageServer::hover(
+            backend,
+            HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: pos,
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("hover on {} at {:?} must succeed", label, pos));
+        let text = match hover.contents {
+            HoverContents::Scalar(MarkedString::String(s)) => s,
+            other => panic!("unexpected hover: {:?}", other),
+        };
+        assert!(
+            text.contains(must_contain) && !text.contains("let ppm"),
+            "hover on {} expected `{}` (and must NOT leak `let ppm`), got: {}",
+            label,
+            must_contain,
+            text
+        );
+    }
+
+    // 1c. Go-to-Definition on `done` use (line 28 col 36), `total` use (line 29 col 36), `u` use (line 24 col 35), `Progress`, `scanline_done`
+    for (label, pos, expected_line) in [
+        ("`done` use -> handler arm param", Position::new(28, 36), 27),
+        ("`total` use -> handler arm param", Position::new(29, 36), 27),
+        ("`u` use -> `let u`", Position::new(24, 35), 22),
+        ("`Progress` -> `effect Progress`", Position::new(27, 15), 4),
+        ("`scanline_done` -> op decl", Position::new(27, 25), 5),
+    ] {
+        let def = LanguageServer::goto_definition(
+            backend,
+            GotoDefinitionParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                    position: pos,
+                },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("goto_definition on {} must succeed", label));
+        match def {
+            GotoDefinitionResponse::Scalar(loc) => {
+                assert_eq!(loc.range.start.line, expected_line, "wrong target line for {}", label);
+            }
+            other => panic!("expected Scalar, got {:?}", other),
+        }
+    }
+
+    // 1d. Rename `done` -> `finished` updates ONLY `done` (never touches `total` or `Progress.scanline_done`!)
+    let rename_done = LanguageServer::rename(
+        backend,
+        RenameParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(28, 36), // `done` in `to_string(done)`
+            },
+            new_name: "finished".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("rename on handler arm param `done` must succeed");
+    let renamed_done = apply_lsp_text_edits(src, &rename_done.changes.unwrap()[&uri]);
+    assert!(
+        renamed_done.contains("Progress.scanline_done(finished, total) => {")
+            && renamed_done.contains("let ds = to_string(finished);")
+            && renamed_done.contains("let ts = to_string(total);"),
+        "renaming `done` must update only `done` decl & use while keeping `total` intact, got:\n{}",
+        renamed_done
+    );
+
+    // 1e. Rename `u` inside lambda -> `coord_u`
+    let rename_u = LanguageServer::rename(
+        backend,
+        RenameParams {
+            text_document_position: TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position::new(24, 35), // `u` in `camera_get_ray(u, v)`
+            },
+            new_name: "coord_u".to_string(),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("rename on `u` inside handle+lambda must succeed");
+    let renamed_u = apply_lsp_text_edits(src, &rename_u.changes.unwrap()[&uri]);
+    assert!(
+        renamed_u.contains("let coord_u = ((px as f64) + rx) / w_f;")
+            && renamed_u.contains("let r = camera_get_ray(coord_u, v);"),
+        "renaming `u` inside handle+lambda failed, got:\n{}",
+        renamed_u
+    );
+
+    // 1f. Semantic tokens emit PARAMETER (7) for `done`/`total`/`px`, VARIABLE (6) for `u`/`r`, INTERFACE (12) for `Progress`, METHOD (13) for `scanline_done`, KEYWORD (10) for `handle`/`resume`/`as`
+    let sem = LanguageServer::semantic_tokens_full(
+        backend,
+        SemanticTokensParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        },
+    )
+    .await
+    .unwrap()
+    .expect("semantic_tokens_full should return tokens");
+    let data = match sem {
+        SemanticTokensResult::Tokens(t) => t.data,
+        _ => panic!("expected full semantic tokens"),
+    };
+    let mut decoded = Vec::new();
+    let mut line = 0u32;
+    let mut col = 0u32;
+    for tok in &data {
+        if tok.delta_line > 0 {
+            line += tok.delta_line;
+            col = tok.delta_start;
+        } else {
+            col += tok.delta_start;
+        }
+        decoded.push((line, col, tok.length, tok.token_type, tok.token_modifiers_bitset));
+    }
+    // `done` decl on line 27 col 35 len 4 -> PARAMETER (7) with DECLARATION (bit 0)
+    assert!(
+        decoded.iter().any(|&(l, c, len, tt, mods)| l == 27 && c == 35 && len == 4 && tt == 7 && (mods & 1) != 0),
+        "expected PARAMETER + DECLARATION for `done` on line 27, got line 27 tokens: {:?}",
+        decoded.iter().filter(|t| t.0 == 27).collect::<Vec<_>>()
+    );
+    // `done` use on line 28 col 35 len 4 -> PARAMETER (7)
+    assert!(
+        decoded.iter().any(|&(l, c, len, tt, _)| l == 28 && c == 35 && len == 4 && tt == 7),
+        "expected PARAMETER (7) for `done` use on line 28, got line 28 tokens: {:?}",
+        decoded.iter().filter(|t| t.0 == 28).collect::<Vec<_>>()
+    );
+    // `as` keyword on line 22 (`((px as f64) + rx) / w_f;`) -> KEYWORD (10)
+    assert!(
+        decoded.iter().any(|&(l, _, len, tt, _)| l == 22 && len == 2 && tt == 10),
+        "expected KEYWORD (10) for `as` on line 22, got: {:?}",
+        decoded.iter().filter(|t| t.0 == 22).collect::<Vec<_>>()
+    );
+    // `handle` keyword on line 18 & `resume` keyword on line 31 -> KEYWORD (10)
+    assert!(decoded.iter().any(|&(l, _, len, tt, _)| l == 18 && len == 6 && tt == 10));
+    assert!(decoded.iter().any(|&(l, _, len, tt, _)| l == 31 && len == 6 && tt == 10));
+
+    // 2. Real project test directly against `examples/raytracer/src/main.karte`!
+    let rt_main_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("examples/raytracer/src/main.karte");
+    if rt_main_path.exists() {
+        let rt_src = std::fs::read_to_string(&rt_main_path).unwrap();
+        let rt_uri = Url::from_file_path(std::fs::canonicalize(&rt_main_path).unwrap()).unwrap();
+        open_doc(backend, &rt_uri, &rt_src).await;
+
+        let rt_hints = LanguageServer::inlay_hint(
+            backend,
+            InlayHintParams {
+                text_document: TextDocumentIdentifier { uri: rt_uri.clone() },
+                range: Range::new(Position::new(195, 0), Position::new(225, 0)),
+                work_done_progress_params: WorkDoneProgressParams::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("real examples/raytracer/src/main.karte handle block must produce inlay hints");
+
+        let hint_labels: Vec<String> = rt_hints
+            .iter()
+            .filter(|h| h.kind == Some(InlayHintKind::TYPE))
+            .map(|h| match &h.label {
+                InlayHintLabel::String(s) => s.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(
+            hint_labels.iter().any(|l| l == ": f64")
+                && hint_labels.iter().any(|l| l == ": Ray")
+                && hint_labels.iter().any(|l| l == ": string"),
+            "examples/raytracer/src/main.karte handle block must show `: f64`, `: Ray`, and `: string` inlay hints, got: {:?}",
+            hint_labels
+        );
+    }
 }

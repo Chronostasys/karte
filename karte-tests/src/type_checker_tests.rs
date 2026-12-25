@@ -84,6 +84,7 @@ mod tests {
             Type::Closure {
                 params,
                 return_type,
+                ..
             } => {
                 assert_eq!(params.len(), 1);
                 // param may be inferred to Type::Number or still a Type::Var during inference
@@ -249,8 +250,11 @@ mod tests {
         let expr = Expr::Block {
             statements: vec![Statement::FunctionDef {
                 name: "foo".to_string(),
+                type_params: vec![],
                 params: vec![],
                 return_type: Some(Type::Number),
+                effects: None,
+                is_kernel: false,
                 body: Expr::Boolean {
                     value: true,
                     span: dummy_span(),
@@ -279,12 +283,15 @@ mod tests {
         let expr = Expr::Block {
             statements: vec![Statement::FunctionDef {
                 name: "foo".to_string(),
+                type_params: vec![],
                 params: vec![Parameter {
                     name: "x".to_string(),
                     type_annotation: Some(Type::Number),
                     span: dummy_span(),
                 }],
                 return_type: Some(Type::Number),
+                effects: None,
+                is_kernel: false,
                 body: Expr::BinaryOp {
                     left: Box::new(Expr::Identifier {
                         name: "x".to_string(),
@@ -317,12 +324,15 @@ mod tests {
         let expr = Expr::Block {
             statements: vec![Statement::FunctionDef {
                 name: "foo".to_string(),
+                type_params: vec![],
                 params: vec![Parameter {
                     name: "x".to_string(),
                     type_annotation: Some(Type::Unknown),
                     span: dummy_span(),
                 }],
                 return_type: Some(Type::Number),
+                effects: None,
+                is_kernel: false,
                 body: Expr::Number {
                     value: 42,
                     span: dummy_span(),
@@ -347,8 +357,11 @@ mod tests {
         let expr = Expr::Block {
             statements: vec![Statement::FunctionDef {
                 name: "foo".to_string(),
+                type_params: vec![],
                 params: vec![],
                 return_type: Some(Type::Number),
+                effects: None,
+                is_kernel: false,
                 body: Expr::Number {
                     value: 42,
                     span: dummy_span(),
@@ -372,6 +385,7 @@ mod tests {
         let expr = Expr::Block {
             statements: vec![Statement::FunctionDef {
                 name: "add".to_string(),
+                type_params: vec![],
                 params: vec![
                     Parameter {
                         name: "x".to_string(),
@@ -385,6 +399,8 @@ mod tests {
                     },
                 ],
                 return_type: Some(Type::Number),
+                effects: None,
+                is_kernel: false,
                 body: Expr::BinaryOp {
                     left: Box::new(Expr::Identifier {
                         name: "x".to_string(),
@@ -419,12 +435,15 @@ mod tests {
         let expr = Expr::Block {
             statements: vec![Statement::FunctionDef {
                 name: "foo".to_string(),
+                type_params: vec![],
                 params: vec![Parameter {
                     name: "x".to_string(),
                     type_annotation: Some(Type::Number),
                     span: dummy_span(),
                 }],
                 return_type: Some(Type::Number),
+                effects: None,
+                is_kernel: false,
                 body: Expr::If {
                     condition: Box::new(Expr::BinaryOp {
                         left: Box::new(Expr::Identifier {
@@ -472,8 +491,11 @@ mod tests {
         let expr = Expr::Block {
             statements: vec![Statement::FunctionDef {
                 name: "foo".to_string(),
+                type_params: vec![],
                 params: vec![Parameter::simple("x".to_string())],
                 return_type: None,
+                effects: None,
+                is_kernel: false,
                 body: Expr::BinaryOp {
                     left: Box::new(Expr::Identifier {
                         name: "x".to_string(),

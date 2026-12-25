@@ -48,8 +48,12 @@ use helpers::get_fn_from_frame;
 pub type CustomStackScanner =
     unsafe fn(stack_start: *const u8, stack_end: *const u8) -> Vec<*mut u8>;
 
+/// 全局自定义栈扫描器 ID 计数器（从 1 开始，0 表示无效句柄）
+static NEXT_CUSTOM_SCANNER_ID: AtomicU64 = AtomicU64::new(1);
+
 /// 自定义栈扫描器信息
 struct CustomStackScannerInfo {
+    id: u64,
     scanner: CustomStackScanner,
     stack_start: *const u8,
     stack_end: *const u8,
@@ -234,9 +238,8 @@ impl Collector {
         {
             self.thread_local_allocator().check_block_cursor();
         }
-        // Debug 模式下每次分配都触发 GC，尽可能早暴露 GC bug
         if gc_is_auto_collect_enabled() {
-            self.collect_fast_unwind(sp);
+            self.collect_if_needed_fast_unwind(sp);
         }
         let ptr = self.alloc_no_collect(size, obj_type);
         // crate::EP.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -303,7 +306,7 @@ impl Collector {
         if size == 0 {
             return std::ptr::null_mut();
         }
-        log::info!("gc {}: alloc {} bytes", self.id, size);
+        log::trace!("gc {}: alloc {} bytes", self.id, size);
         let ptr = self.thread_local_allocator().alloc(size, obj_type, true);
         ptr
     }
@@ -337,19 +340,19 @@ impl Collector {
     ///
     /// 原本
     ///
-    /// ```no_run
+    /// ```text
     /// ptr -> heap_ptr -> value
     /// ```
     ///
     /// evacuate之后
     ///
-    /// ```no_run
+    /// ```text
     /// ptr -> heap_ptr -> new_ptr(forwarded) -> value
     /// ```
     ///
     /// 现在纠正为
     ///
-    /// ```no_run
+    /// ```text
     /// ptr -> new_ptr(forwarded) -> value
     /// ```
     ///
@@ -1062,16 +1065,22 @@ impl Collector {
                         // self.mark_frame(&(f.0 as _), &f.1);
                     }
                 } else if sp.is_null() {
-                    // use backtrace.rs or stored frames
-                    let mut frames: Vec<(*mut libc::c_void, &'static Function)> = vec![];
-                    backtrace::trace(|frame| {
-                        if let Some(f) = get_fn_from_frame(frame) {
-                            frames.push((frame.sp(), f));
-                        }
-                        true
-                    });
+                    // 若已注册自定义栈扫描器且 LLVM stackmap 为空（例如 Karte JIT 模式），
+                    // 所有活跃 GC 根已由虚拟栈与 Fiber 栈扫描器覆盖，跳过昂贵的 DWARF backtrace 展开。
+                    let has_stackmap =
+                        !STACK_MAP.map.is_null() && unsafe { !(*STACK_MAP.map).is_empty() };
+                    if self.custom_stack_scanners.is_empty() || has_stackmap {
+                        // use backtrace.rs or stored frames
+                        let mut frames: Vec<(*mut libc::c_void, &'static Function)> = vec![];
+                        backtrace::trace(|frame| {
+                            if let Some(f) = get_fn_from_frame(frame) {
+                                frames.push((frame.sp(), f));
+                            }
+                            true
+                        });
 
-                    self.mark_gc_frames(&frames);
+                        self.mark_gc_frames(&frames);
+                    }
                 } else {
                     unsafe {
                         for r in &mut *self.registers.get() {
@@ -1699,18 +1708,66 @@ impl Collector {
         }
     }
 
-    /// 注册自定义栈扫描器
+    /// 注册自定义栈扫描器，返回唯一扫描器句柄 ID
     pub unsafe fn register_custom_stack_scanner(
         &mut self,
         scanner: CustomStackScanner,
         stack_start: *const u8,
         stack_end: *const u8,
-    ) {
+    ) -> u64 {
+        let id = NEXT_CUSTOM_SCANNER_ID.fetch_add(1, Ordering::Relaxed);
         self.custom_stack_scanners.push(CustomStackScannerInfo {
+            id,
             scanner,
             stack_start,
             stack_end,
         });
+        id
+    }
+
+    /// 注销指定 ID 的自定义栈扫描器，防止悬空指针导致的 Use-After-Free
+    pub fn unregister_custom_stack_scanner(&mut self, id: u64) -> bool {
+        if let Some(pos) = self
+            .custom_stack_scanners
+            .iter()
+            .position(|info| info.id == id)
+        {
+            self.custom_stack_scanners.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 动态更新指定 ID 的自定义栈扫描器的扫描范围（用于 Fiber 栈 `[current_sp, stack_top]` 精确扫描）
+    pub unsafe fn update_custom_stack_scanner_range(
+        &mut self,
+        id: u64,
+        stack_start: *const u8,
+        stack_end: *const u8,
+    ) -> bool {
+        if let Some(info) = self
+            .custom_stack_scanners
+            .iter_mut()
+            .find(|info| info.id == id)
+        {
+            info.stack_start = stack_start;
+            info.stack_end = stack_end;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 返回当前线程本地分配器 `curr_block` 槽位的固定地址（供 JIT 内联 bump-pointer 快路径读取）
+    #[inline(always)]
+    pub fn curr_block_slot_ptr(&self) -> *mut *mut Block {
+        self.thread_local_allocator().curr_block_slot_ptr()
+    }
+
+    /// 返回当前已注册的自定义栈扫描器数量
+    pub fn custom_stack_scanner_count(&self) -> usize {
+        self.custom_stack_scanners.len()
     }
 
     /// 在 mark 阶段调用所有注册的自定义扫描器
